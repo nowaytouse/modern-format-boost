@@ -1,0 +1,28 @@
+# Pixly AI System Requirements  
+# Version: 3.1.0 (2025 Edition)
+# Python 3.10+ (2025 minimum standard)
+
+# 核心科学计算 (2025最新版本)
+numpy>=2.0.0  # 2025版：全新C++ API + SIMD优化
+scipy>=1.14.0  # 2025版：改进数值算法
+
+# 图像处理 (2025现代化版本)
+Pillow>=10.4.0  # 2025版：AVIF/HEIF支持 + 安全修复
+opencv-python>=4.10.0  # 2025版：DNN优化 + Python 3.10+支持
+
+# 小波变换 (2025版)
+PyWavelets>=1.6.0  # 2025版：更快FFT算法
+
+# 机器学习 (2025 AI生态)
+scikit-learn>=1.5.0  # 2025版：改进算法 + 新estimators
+scikit-image>=0.24.0  # 2025版：更快图像处理
+lightgbm>=4.5.0  # 2025版：GPU训练优化 + 新特性
+
+# 强化学习 (2025版本 - 默认启用)
+gym>=0.29.0  # 2025版：改进环境API + 更好兼容性
+stable-baselines3>=2.3.0  # 2025版：PyTorch 2.0支持 + 新算法
+gymnasium>=0.29.0  # 2025版：Gym的官方继承者
+# 注意：如需禁用强化学习，请设置环境变量 PIXLY_DISABLE_RL=1
+
+# 实用工具
+tqdm>=4.62.0

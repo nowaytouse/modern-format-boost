@@ -1,0 +1,17 @@
+# Pixly AI Optimizer Python Dependencies
+
+# Core dependencies (required)
+# 🔥 v2026-02-20: Security updates - Fixed Dependabot alerts
+numpy>=1.26.0,<3.0.0
+Pillow>=11.1.0  # Security fix: Out-of-bounds write in PSD processing
+PyWavelets>=1.7.0
+lightgbm>=4.5.0
+ffmpeg-python>=0.2.0
+filelock>=3.17.0  # Security fix: TOCTOU symlink vulnerability
+
+# PPO reinforcement learning (recommended, +5-10% accuracy)
+torch>=2.5.0
+
+# Optional dependencies
+# scikit-learn>=1.5.0  # Only for legacy model scalers
+# magika>=0.6.0        # AI file type detection

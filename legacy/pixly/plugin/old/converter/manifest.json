@@ -1,0 +1,17 @@
+{
+    "id": "bda0d599-abcd-5075-8f54-08dd9afe7dd5",
+    "version": "2.0.0",
+    "platform": "all",
+    "arch": "all",
+    "name": "{{manifest.app.name}}",
+    "logo": "/logo.png",
+    "keywords": ["图像转换", "JXL", "AVIF", "WebP", "GPU加速", "专业转换"],
+    "devTools": false,
+    "fallbackLanguage": "zh_CN",
+    "languages": ["en", "zh_TW", "zh_CN", "ja_JP"],
+    "main": {
+        "url": "index.html",
+        "width": 1280,
+        "height": 800
+    }
+}
