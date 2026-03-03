@@ -159,7 +159,7 @@ fn main() -> anyhow::Result<()> {
                 shared_utils::progress_mode::emit_stderr("   Smart quality matching: DISABLED");
             } else if verbose {
                 shared_utils::progress_mode::emit_stderr(&format!("🎬 {} (for animated→video)", flag_mode.description_en()));
-                shared_utils::progress_mode::emit_stderr("📷 Static images: Always lossless (JPEG→JXL, PNG→JXL)");
+                shared_utils::progress_mode::emit_stderr("📷 Static images: JPEG→JXL lossless; lossless PNG→JXL lossless; lossy PNG (TinyPNG/pngquant)→JXL d=1.0");
             }
             if apple_compat {
                 shared_utils::progress_mode::emit_stderr("🍎 Apple Compatibility: ENABLED (animated WebP → HEVC)");
@@ -734,9 +734,9 @@ fn auto_convert_single_file(
                         input.display()
                     ));
                     shared_utils::progress_mode::emit_stderr(&format!(
-                        "🔄 Static GIF→JXL: {}", input.display()
+                        "🔄 Static GIF→JXL (Lossy d=1.0): {}", input.display()
                     ));
-                    let conv_result = convert_to_jxl(input, &options, 0.0, analysis.hdr_info.as_ref())?;
+                    let conv_result = convert_to_jxl(input, &options, 1.0, analysis.hdr_info.as_ref())?;
                     return Ok(convert_result_to_output(conv_result));
                 }
                 _ => {
@@ -835,26 +835,32 @@ fn auto_convert_single_file(
         }
         (_, false, false) => {
             // Modern lossy static already skipped above; only legacy lossy reach here.
-            // 路由：像素级建议无损则用 0.0，否则 0.1
+            // Palette-quantized sources (lossy PNG / static GIF): try JXL d=1.0.
+            // Size protection will skip automatically if output is larger.
+            let is_palette_quantized = matches!(
+                analysis.format.to_uppercase().as_str(),
+                "PNG" | "GIF"
+            );
             #[allow(deprecated)]
-            let jxl_distance = match &pixel_analysis {
-                Some(q) => {
-                    let rd = &q.routing_decision;
-                    if rd.use_lossless {
-                        0.0
-                    } else {
-                        0.1
+            let jxl_distance = if is_palette_quantized {
+                1.0
+            } else {
+                match &pixel_analysis {
+                    Some(q) => {
+                        let rd = &q.routing_decision;
+                        if rd.use_lossless { 0.0 } else { 0.1 }
                     }
+                    None => 0.1,
                 }
-                None => 0.1,
             };
             verbose_log!(
-                "🔄 Legacy Lossy→JXL ({}): {}",
-                if jxl_distance == 0.0 {
-                    "Lossless"
-                } else {
-                    "Quality 100"
+                "🔄 {} Lossy→JXL ({}): {}",
+                match analysis.format.to_uppercase().as_str() {
+                    "PNG" => "Quantized PNG",
+                    "GIF" => "Static GIF",
+                    _ => "Legacy",
                 },
+                if jxl_distance == 0.0 { "Lossless" } else if jxl_distance <= 0.1 { "Quality 100" } else { "Lossy d=1.0" },
                 input.display()
             );
             convert_to_jxl(input, &options, jxl_distance, analysis.hdr_info.as_ref())?
