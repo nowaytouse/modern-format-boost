@@ -6,6 +6,46 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-03-05
+
+### Bug Fixes
+
+#### Animated Modern Format Detection — Comprehensive Fix
+- **Fixed animated AVIF passthrough bug**: Animated AVIF files (ISOBMFF major_brand `avis` or compatible_brand `msf1`) were incorrectly treated as static images, causing them to be copied to the output directory unchanged instead of being routed through the Apple Compat conversion pipeline (HEVC MP4 / GIF).
+  - **Root cause (2 layers)**:
+    1. `detect_animation()` in `image_detection.rs` had no AVIF branch — the `_ => Ok((false, 1, None))` fallback silently returned non-animated.
+    2. `analyze_avif_image()` in `image_analyzer.rs` hardcoded `is_animated: false`, so even if detection were fixed, the analysis result would still report static.
+  - **Fix**: Added `DetectedFormat::AVIF` branch to `detect_animation()` using the new `is_isobmff_animated_sequence()` helper (reads ftyp box major_brand + compatible_brands for `avis`/`msf1`). Updated `analyze_avif_image()` to call `detect_animation()` and set `is_animated`/`duration_secs` correctly.
+  - **Impact**: Animated AVIF in Apple Compat mode now correctly routes to HEVC MP4 (long/high-res) or GIF (short/low-res) instead of being silently passed through.
+
+- **Fixed animated JXL never detected**: `analyze_jxl_image()` hardcoded `is_animated: false` and `detect_animation()` had no JXL branch.
+  - **Fix**: Added `DetectedFormat::JXL` branch to `detect_animation()` using `is_jxl_animated_via_ffprobe()` (checks ffprobe duration > 0, falls back to jxlinfo "animation" keyword). Updated `analyze_jxl_image()` to call `detect_animation()`.
+  - **Impact**: Animated JXL files now correctly enter the animated conversion pipeline instead of being treated as static JXL (which would skip them entirely as "already optimal").
+
+- **Fixed HEIC/HEIF animation metadata always false**: `analyze_heic_image()` hardcoded `is_animated: false`. While this doesn't affect routing (HEIC/HEIF are intercepted by `is_apple_native` guard), it caused incorrect metadata in analysis results.
+  - **Fix**: Added `is_isobmff_animated_sequence()` call to set correct `is_animated` and `duration_secs`.
+  - **Impact**: Metadata correctness for downstream consumers; no routing behavior change.
+
+- Affected tools: **img-hevc**, **img-av1** (both share `shared_utils` analysis layer)
+
+#### Deep Audit Fixes
+- **Fixed `make_routing_decision()` ignoring `is_animated` parameter**: The `_is_animated` parameter was unused (prefixed underscore), causing animated modern lossy formats (AVIF/JXL/HEIC/HEIF) to return `should_skip: true` even when animated. Now correctly allows animated modern formats to pass through to the animated conversion pipeline.
+  - **File**: `shared_utils/src/image_quality_detector.rs`
+
+- **Fixed img_av1 `copy_on_skip_or_fail` error swallowing**: Two paths in `img_av1/src/conversion_api.rs` (NoConversion skip + compress-mode rejection) used `let _ =` to discard copy errors, silently losing files. Now properly propagates errors. (img_hevc was already fixed in v0.9.8.)
+
+- **Fixed JXL distance format precision loss in fallback path**: `img_hevc/src/lossless_converter.rs` FFmpeg→cjxl fallback pipeline used `{:.1}` (1 decimal) for distance while the primary path used `{:.2}` (2 decimals), causing precision loss (e.g. `d=0.85` → `d=0.9`). Now consistent `{:.2}` everywhere.
+
+- **Fixed `--lossless_jpeg=0` applied to non-JPEG inputs**: `convert_to_jxl_matched()` in both img_hevc and img_av1 unconditionally passed `--lossless_jpeg=0` when `distance > 0`, even for PNG/WebP/TIFF inputs. Now only applied when `input_format` is JPEG.
+
+#### Apple Compat Size/Quality Guard Bypass
+- **Fixed apple_compat mode copying non-playable original on size guard trigger**: In `vid_hevc/src/animated_image.rs`, the `convert_to_hevc_mp4_matched()` size guard (output > input) would fall back to copying the original file in apple_compat mode. However, the original (e.g. animated AVIF) is not playable on Apple devices. A larger HEVC file is always preferable to a non-playable original.
+  - **Fix**: Added `size_guard_active = !options.apple_compat` so the size guard is bypassed entirely in apple_compat mode.
+- **Fixed quality check gate blocking apple_compat HEVC output**: A second guard (`quality_passed=false` when video stream couldn't be compressed below input size) was also discarding the HEVC file and copying the original. Same apple_compat override applied.
+  - **Fix**: Added `quality_or_compat_ok = quality_passed || (apple_compat && SSIM ≥ 0.90)` to allow high-quality HEVC output regardless of file size when in apple_compat mode.
+- **Fixed same size guard in `convert_to_gif_apple_compat()`**: GIF path had an identical size guard that would copy non-playable original; same fix applied.
+- **Impact**: Animated AVIF (and other non-Apple-native animated formats) in apple_compat mode now always produce a playable HEVC MP4 or GIF output, even if larger than the original.
+
 ## [0.9.8] - 2026-03-04
 
 ### Bug Fixes
