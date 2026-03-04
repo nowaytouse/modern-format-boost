@@ -6,6 +6,58 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-03-04
+
+### Bug Fixes
+
+#### Linux ACL Preservation
+- **Fixed `dst` parameter never used bug**: The `preserve_linux_attributes()` function previously used `setfacl --restore=-` which restored ACL to the **source file itself**, completely ignoring the `dst` parameter.
+  - **Root cause**: Piped `setfacl --restore=-` reads ACL from stdin but applies to the file specified, which was missing
+  - **Fix**: Parse ACL output and apply each entry individually using `setfacl -m <entry> <dst>`
+  - **Impact**: Linux file permissions and ACLs now correctly propagate to converted output files
+
+#### Error Propagation
+- **Propagate `copy_on_skip_or_fail` errors**: Multiple conversion paths previously swallowed errors with `let _ =`:
+  - `img_hevc/src/conversion_api.rs`: 2 skip/compress paths
+  - `vid_hevc/src/conversion_api.rs`: 6 paths (5 skip/compress + 1 temp commit)
+  - **Behavior change**: Failures now throw `ImgQualityError::ConversionError` or `VidQualityError::GeneralError` instead of silently returning success
+  - **Impact**: Conversion failures are now properly reported to users instead of fabricating successful results
+
+- **Propagate `commit_temp_to_output` errors**: Apple compatibility fallback path in `vid_hevc` now propagates temp-to-output commit failures with `?` instead of `let _ =`
+
+#### Apple Photos Library Protection
+- **Added Apple Photos library detection**: Prevents direct file manipulation inside `.photoslibrary` / `.photolibrary` packages
+  - Checks at entry points before any processing (img_hevc, img_av1, vid_hevc, vid_av1)
+  - Clear error message with guidance to export photos first
+  - Includes unit tests for detection logic
+  - **Impact**: Prevents accidental corruption of Photos database and data loss
+
+---
+
+### Code Quality
+- **Removed fabricated `ExitStatus::default()` in fallback pipelines**: The FFmpeg→cjxl and ImageMagick→cjxl fallback pipelines previously constructed a fake `std::process::Output { status: ExitStatus::default() }` to signal success — semantically incorrect and fragile. Refactored all fallback paths to early-return with proper `ConversionResult` via `finalize_with_size_check` / `finalize_fallback_jxl`, eliminating fake process output entirely.
+  - Affected files: `img_hevc/src/lossless_converter.rs`, `img_av1/src/lossless_converter.rs`, `shared_utils/src/jxl_utils.rs`
+  - `run_imagemagick_cjxl_pipeline` now returns `Result<(), ...>` instead of `Result<Output, ...>`
+  - `try_imagemagick_fallback` now returns `io::Result<()>` instead of `io::Result<Output>`
+
+## [0.9.1] - 2026-03-04
+
+### Image Conversion & ICC Profiles
+- **Fixed Grayscale PNG + RGB ICC incompatibility**: Resolved an issue where `cjxl` failed on certain grayscale images containing RGB ICC profiles (e.g., `IMG_8321.JPG`).
+  - **Improved Detection**: Refined `is_grayscale_icc_cjxl_error()` logic in `shared_utils` to accurately identify this specific failure mode.
+  - **Automatic Recovery**: The ImageMagick fallback pipeline now correctly triggers a `-strip` retry when this error is detected, removing the problematic ICC profile while preserving 16-bit depth for 16-bit sources.
+- **Enhanced ImageMagick Fallback Pipeline**: Refined the 4-stage retry mechanism:
+  1. Default: 16-bit, preserve metadata.
+  2. Grayscale ICC error: 16-bit + `-strip`.
+  3. 8-bit source failure: 8-bit + `-strip`.
+  4. 16-bit source failure: 16-bit + ICC normalization to sRGB.
+
+### Video Quality Metrics
+- **Quality Metric Diagnostics**: Verified that certain log warnings (CAMBI calculation "failures" or MS-SSIM targets not met) are expected behaviors for specific video content rather than functional bugs.
+
+### Documentation
+- **Consolidated error fix summary**: Merged `ERROR_FIX_SUMMARY.md` into `CHANGELOG.md`.
+
 ## [0.9.0] - 2026-03-03
 
 ### Critical Bug Fixes
