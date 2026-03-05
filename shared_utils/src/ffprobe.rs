@@ -78,10 +78,41 @@ pub struct FFprobeResult {
     pub has_subtitles: bool,
     /// Codec name of the first subtitle stream (e.g. "srt", "ass", "mov_text", "hdmv_pga_subtitle")
     pub subtitle_codec: Option<String>,
+    /// Variable frame rate detected (r_frame_rate != avg_frame_rate)
+    pub is_variable_frame_rate: bool,
 }
 
 pub fn is_ffprobe_available() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok()
+}
+
+/// Enhanced VFR detection with slow-motion video handling
+fn detect_vfr_enhanced(
+    video_stream: &serde_json::Value,
+    r_frame_rate: f64,
+    avg_frame_rate: f64,
+    format_name: &str,
+) -> bool {
+    if r_frame_rate <= 0.0 || avg_frame_rate <= 0.0 {
+        return false;
+    }
+
+    // Slow-motion detection (separate logic for reliability)
+    if (format_name.contains("mov") || format_name.contains("mp4")) && avg_frame_rate >= 60.0 {
+        // Check for Apple's slow-mo tag (most reliable indicator)
+        if video_stream["tags"]["com.apple.quicktime.fullframerate"].is_string() {
+            return true;
+        }
+
+        // Check for significant frame rate ratio (recording vs playback)
+        if r_frame_rate / avg_frame_rate > 2.0 {
+            return true;
+        }
+    }
+
+    // Standard VFR detection with 2% threshold
+    let diff_ratio = (r_frame_rate - avg_frame_rate).abs() / r_frame_rate;
+    diff_ratio > 0.02
 }
 
 pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
@@ -179,6 +210,15 @@ pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
     let height = video_stream["height"].as_u64().unwrap_or(0) as u32;
 
     let frame_rate = parse_frame_rate(video_stream["r_frame_rate"].as_str().unwrap_or("0/1"));
+    let avg_frame_rate = parse_frame_rate(video_stream["avg_frame_rate"].as_str().unwrap_or("0/1"));
+
+    // Enhanced VFR detection with slow-motion handling
+    let is_variable_frame_rate = detect_vfr_enhanced(
+        video_stream,
+        frame_rate,
+        avg_frame_rate,
+        &format_name,
+    );
 
     let frame_count = video_stream["nb_frames"]
         .as_str()
@@ -274,6 +314,7 @@ pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
         is_hdr10_plus: hdr.is_hdr10_plus,
         has_subtitles,
         subtitle_codec,
+        is_variable_frame_rate,
     })
 }
 

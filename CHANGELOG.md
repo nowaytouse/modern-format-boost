@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 **Version scheme:** As of this release, the project uses **0.8.x** versioning (replacing the previous 8.x scheme).
 
+## [0.9.9-3] - 2026-03-05
+
+### Apple Compatibility Enhancements
+
+#### Improved Variable Frame Rate (VFR) detection for iPhone slow-motion videos
+- **Enhanced VFR detection algorithm**: iPhone slow-motion videos use variable frame rate (VFR) to achieve the slow-motion effect. Without proper handling, ffmpeg converts VFR to constant frame rate (CFR), losing the slow-motion timing.
+  - **Increased threshold from 1% to 2%**: Reduces false positives from minor frame rate variations in standard CFR videos.
+  - **Apple slow-motion detection**: Checks for `com.apple.quicktime.fullframerate` tag (Apple's private metadata for slow-mo videos) - the most reliable indicator.
+  - **Frame rate ratio analysis**: For MOV/MP4 with avg_frame_rate ≥ 60fps, detects slow-mo when r_frame_rate / avg_frame_rate > 2 (recording rate significantly higher than playback rate).
+  - **Removed unreliable indicators**: Eliminated checks for deprecated `codec_time_base`, generic `timecode` tags, and `start_time` which are common in normal CFR videos.
+  - **Preservation**: When VFR is detected, video conversion automatically adds `-vsync vfr` to ffmpeg arguments, preserving the variable frame rate in the output.
+  - **Impact**: Significantly reduced false positives while accurately detecting actual VFR content including iPhone slow-motion recordings.
+
+#### AAE file handling for Apple Photos editing metadata
+- **Added AAE file detection and handling**: AAE (Apple Adjustment Envelope) files store photo editing metadata from iPhone/Photos.app. When source images are converted to modern formats, AAE files become orphaned and lose their association.
+  - **Function**: Added `handle_aae_file()` in `shared_utils/src/conversion.rs` to detect and handle AAE files (case-insensitive .aae/.AAE).
+  - **Apple Compat mode**: AAE files are migrated to the output directory alongside converted images, preserving editing metadata.
+  - **Non-compat mode**: Orphaned AAE files are deleted to avoid clutter.
+  - **Impact**: Photo editing metadata is preserved in Apple Compat workflows, preventing loss of editing history.
+
 ## [Unreleased]
 
 ## [0.9.9-2] - 2026-03-05
