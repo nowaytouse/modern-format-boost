@@ -15,6 +15,115 @@ use shared_utils::conversion::{
     determine_output_path_with_base, is_already_processed, mark_as_processed,
 };
 
+/// Extract frames from animated WebP using webpmux and create APNG with correct timing
+fn extract_webp_to_apng(input: &Path, output_apng: &Path, verbose: bool) -> Result<()> {
+    // Create temporary directory for frames
+    let temp_dir = tempfile::Builder::new()
+        .prefix("webp_frames_")
+        .tempdir()
+        .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp dir: {}", e)))?;
+    let temp_dir_path = temp_dir.path();
+    
+    // Get WebP info to determine frame count and duration
+    let webpmux_info = Command::new("webpmux")
+        .arg("-info")
+        .arg(shared_utils::safe_path_arg(input).as_ref())
+        .output()
+        .map_err(|e| VidQualityError::ConversionError(format!("webpmux not found: {}", e)))?;
+    
+    if !webpmux_info.status.success() {
+        return Err(VidQualityError::ConversionError("webpmux -info failed".to_string()));
+    }
+    
+    let info_str = String::from_utf8_lossy(&webpmux_info.stdout);
+    
+    // Parse frame count and duration
+    let frame_count = info_str.lines()
+        .find(|l| l.contains("Number of frames:"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or_else(|| VidQualityError::ConversionError("Failed to parse frame count".to_string()))?;
+    
+    // Parse duration from first frame (assuming all frames have same duration)
+    let frame_duration_ms = info_str.lines()
+        .find(|l| l.contains("duration"))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find_map(|s| s.parse::<u32>().ok())
+        })
+        .unwrap_or(100); // Default to 100ms if parsing fails
+    
+    let fps = 1000.0 / frame_duration_ms as f64;
+    
+    if verbose {
+        eprintln!("   📊 WebP: {} frames, {}ms/frame, {:.2}fps", frame_count, frame_duration_ms, fps);
+    }
+    
+    // Extract each frame using webpmux and convert to PNG
+    for i in 1..=frame_count {
+        let frame_webp_path = temp_dir_path.join(format!("frame_{:04}.webp", i));
+        let frame_png_path = temp_dir_path.join(format!("frame_{:04}.png", i));
+        
+        // Extract frame as WebP
+        let extract_result = Command::new("webpmux")
+            .arg("-get")
+            .arg("frame")
+            .arg(i.to_string())
+            .arg(shared_utils::safe_path_arg(input).as_ref())
+            .arg("-o")
+            .arg(&frame_webp_path)
+            .output()
+            .map_err(|e| VidQualityError::ConversionError(format!("webpmux extract failed: {}", e)))?;
+        
+        if !extract_result.status.success() {
+            return Err(VidQualityError::ConversionError(format!("Failed to extract frame {}", i)));
+        }
+        
+        // Convert WebP frame to PNG using FFmpeg
+        let convert_result = Command::new("ffmpeg")
+            .arg("-y")
+            .arg("-i")
+            .arg(&frame_webp_path)
+            .arg(&frame_png_path)
+            .output()
+            .map_err(|e| VidQualityError::ConversionError(format!("FFmpeg WebP→PNG conversion failed: {}", e)))?;
+        
+        if !convert_result.status.success() {
+            let stderr = String::from_utf8_lossy(&convert_result.stderr);
+            return Err(VidQualityError::ConversionError(format!("Failed to convert frame {} to PNG: {}", i, stderr)));
+        }
+    }
+    
+    // Create APNG from PNG sequence using FFmpeg
+    let pattern = temp_dir_path.join("frame_%04d.png");
+    let ffmpeg_result = Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-r")  // Use -r for input frame rate
+        .arg(fps.to_string())
+        .arg("-i")
+        .arg(&pattern)
+        .arg("-c:v")
+        .arg("apng")  // Use apng codec, not png
+        .arg("-f")
+        .arg("apng")
+        .arg("-plays")
+        .arg("0") // Loop forever
+        .arg(shared_utils::safe_path_arg(output_apng).as_ref())
+        .output()
+        .map_err(|e| VidQualityError::ConversionError(format!("FFmpeg APNG creation failed: {}", e)))?;
+    
+    if !ffmpeg_result.status.success() {
+        let stderr = String::from_utf8_lossy(&ffmpeg_result.stderr);
+        return Err(VidQualityError::ConversionError(format!("FFmpeg APNG creation failed: {}", stderr)));
+    }
+    
+    if verbose {
+        eprintln!("   ✅ WebP → APNG conversion successful ({} frames, {:.2}fps)", frame_count, fps);
+    }
+    
+    Ok(())
+}
+
 fn get_output_path(
     input: &Path,
     extension: &str,
@@ -186,6 +295,13 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
     }
 
     let input_size = fs::metadata(input)?.len();
+    
+    let input_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+    
     let ext = if options.apple_compat { "mov" } else { "mp4" };
     let output = get_output_path(input, ext, options)?;
 
@@ -195,17 +311,145 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
 
     let temp_output = shared_utils::conversion::temp_path_for_output(&output);
 
-    let (width, height) = get_input_dimensions(input)?;
+    // Special handling for animated JXL: FFmpeg's jpegxl_anim decoder is incomplete
+    // and cannot properly decode animated JXL files. We must use djxl to convert to APNG first.
+    // Special handling for animated WebP: FFmpeg's WebP decoder is unreliable for animated WebP.
+    // We must use webpmux to extract frames and create APNG with correct timing.
+    let (actual_input, temp_apng_file): (std::path::PathBuf, Option<tempfile::NamedTempFile>) = 
+        if input_ext == "jxl" {
+            if options.verbose {
+                eprintln!("   🔧 Detected JXL format, pre-converting to APNG (FFmpeg's jpegxl_anim decoder is incomplete)");
+            }
+            
+            // Check if djxl is available
+            if which::which("djxl").is_err() {
+                tracing::warn!(input = %input.display(), "djxl not found; cannot process animated JXL");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: djxl not found (required for animated JXL)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("djxl_not_found".to_string()),
+                });
+            }
+            
+            // Create temporary APNG file
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            
+            // Convert JXL to APNG using djxl
+            let djxl_result = Command::new("djxl")
+                .arg(shared_utils::safe_path_arg(input).as_ref())
+                .arg(shared_utils::safe_path_arg(&temp_apng_path).as_ref())
+                .output();
+            
+            match djxl_result {
+                Ok(output) if output.status.success() && temp_apng_path.exists() => {
+                    if options.verbose {
+                        eprintln!("   ✅ JXL → APNG conversion successful");
+                    }
+                    (temp_apng_path, Some(temp_apng))
+                }
+                _ => {
+                    tracing::warn!(input = %input.display(), "djxl conversion failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: "JXL → APNG conversion failed (djxl error)".to_string(),
+                        skipped: true,
+                        skip_reason: Some("djxl_failed".to_string()),
+                    });
+                }
+            }
+        } else if input_ext == "webp" {
+            if options.verbose {
+                eprintln!("   🔧 Detected WebP format, extracting frames with webpmux");
+            }
+            
+            // Check if webpmux is available
+            if which::which("webpmux").is_err() {
+                tracing::warn!(input = %input.display(), "webpmux not found; cannot process animated WebP");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: webpmux not found (required for animated WebP)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("webpmux_not_found".to_string()),
+                });
+            }
+            
+            // Create temporary APNG file
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            
+            // Extract WebP frames and create APNG with correct timing
+            match extract_webp_to_apng(input, &temp_apng_path, options.verbose) {
+                Ok(_) => (temp_apng_path, Some(temp_apng)),
+                Err(e) => {
+                    tracing::warn!(input = %input.display(), error = %e, "WebP extraction failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: format!("WebP extraction failed: {}", e),
+                        skipped: true,
+                        skip_reason: Some("webp_extraction_failed".to_string()),
+                    });
+                }
+            }
+        } else {
+            (input.to_path_buf(), None)
+        };
+
+    let (width, height) = get_input_dimensions(&actual_input)?;
     let vf_args = shared_utils::get_ffmpeg_dimension_args(width, height, false);
 
     let max_threads = get_max_threads(options);
     let x265_params = format!("log-level=error:pools={}", max_threads);
     
-    // Probe to get stream index for multi-stream files (animated AVIF/HEIC/WebP)
+    // Probe ORIGINAL input to get stream index for multi-stream files (animated AVIF/HEIC)
+    // For JXL/WebP, actual_input is APNG (single stream), so we probe the original input
     let stream_idx = if let Ok(probe) = shared_utils::probe_video(input) {
         probe.stream_index
     } else {
         0 // Default to first stream
+    };
+    
+    // For APNG (converted from JXL/WebP), stream_idx should be 0 since APNG is single-stream
+    // For AVIF/HEIC with multiple streams, use the stream_idx from probe
+    let effective_stream_idx = if input_ext == "jxl" || input_ext == "webp" {
+        0 // APNG is always single-stream
+    } else {
+        stream_idx
     };
     
     let mut cmd = Command::new("ffmpeg");
@@ -213,9 +457,9 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
         .arg("-threads")
         .arg(max_threads.to_string())
         .arg("-i")
-        .arg(shared_utils::safe_path_arg(input).as_ref())
+        .arg(shared_utils::safe_path_arg(&actual_input).as_ref())
         .arg("-map")
-        .arg(format!("0:{}", stream_idx))  // Select the correct stream
+        .arg(format!("0:{}", effective_stream_idx))  // Select the correct stream
         // NO -r parameter: preserve original frame rate
         .arg("-c:v")
         .arg("libx265")
@@ -234,6 +478,9 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
 
     cmd.arg(shared_utils::safe_path_arg(&temp_output).as_ref());
     let result = cmd.output();
+
+    // Clean up temporary APNG file if it was created
+    drop(temp_apng_file);
 
     match result {
         Ok(output_cmd) if output_cmd.status.success() => {
@@ -375,6 +622,13 @@ pub fn convert_to_hevc_mp4_matched(
     }
 
     let input_size = fs::metadata(input)?.len();
+    
+    let input_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+    
     let ext = if options.apple_compat { "mov" } else { "mp4" };
     let output = get_output_path(input, ext, options)?;
 
@@ -384,7 +638,184 @@ pub fn convert_to_hevc_mp4_matched(
 
     let temp_output = shared_utils::conversion::temp_path_for_output(&output);
 
-    let (width, height) = get_input_dimensions(input)?;
+    // Special handling for animated JXL/WebP: pre-convert to APNG
+    let (actual_input, temp_apng_file): (std::path::PathBuf, Option<tempfile::NamedTempFile>) = 
+        if input_ext == "jxl" {
+            if options.verbose {
+                eprintln!("   🔧 Detected JXL format, pre-converting to APNG (FFmpeg's jpegxl_anim decoder is incomplete)");
+            }
+            if which::which("djxl").is_err() {
+                tracing::warn!(input = %input.display(), "djxl not found; cannot process animated JXL");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: djxl not found (required for animated JXL)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("djxl_not_found".to_string()),
+                });
+            }
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            let djxl_result = Command::new("djxl")
+                .arg(shared_utils::safe_path_arg(input).as_ref())
+                .arg(shared_utils::safe_path_arg(&temp_apng_path).as_ref())
+                .output();
+            match djxl_result {
+                Ok(output) if output.status.success() && temp_apng_path.exists() => {
+                    if options.verbose {
+                        eprintln!("   ✅ JXL → APNG conversion successful");
+                    }
+                    (temp_apng_path, Some(temp_apng))
+                }
+                _ => {
+                    tracing::warn!(input = %input.display(), "djxl conversion failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: "JXL → APNG conversion failed (djxl error)".to_string(),
+                        skipped: true,
+                        skip_reason: Some("djxl_failed".to_string()),
+                    });
+                }
+            }
+        } else if input_ext == "webp" {
+            if options.verbose {
+                eprintln!("   🔧 Detected WebP format, extracting frames with webpmux");
+            }
+            
+            // Check if webpmux is available
+            if which::which("webpmux").is_err() {
+                tracing::warn!(input = %input.display(), "webpmux not found; cannot process animated WebP");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: webpmux not found (required for animated WebP)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("webpmux_not_found".to_string()),
+                });
+            }
+            
+            // Create temporary APNG file
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            
+            // Extract WebP frames and create APNG with correct timing
+            match extract_webp_to_apng(input, &temp_apng_path, options.verbose) {
+                Ok(_) => (temp_apng_path, Some(temp_apng)),
+                Err(e) => {
+                    tracing::warn!(input = %input.display(), error = %e, "WebP extraction failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: format!("WebP extraction failed: {}", e),
+                        skipped: true,
+                        skip_reason: Some("webp_extraction_failed".to_string()),
+                    });
+                }
+            }
+        } else {
+            (input.to_path_buf(), None)
+        };
+
+    // For multi-stream AVIF/HEIC, convert the correct stream to APNG
+    // This ensures explore functions work with the correct stream
+    let (final_input, temp_stream_file): (std::path::PathBuf, Option<tempfile::NamedTempFile>) = 
+        if (input_ext == "avif" || input_ext == "heic" || input_ext == "heif") && temp_apng_file.is_none() {
+            if let Ok(probe) = shared_utils::probe_video(input) {
+                // Check if there are multiple video streams
+                let stream_count_output = Command::new("ffprobe")
+                    .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0"])
+                    .arg(shared_utils::safe_path_arg(input).as_ref())
+                    .output();
+                
+                let has_multiple_streams = stream_count_output
+                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().count() > 1)
+                    .unwrap_or(false);
+                
+                if has_multiple_streams && probe.stream_index > 0 {
+                    if options.verbose {
+                        eprintln!("   🔧 Multi-stream {} detected, converting stream {} to APNG ({} frames)", 
+                            input_ext.to_uppercase(), probe.stream_index, probe.frame_count);
+                    }
+                    
+                    // Create temporary APNG file
+                    let temp_stream = tempfile::Builder::new()
+                        .suffix(".apng")
+                        .tempfile()
+                        .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+                    let temp_stream_path = temp_stream.path().to_path_buf();
+                    
+                    // Convert the correct stream to APNG using FFmpeg
+                    let extract_result = Command::new("ffmpeg")
+                        .arg("-y")
+                        .arg("-i")
+                        .arg(shared_utils::safe_path_arg(input).as_ref())
+                        .arg("-map")
+                        .arg(format!("0:{}", probe.stream_index))
+                        .arg("-c:v")
+                        .arg("apng")
+                        .arg("-f")
+                        .arg("apng")
+                        .arg("-plays")
+                        .arg("0")
+                        .arg(shared_utils::safe_path_arg(&temp_stream_path).as_ref())
+                        .output();
+                    
+                    match extract_result {
+                        Ok(output) if output.status.success() && temp_stream_path.exists() => {
+                            if options.verbose {
+                                eprintln!("   ✅ Stream → APNG conversion successful");
+                            }
+                            (temp_stream_path, Some(temp_stream))
+                        }
+                        _ => {
+                            if options.verbose {
+                                eprintln!("   ⚠️  Stream conversion failed, using original file");
+                            }
+                            (actual_input, None)
+                        }
+                    }
+                } else {
+                    (actual_input, None)
+                }
+            } else {
+                (actual_input, None)
+            }
+        } else {
+            (actual_input, None)
+        };
+
+    let (width, height) = get_input_dimensions(&final_input)?;
     let vf_args = shared_utils::get_ffmpeg_dimension_args(width, height, has_alpha);
 
     let flag_mode = options
@@ -411,7 +842,7 @@ pub fn convert_to_hevc_mp4_matched(
 
     let explore_result = if flag_mode.is_ultimate() {
         shared_utils::explore_hevc_with_gpu_coarse_ultimate(
-            input,
+            &final_input,
             &temp_output,
             vf_args,
             initial_crf,
@@ -420,7 +851,7 @@ pub fn convert_to_hevc_mp4_matched(
         )
     } else {
         shared_utils::explore_hevc_with_gpu_coarse(
-            input,
+            &final_input,
             &temp_output,
             vf_args,
             initial_crf,
@@ -428,6 +859,10 @@ pub fn convert_to_hevc_mp4_matched(
         )
     }
     .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+
+    // Clean up temporary files
+    drop(temp_apng_file);
+    drop(temp_stream_file);
 
     for log in &explore_result.log {
         eprintln!("{}", log);
@@ -821,19 +1256,147 @@ pub fn convert_to_gif_apple_compat(
 
     let temp_output = shared_utils::conversion::temp_path_for_output(&output);
 
-    let (width, height) = get_input_dimensions(input)?;
+    // Special handling for animated JXL: FFmpeg's jpegxl_anim decoder is incomplete
+    // and cannot properly decode animated JXL files. We must use djxl to convert to APNG first.
+    // Special handling for animated WebP: FFmpeg's WebP decoder is unreliable for animated WebP.
+    // We must use webpmux to extract frames and create APNG with correct timing.
+    let (actual_input, temp_apng_file): (std::path::PathBuf, Option<tempfile::NamedTempFile>) = 
+        if input_ext == "jxl" {
+            if options.verbose {
+                eprintln!("   🔧 Detected JXL format, pre-converting to APNG (FFmpeg's jpegxl_anim decoder is incomplete)");
+            }
+            
+            // Check if djxl is available
+            if which::which("djxl").is_err() {
+                tracing::warn!(input = %input.display(), "djxl not found; cannot process animated JXL");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: djxl not found (required for animated JXL)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("djxl_not_found".to_string()),
+                });
+            }
+            
+            // Create temporary APNG file
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            
+            // Convert JXL to APNG using djxl
+            let djxl_result = Command::new("djxl")
+                .arg(shared_utils::safe_path_arg(input).as_ref())
+                .arg(shared_utils::safe_path_arg(&temp_apng_path).as_ref())
+                .output();
+            
+            match djxl_result {
+                Ok(output) if output.status.success() && temp_apng_path.exists() => {
+                    if options.verbose {
+                        eprintln!("   ✅ JXL → APNG conversion successful");
+                    }
+                    (temp_apng_path, Some(temp_apng))
+                }
+                _ => {
+                    tracing::warn!(input = %input.display(), "djxl conversion failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: "JXL → APNG conversion failed (djxl error)".to_string(),
+                        skipped: true,
+                        skip_reason: Some("djxl_failed".to_string()),
+                    });
+                }
+            }
+        } else if input_ext == "webp" {
+            if options.verbose {
+                eprintln!("   🔧 Detected WebP format, extracting frames with webpmux");
+            }
+            
+            // Check if webpmux is available
+            if which::which("webpmux").is_err() {
+                tracing::warn!(input = %input.display(), "webpmux not found; cannot process animated WebP");
+                copy_original_on_skip(input, options);
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: webpmux not found (required for animated WebP)".to_string(),
+                    skipped: true,
+                    skip_reason: Some("webpmux_not_found".to_string()),
+                });
+            }
+            
+            // Create temporary APNG file
+            let temp_apng = tempfile::Builder::new()
+                .suffix(".apng")
+                .tempfile()
+                .map_err(|e| VidQualityError::ConversionError(format!("Failed to create temp APNG: {}", e)))?;
+            let temp_apng_path = temp_apng.path().to_path_buf();
+            
+            // Extract WebP frames and create APNG with correct timing
+            match extract_webp_to_apng(input, &temp_apng_path, options.verbose) {
+                Ok(_) => (temp_apng_path, Some(temp_apng)),
+                Err(e) => {
+                    tracing::warn!(input = %input.display(), error = %e, "WebP extraction failed");
+                    copy_original_on_skip(input, options);
+                    mark_as_processed(input);
+                    return Ok(ConversionResult {
+                        success: false,
+                        input_path: input.display().to_string(),
+                        output_path: None,
+                        input_size,
+                        output_size: None,
+                        size_reduction: None,
+                        message: format!("WebP extraction failed: {}", e),
+                        skipped: true,
+                        skip_reason: Some("webp_extraction_failed".to_string()),
+                    });
+                }
+            }
+        } else {
+            (input.to_path_buf(), None)
+        };
+
+    let (width, height) = get_input_dimensions(&actual_input)?;
     
-    // Probe to get stream index for multi-stream files
+    // Probe ORIGINAL input to get stream index for multi-stream files (animated AVIF/HEIC)
+    // For JXL/WebP, actual_input is APNG (single stream), so we probe the original input
     let stream_idx = if let Ok(probe) = shared_utils::probe_video(input) {
         probe.stream_index
     } else {
         0
     };
     
+    // For APNG (converted from JXL/WebP), stream_idx should be 0 since APNG is single-stream
+    // For AVIF/HEIC with multiple streams, use the stream_idx from probe
+    let effective_stream_idx = if input_ext == "jxl" || input_ext == "webp" {
+        0 // APNG is always single-stream
+    } else {
+        stream_idx
+    };
+    
     // Check if file has multiple video streams
     let has_multiple_streams = if let Ok(output) = std::process::Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=index", "-of", "csv=p=0"])
-        .arg(input)
+        .arg(&actual_input)
         .output()
     {
         String::from_utf8_lossy(&output.stdout).lines().count() > 1
@@ -841,199 +1404,172 @@ pub fn convert_to_gif_apple_compat(
         false
     };
 
-    let temp_output = shared_utils::conversion::temp_path_for_output(&output);
-
-    // For multi-stream files (animated AVIF/HEIC), use FFmpeg directly with stream selection
-    // ImageMagick cannot select specific streams and will only process the first one
-    // For single-stream files, try ImageMagick first (better for WebP ANIM/ANMF)
-    let magick_ok = if has_multiple_streams {
-        false // Skip ImageMagick for multi-stream files
-    } else {
-        // ImageMagick first — it handles WebP ANIM/ANMF which ffmpeg 8.x cannot decode
-        let res = Command::new("magick")
-            .arg(shared_utils::safe_path_arg(input).as_ref())
-            .arg("-coalesce")
-            .arg("-layers")
-            .arg("optimize")
+    // Use FFmpeg high-quality single-pass palette method for all formats
+    // This ensures consistent quality across all animated formats (AVIF/WebP/JXL/HEIC/etc)
+    // Note: JXL is pre-converted to APNG above due to FFmpeg's incomplete jpegxl_anim decoder
+    let ffmpeg_ok = {
+        let filter = if has_multiple_streams {
+            // Multi-stream: specify stream in filter
+            format!(
+                "[0:{}]scale={}:{}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse=dither=bayer",
+                effective_stream_idx, width, height
+            )
+        } else {
+            // Single-stream: simple filter
+            format!(
+                "scale={}:{}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse=dither=bayer",
+                width, height
+            )
+        };
+        
+        let res = Command::new("ffmpeg")
+            .arg("-y")
+            .arg("-i")
+            .arg(shared_utils::safe_path_arg(&actual_input).as_ref())
+            .arg("-filter_complex")
+            .arg(&filter)
             .arg(shared_utils::safe_path_arg(&temp_output).as_ref())
-            .output()
-            .or_else(|_| {
-                Command::new("convert")
-                    .arg(shared_utils::safe_path_arg(input).as_ref())
-                    .arg("-coalesce")
-                    .arg("-layers")
-                    .arg("optimize")
-                    .arg(shared_utils::safe_path_arg(&temp_output).as_ref())
-                    .output()
-            });
+            .output();
         matches!(res, Ok(o) if o.status.success() && temp_output.exists())
     };
 
-    if !magick_ok {
+    // Clean up temporary APNG file if it was created
+    drop(temp_apng_file);
+
+    if !ffmpeg_ok {
+        // FFmpeg conversion failed — copy original so data is not lost
         let _ = fs::remove_file(&temp_output);
-        // Use FFmpeg with high-quality palette method (reference: animate-avif doc)
-        // Single-pass with split + palettegen + paletteuse for best quality
-        let ffmpeg_ok = {
-            let filter = if has_multiple_streams {
-                // Multi-stream: specify stream in filter
-                format!(
-                    "[0:{}]scale={}:{}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse=dither=bayer",
-                    stream_idx, width, height
-                )
-            } else {
-                // Single-stream: simple filter
-                format!(
-                    "scale={}:{}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse=dither=bayer",
-                    width, height
-                )
-            };
-            
-            let res = Command::new("ffmpeg")
-                .arg("-y")
-                .arg("-i")
-                .arg(shared_utils::safe_path_arg(input).as_ref())
-                .arg("-filter_complex")
-                .arg(&filter)
-                .arg(shared_utils::safe_path_arg(&temp_output).as_ref())
-                .output();
-            matches!(res, Ok(o) if o.status.success() && temp_output.exists())
-        };
-
-        if !ffmpeg_ok {
-            // Both encoders failed — copy original so data is not lost.
-            let _ = fs::remove_file(&temp_output);
-            tracing::warn!(input = %input.display(), "GIF conversion failed (ImageMagick + ffmpeg both failed); copying original");
-            copy_original_on_skip(input, options);
-            mark_as_processed(input);
-            let input_size_fb = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-            return Ok(ConversionResult {
-                success: false,
-                input_path: input.display().to_string(),
-                output_path: None,
-                input_size: input_size_fb,
-                output_size: None,
-                size_reduction: None,
-                message: "GIF conversion failed (ImageMagick + ffmpeg both unavailable); original copied".to_string(),
-                skipped: true,
-                skip_reason: Some("gif_encode_failed".to_string()),
-            });
-        }
+        tracing::warn!(input = %input.display(), "GIF conversion failed (FFmpeg unavailable or failed); copying original");
+        copy_original_on_skip(input, options);
+        mark_as_processed(input);
+        let input_size_fb = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        return Ok(ConversionResult {
+            success: false,
+            input_path: input.display().to_string(),
+            output_path: None,
+            input_size: input_size_fb,
+            output_size: None,
+            size_reduction: None,
+            message: "GIF conversion failed (FFmpeg unavailable or failed); original copied".to_string(),
+            skipped: true,
+            skip_reason: Some("gif_encode_failed".to_string()),
+        });
     }
 
-    {
-        let output_size = fs::metadata(&temp_output)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if output_size == 0 || get_input_dimensions(&temp_output).is_err() {
-            let _ = fs::remove_file(&temp_output);
-            tracing::warn!(input = %input.display(), "GIF output invalid (empty or unreadable); copying original");
-            copy_original_on_skip(input, options);
-            mark_as_processed(input);
-            return Ok(ConversionResult {
-                success: false,
-                input_path: input.display().to_string(),
-                output_path: None,
-                input_size,
-                output_size: None,
-                size_reduction: None,
-                message: "GIF output invalid; original copied".to_string(),
-                skipped: true,
-                skip_reason: Some("gif_invalid_output".to_string()),
-            });
-        }
-            let reduction = 1.0 - (output_size as f64 / input_size as f64);
-
-            let tolerance_ratio = if options.allow_size_tolerance {
-                1.01
-            } else {
-                1.0
-            };
-            let max_allowed_size = (input_size as f64 * tolerance_ratio) as u64;
-
-            // apple_compat: compatibility takes priority — a playable GIF is always
-            // better than a non-playable original (e.g. animated AVIF).
-            let size_guard_active = !options.apple_compat;
-
-            if size_guard_active && output_size > max_allowed_size {
-                let size_increase_pct = ((output_size as f64 / input_size as f64) - 1.0) * 100.0;
-                if let Err(e) = fs::remove_file(&temp_output) {
-                    eprintln!("⚠️ [cleanup] Failed to remove oversized GIF output: {}", e);
-                }
-                if options.allow_size_tolerance {
-                    eprintln!(
-                        "   ⏭️  Skipping: GIF output larger than input by {:.1}% (tolerance: 1.0%)",
-                        size_increase_pct
-                    );
-                } else {
-                    eprintln!(
-                        "   ⏭️  Skipping: GIF output larger than input by {:.1}% (strict mode: no tolerance)",
-                        size_increase_pct
-                    );
-                }
-                eprintln!(
-                    "   📊 Size comparison: {} → {} bytes (+{:.1}%)",
-                    input_size, output_size, size_increase_pct
-                );
-                copy_original_on_skip(input, options);
-                mark_as_processed(input);
-                return Ok(ConversionResult {
-                    success: true,
-                    input_path: input.display().to_string(),
-                    output_path: None,
-                    input_size,
-                    output_size: None,
-                    size_reduction: None,
-                    message: format!(
-                        "Skipped: GIF output larger than input by {:.1}% (tolerance exceeded)",
-                        size_increase_pct
-                    ),
-                    skipped: true,
-                    skip_reason: Some("size_increase_beyond_tolerance".to_string()),
-                });
-            }
-
-            if !shared_utils::conversion::commit_temp_to_output(&temp_output, &output, options.force)? {
-                return Ok(ConversionResult {
-                    success: true,
-                    input_path: input.display().to_string(),
-                    output_path: Some(output.display().to_string()),
-                    input_size,
-                    output_size: Some(fs::metadata(&output)?.len()),
-                    size_reduction: None,
-                    message: "Skipped: Output already exists".to_string(),
-                    skipped: true,
-                    skip_reason: Some("exists".to_string()),
-                });
-            }
-
-            shared_utils::copy_metadata(input, &output);
-            mark_as_processed(input);
-
-            if options.should_delete_original() {
-                let _ = shared_utils::conversion::safe_delete_original(
-                    input,
-                    &output,
-                    shared_utils::conversion::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE,
-                );
-            }
-
-            let reduction_pct = reduction * 100.0;
-            let message = if reduction >= 0.0 {
-                format!("GIF (Apple Compat): size reduced {:.1}%", reduction_pct)
-            } else {
-                format!("GIF (Apple Compat): size increased {:.1}%", -reduction_pct)
-            };
-
-            Ok(ConversionResult {
-                success: true,
-                input_path: input.display().to_string(),
-                output_path: Some(output.display().to_string()),
-                input_size,
-                output_size: Some(output_size),
-                size_reduction: Some(reduction_pct),
-                message,
-                skipped: false,
-                skip_reason: None,
-            })
+    // Validate output
+    let output_size = fs::metadata(&temp_output)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if output_size == 0 || get_input_dimensions(&temp_output).is_err() {
+        let _ = fs::remove_file(&temp_output);
+        tracing::warn!(input = %input.display(), "GIF output invalid (empty or unreadable); copying original");
+        copy_original_on_skip(input, options);
+        mark_as_processed(input);
+        return Ok(ConversionResult {
+            success: false,
+            input_path: input.display().to_string(),
+            output_path: None,
+            input_size,
+            output_size: None,
+            size_reduction: None,
+            message: "GIF output invalid; original copied".to_string(),
+            skipped: true,
+            skip_reason: Some("gif_invalid_output".to_string()),
+        });
     }
+
+    let reduction = 1.0 - (output_size as f64 / input_size as f64);
+
+    let tolerance_ratio = if options.allow_size_tolerance {
+        1.01
+    } else {
+        1.0
+    };
+    let max_allowed_size = (input_size as f64 * tolerance_ratio) as u64;
+
+    // apple_compat: compatibility takes priority — a playable GIF is always
+    // better than a non-playable original (e.g. animated AVIF).
+    let size_guard_active = !options.apple_compat;
+
+    if size_guard_active && output_size > max_allowed_size {
+        let size_increase_pct = ((output_size as f64 / input_size as f64) - 1.0) * 100.0;
+        if let Err(e) = fs::remove_file(&temp_output) {
+            eprintln!("⚠️ [cleanup] Failed to remove oversized GIF output: {}", e);
+        }
+        if options.allow_size_tolerance {
+            eprintln!(
+                "   ⏭️  Skipping: GIF output larger than input by {:.1}% (tolerance: 1.0%)",
+                size_increase_pct
+            );
+        } else {
+            eprintln!(
+                "   ⏭️  Skipping: GIF output larger than input by {:.1}% (strict mode: no tolerance)",
+                size_increase_pct
+            );
+        }
+        eprintln!(
+            "   📊 Size comparison: {} → {} bytes (+{:.1}%)",
+            input_size, output_size, size_increase_pct
+        );
+        copy_original_on_skip(input, options);
+        mark_as_processed(input);
+        return Ok(ConversionResult {
+            success: true,
+            input_path: input.display().to_string(),
+            output_path: None,
+            input_size,
+            output_size: None,
+            size_reduction: None,
+            message: format!(
+                "Skipped: GIF output larger than input by {:.1}% (tolerance exceeded)",
+                size_increase_pct
+            ),
+            skipped: true,
+            skip_reason: Some("size_increase_beyond_tolerance".to_string()),
+        });
+    }
+
+    if !shared_utils::conversion::commit_temp_to_output(&temp_output, &output, options.force)? {
+        return Ok(ConversionResult {
+            success: true,
+            input_path: input.display().to_string(),
+            output_path: Some(output.display().to_string()),
+            input_size,
+            output_size: Some(fs::metadata(&output)?.len()),
+            size_reduction: None,
+            message: "Skipped: Output already exists".to_string(),
+            skipped: true,
+            skip_reason: Some("exists".to_string()),
+        });
+    }
+
+    shared_utils::copy_metadata(input, &output);
+    mark_as_processed(input);
+
+    if options.should_delete_original() {
+        let _ = shared_utils::conversion::safe_delete_original(
+            input,
+            &output,
+            shared_utils::conversion::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE,
+        );
+    }
+
+    let reduction_pct = reduction * 100.0;
+    let message = if reduction >= 0.0 {
+        format!("GIF (Apple Compat): size reduced {:.1}%", reduction_pct)
+    } else {
+        format!("GIF (Apple Compat): size increased {:.1}%", -reduction_pct)
+    };
+
+    Ok(ConversionResult {
+        success: true,
+        input_path: input.display().to_string(),
+        output_path: Some(output.display().to_string()),
+        input_size,
+        output_size: Some(output_size),
+        size_reduction: Some(reduction_pct),
+        message,
+        skipped: false,
+        skip_reason: None,
+    })
 }

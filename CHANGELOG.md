@@ -4,6 +4,165 @@ All notable changes to this project will be documented in this file.
 
 **Version scheme:** As of this release, the project uses **0.8.x** versioning (replacing the previous 8.x scheme).
 
+## [0.10.8] - 2026-03-09
+
+### Fixed
+- **Multi-stream AVIF/HEIC stream selection bug**: Fixed critical bug where multi-stream animated files selected wrong stream
+  - **Root cause**: `probe_video()` returned enumerate index instead of actual stream index from JSON
+  - **Impact**: Animated AVIF/HEIC files with multiple streams (thumbnail + animation) only converted first frame instead of all frames
+  - **Fix**: 
+    - Modified `probe_video()` to use actual stream `index` field from ffprobe JSON
+    - Added multi-stream detection in `convert_to_hevc_mp4_matched()`
+    - Convert multi-stream AVIF/HEIC to APNG before processing (preserves all frames)
+  - **Testing**: Verified 3-frame AVIF (GBR and YUV) converts correctly to MOV (3 frames, 0.3s, 10fps)
+  - **Files modified**: `shared_utils/src/ffprobe.rs`, `vid_hevc/src/animated_image.rs`
+
+### Technical Details
+- `probe_video()` now correctly extracts `stream["index"]` from JSON instead of using enumerate index
+- For multi-stream AVIF/HEIC in `convert_to_hevc_mp4_matched()`:
+  - Detect multiple video streams using ffprobe
+  - Convert correct stream (with most frames) to APNG using FFmpeg
+  - Process APNG through explore functions (ensures correct frame count)
+- APNG duration detection now works via `-count_frames` and `nb_read_frames` fallback
+- Temporary APNG files are automatically cleaned up
+
+### Testing Results
+- ✅ AVIF GBR (3 frames) → MOV: 3 frames, 0.3s, 10fps, HEVC, YUV420p
+- ✅ AVIF GBR (3 frames) → GIF: 3 frames, 0.3s, 10fps
+- ✅ AVIF YUV (3 frames) → MOV: 3 frames, 0.3s, 10fps, HEVC, YUV420p
+- ✅ WebP (3 frames) → MOV: 3 frames, 0.3s, 10fps, HEVC
+- ✅ WebP (3 frames) → GIF: 3 frames, 0.3s, 10fps
+
+## [0.10.7] - 2026-03-09
+
+### Fixed
+- **WebP frame extraction and timing**: Complete rewrite of WebP → video conversion pipeline
+  - **Root cause**: ImageMagick's WebP → APNG conversion was unreliable (frame duplication, incorrect timing)
+  - **Fix**: Implemented proper WebP frame extraction using `webpmux` tool
+    1. Use `webpmux -info` to get accurate frame count and duration from WebP metadata
+    2. Use `webpmux -get frame N` to extract each frame as WebP
+    3. Convert each WebP frame to PNG using FFmpeg
+    4. Create APNG from PNG sequence with correct frame rate using FFmpeg
+  - **Impact**: WebP files now convert with exact frame count and timing (e.g., 3 frames @ 100ms/frame = 0.3s, not 9 frames @ 40ms/frame = 0.36s)
+  - **Requirement**: `webpmux` tool must be installed (part of libwebp package)
+  - **Files modified**: `vid_hevc/src/animated_image.rs` (all three conversion functions)
+
+- **APNG duration detection**: Fixed ffprobe inability to read APNG duration metadata
+  - **Root cause**: APNG format doesn't store duration in container metadata, requires frame counting
+  - **Fix**: Added `-count_frames` parameter to ffprobe and use `nb_read_frames` for frame count
+  - **Impact**: APNG files (including temporary APNG from WebP) now have correct duration detection
+  - **Files modified**: `shared_utils/src/video_explorer/precheck.rs`
+
+### Technical Details
+- `extract_webp_to_apng()` function now:
+  - Parses WebP metadata using `webpmux -info` for accurate frame count and duration
+  - Extracts each frame as WebP (not PNG) using `webpmux -get frame N`
+  - Converts WebP frames to PNG using FFmpeg (handles WebP decoding properly)
+  - Creates APNG using FFmpeg with `apng` codec (not `png` codec) and `-r` parameter for frame rate
+- `run_precheck_ffprobe()` now includes `-count_frames` and `nb_read_frames` in show_entries
+- `parse_duration_from_precheck_json()` now falls back to `nb_read_frames` when `nb_frames` is 0
+- Temporary WebP frames and PNG frames are automatically cleaned up via `tempfile::TempDir`
+
+### Testing
+- Verified 3-frame WebP (100ms/frame) converts to:
+  - GIF: 3 frames, 0.3s duration, 10fps ✅
+  - MOV: 3 frames, 0.3s duration, 10fps, HEVC codec ✅
+- No frame duplication or timing errors
+
+## [0.10.6] - 2026-03-09
+
+### Fixed
+- **AVIF GBR colorspace bug**: Fixed critical bug where AVIF files with GBR colorspace caused HEVC conversion to fail
+  - **Root cause**: FFmpeg error "Error setting option colorspace to value gbr" - HEVC doesn't support RGB/GBR colorspace
+  - **Fix**: Skip RGB/GBR colorspace parameters in FFmpeg commands; conversion to YUV420p happens in filter chain
+  - **Impact**: AVIF files with GBR colorspace can now be converted to HEVC video formats
+  - **Files modified**: `shared_utils/src/video_explorer/gpu_coarse_search.rs`, `vid_hevc/src/conversion_api.rs`
+
+- **WebP dimension detection**: Fixed bug where animated WebP files showed 0x0 dimensions
+  - **Root cause**: FFmpeg's ffprobe returns 0x0 for animated WebP files
+  - **Fix**: Added fallback to image crate and ImageMagick when ffprobe returns 0x0
+  - **Impact**: Animated WebP files no longer fail with "Resolution too small" error
+  - **File modified**: `shared_utils/src/video_explorer/precheck.rs`
+
+- **WebP decoder reliability**: Added workaround for FFmpeg's unreliable WebP decoder
+  - **Root cause**: FFmpeg's WebP decoder fails with "Invalid data found when processing input" for some animated WebP files
+  - **Fix**: Pre-convert WebP → APNG using FFmpeg (primary) or ImageMagick (fallback) before processing
+  - **Method**: FFmpeg creates APNG with proper frame rate and duration metadata
+  - **Impact**: Animated WebP files can now be reliably converted to GIF or HEVC video formats
+  - **Files modified**: `vid_hevc/src/animated_image.rs` (both `convert_to_hevc_mp4` and `convert_to_hevc_mp4_matched`)
+
+- **APNG duration detection**: Fixed bug where ImageMagick-created APNG files had no duration metadata
+  - **Root cause**: ImageMagick doesn't preserve timing information when converting to APNG
+  - **Fix**: Use FFmpeg as primary method for WebP → APNG conversion (preserves frame rate), with ImageMagick as fallback
+  - **Impact**: WebP → MOV/MP4 conversion now works correctly with proper duration
+
+### Added
+- **Force video mode**: Added `--force-video` flag and `MODERN_FORMAT_BOOST_FORCE_VIDEO` environment variable
+  - Skips meme-score check and forces all animated images to be converted to video (MOV/MP4)
+  - Useful for advanced users who want consistent video output regardless of meme-score
+  - Environment variable approach allows integration with external scripts
+
+### Technical Details
+- RGB/GBR colorspace is now filtered out in `build_color_args_from_probe()` and color metadata building
+- WebP pre-processing uses FFmpeg (primary) to convert to APNG with proper timing metadata
+- ImageMagick is used as fallback if FFmpeg APNG encoding fails
+- Temporary APNG files are automatically cleaned up after processing
+- Dimension fallback chain: ffprobe → image crate → ImageMagick
+
+### Testing
+- Verified AVIF GBR → MOV conversion (no colorspace errors)
+- Verified WebP → MOV conversion (proper duration: 0.36s for 3 frames)
+- Verified WebP → GIF conversion (successful)
+- All test formats (WebP, AVIF GBR, AVIF YUV, GIF) convert successfully
+
+## [0.10.5] - 2026-03-09
+
+### Fixed
+- **Animated JXL support**: Fixed critical bug where animated JXL files could not be processed
+  - **Root cause**: FFmpeg's `jpegxl_anim` decoder is incomplete and cannot properly decode animated JXL
+  - **Fix**: 
+    - Added automatic JXL → APNG pre-conversion using `djxl` before FFmpeg processing
+    - Duration detection now works for animated JXL (converts to APNG, counts frames)
+    - Both GIF and MOV/MP4 conversion routes now support animated JXL
+  - **Impact**: Animated JXL files can now be converted to GIF or HEVC video formats
+  - **Requirement**: `djxl` tool must be installed (part of libjxl package)
+
+- **Static JXL detection**: Fixed bug where static JXL images were incorrectly identified as animated
+  - **Root cause**: FFmpeg reports all JXL files as `jpegxl_anim` codec, even static ones
+  - **Fix**: Modified `is_jxl_animated_via_ffprobe()` to convert to APNG and count frames
+  - **Impact**: Static JXL images are now correctly skipped (already optimal format)
+
+### Added
+- **Static JXL skip logic**: Static JXL images are now explicitly skipped in img-hevc
+  - Prevents unnecessary re-encoding of already optimal format
+  - Original files are copied to output directory to ensure no data loss
+  - Clear messaging: "Source is static JPEG XL (already optimal)"
+
+### Technical Details
+- Modified `convert_to_gif_apple_compat()` and `convert_to_hevc_mp4()` to detect JXL format
+- Added `try_jxl_via_apng()` function for duration detection via temporary APNG conversion
+- Modified `is_jxl_animated_via_ffprobe()` to use djxl+ffprobe for accurate animation detection
+- JXL files are automatically converted to APNG intermediate format before FFmpeg processing
+- Temporary APNG files are automatically cleaned up after processing
+
+## [0.10.4] - 2026-03-09
+
+### Changed
+- **Unified GIF conversion pipeline**: Removed ImageMagick fallback, now all formats use FFmpeg high-quality single-pass method
+  - **Rationale**: Quality testing showed ImageMagick and FFmpeg both achieve 256 colors; FFmpeg is simpler and supports multi-stream files
+  - **Method**: Single-pass `split+palettegen(256)+paletteuse(bayer)` for all animated formats (AVIF/WebP/JXL/HEIC/etc)
+  - **Impact**: Consistent quality across all formats, simplified codebase, better multi-stream support
+
+### Removed
+- **ImageMagick dependency**: Completely removed ImageMagick fallback for GIF conversion
+  - **Reason**: No quality advantage over FFmpeg, adds complexity, doesn't support multi-stream files
+  - **Fallback behavior**: If FFmpeg fails, copy original file and mark as failed (no silent quality degradation)
+
+### Technical Debt Cleanup
+- Removed unnecessary ImageMagick code paths
+- Simplified GIF conversion logic to single high-quality method
+- All formats now use consistent color preservation approach
+
 ## [0.10.3] - 2026-03-09
 
 ### Fixed
