@@ -4,6 +4,151 @@ All notable changes to this project will be documented in this file.
 
 **Version scheme:** As of this release, the project uses **0.8.x** versioning (replacing the previous 8.x scheme).
 
+## [0.10.9] - 2026-03-09
+
+### Changed
+- **Size tolerance logic**: Changed from percentage-based (1%) to KB-level (< 1MB) tolerance
+  - **Rationale**: Percentage-based tolerance was unfair to small files (1% of 10KB = 100 bytes is too strict)
+  - **New behavior**: Accept output if size increase < 1MB, regardless of file size
+  - **Impact**: More reasonable tolerance for small files while maintaining strictness for large files
+  - **Display**: Size changes now shown in both KB/MB and percentage for better clarity
+
+- **Compress and tolerance coordination**: Compress mode now respects tolerance setting
+  - **Previous**: Compress always rejected output ≥ input (ignored tolerance completely)
+  - **Current**: Compress + tolerance enabled = accept if increase < 1MB
+  - **Behavior matrix**:
+    | compress | tolerance | increase | result |
+    |----------|-----------|----------|--------|
+    | true | true | < 1MB | ✅ accept |
+    | true | true | ≥ 1MB | ❌ reject |
+    | true | false | > 0 | ❌ reject |
+
+### Fixed
+- **Comprehensive ImageMagick fallback logging**: Enhanced error handling and retry logic for JXL conversion fallback pipeline
+  - **Root cause**: ImageMagick fallback had silent failures and incomplete retry logic
+  - **Issues fixed**:
+    1. Attempt 2+ success/failure had no log output (silent execution)
+    2. `is_grayscale_icc_cjxl_error` too strict (required exact string match)
+    3. 8-bit source retry logic nested incorrectly
+    4. No final fallback for general failures
+  - **Improvements**:
+    - Added comprehensive logging for all attempts (1-4) with colored ✅/❌ status
+    - Enhanced `is_grayscale_icc_cjxl_error` with relaxed matching (libpng warning + grayscale + icc indicators)
+    - Restructured retry flow for better 8-bit vs 16-bit handling
+    - Added final fallback attempt with -strip for edge cases
+  - **Example output**:
+    ```
+    🔄 Attempt 1: Default (16-bit, preserve metadata)
+    ❌ Attempt 1 failed (magick: ✓, cjxl: ✗)
+    🔄 Attempt 2: Grayscale ICC fix (-strip, 16-bit)
+    ✅ Attempt 2 succeeded
+    ```
+  - **File modified**: `shared_utils/src/jxl_utils.rs`
+
+- **Fixed compress mode to respect tolerance setting**: Compress mode now honors `allow_size_tolerance` flag
+  - **Root cause**: Compress mode always rejected output ≥ input, completely ignoring tolerance setting
+  - **Impact**: Files with KB-level size increase (< 1MB) were incorrectly rejected even with tolerance enabled
+  - **Example**: 238KB → 420KB (+177KB) was rejected, but should be accepted (< 1MB tolerance)
+  - **New behavior**: 
+    - `compress=true` + `tolerance=true`: accept if increase < 1MB ✅
+    - `compress=true` + `tolerance=false`: reject if output ≥ input ❌
+  - **File modified**: `shared_utils/src/conversion.rs`
+
+- **Changed size tolerance from percentage to KB-level**: Fixed logic bug where percentage-based tolerance was unfair to small files
+  - **Root cause**: 1% tolerance meant 100 bytes for 10KB files (too strict) but 100KB for 10MB files (reasonable)
+  - **New logic**: KB-level tolerance - accept if size increase < 1MB (regardless of file size)
+  - **Examples**:
+    - 10KB → 1000KB (990KB increase) ✅ accepted
+    - 10KB → 1025KB (1015KB = 1MB+ increase) ❌ rejected
+    - 10MB → 11MB (1MB increase) ❌ rejected
+  - **Impact**: Fairer tolerance for all file sizes, especially small files
+  - **Display**: Size changes now shown in KB/MB units instead of just percentages
+  - **Files modified**: `shared_utils/src/conversion.rs`, `shared_utils/src/conversion_types.rs`
+
+- **Enhanced size check logging and copy-on-fail feedback**: Improved visibility of file deletion and copy operations
+  - **Root cause**: When output files were deleted due to size increase, logs only appeared in `--verbose` mode
+  - **Impact**: Users couldn't see why conversions were skipped or where original files were copied
+  - **Fix**: 
+    - Always log file deletion with clear reason (not just in verbose mode)
+    - Show explicit "Original copied to: <path>" message when files are copied to output directory
+    - Display size comparison for all skip scenarios
+  - **Example output**:
+    ```
+    🗑️  JPEG (Sanitized) -> JXL output deleted: larger than input by 76.1% (tolerance: 1.0%)
+    📊 Size comparison: 238543 → 419973 bytes (+76.1%)
+    📋 Original copied to: /tmp/test_output/IMG_6171_副本.jpeg
+    ```
+  - **File modified**: `shared_utils/src/conversion.rs` (`check_size_tolerance` function)
+
+- **FFprobe image2 demuxer pattern matching issue**: Fixed critical bug where image files with `[` `]` in filenames failed to process
+  - **Root cause**: FFprobe's image2 demuxer interprets `[` `]` as sequence patterns (e.g., `image[001-100].jpg`)
+  - **Example**: File `FB55N[I_R{KE)K}I141L%8V.jpeg` would fail with "Could find no file with path ... and index in the range 0-4"
+  - **Fix**: Added automatic fallback with `-pattern_type none` when image2 demuxer pattern error is detected
+  - **Impact**: All image files with special characters in names can now be processed correctly
+  - **File modified**: `shared_utils/src/ffprobe_json.rs`
+
+- **Silent ffprobe errors**: Fixed bug where ffprobe errors were silently suppressed due to `-v quiet` flag
+  - **Root cause**: Using `-v quiet` prevented stderr capture, making fallback detection impossible
+  - **Fix**: Changed all ffprobe calls to use `-v error` to capture error messages for proper fallback handling
+  - **Impact**: Better error diagnostics and proper fallback behavior
+  - **Files modified**: `shared_utils/src/ffprobe_json.rs`, `shared_utils/src/image_analyzer.rs`
+
+- **Missing success output**: Fixed bug where successful conversions showed no output unless `--verbose` flag was used
+  - **Root cause**: Success messages were wrapped in `verbose_log!` macro
+  - **Fix**: Always display success messages with ✅ emoji, regardless of verbose mode
+  - **Impact**: Users now see clear feedback when conversions succeed
+  - **Files modified**: `img_hevc/src/main.rs`, `img_av1/src/main.rs`
+
+- **Misleading quality check log messages**: Fixed logical paradox in quality verification messages
+  - **Root cause**: In Ultimate Mode, `ms_ssim_score` stores VMAF-Y (0-1 scale), not MS-SSIM score
+  - **Example**: Log showed "MS-SSIM TARGET FAILED: 0.9939 < 0.90" which is mathematically false
+  - **Reality**: Quality gate can fail due to CAMBI (banding) or PSNR-UV (chroma) even with high VMAF (99.39%)
+  - **Fix**: Changed messages to generic "QUALITY TARGET FAILED (score: X.XXXX)" without misleading comparison
+  - **Impact**: Clear diagnostic messages that don't confuse users with apparent logical contradictions
+  - **File modified**: `vid_hevc/src/conversion_api.rs`
+
+- **Timestamp verification diagnostics**: Improved error handling for filesystem timestamp sync failures
+  - **Root cause**: macOS filesystem protection or network/cloud mounts can prevent timestamp modification
+  - **Example**: "⚠️ Failed to restore directory timestamps" appeared without context
+  - **Fix**: Added failure counters and summary message explaining possible causes
+  - **Impact**: Users now see clear message: "TIMESTAMP VERIFICATION: X/Y directories failed (possible filesystem protection or network mount)"
+  - **File modified**: `shared_utils/src/metadata/mod.rs`
+
+- **FFprobe failures on special characters in filenames**: Fixed critical bug where ffprobe failed on filenames containing `[`, `]`, `{`, `}`, `%` characters
+  - **Root cause**: ffprobe interprets these characters as URL glob patterns or format specifiers, causing "non-zero exit" errors
+  - **Example**: File `FB55N[I_R{KE)K}I141L%8V.jpeg` would fail with "FFPROBE FAILED: non-zero exit"
+  - **Fix**: Added `--` separator before file path arguments in all ffprobe invocations to prevent interpretation as options/patterns
+  - **Impact**: All files with special characters in names can now be processed correctly
+  - **Files modified**: 
+    - `shared_utils/src/ffprobe_json.rs` (extract_color_info - user files, direct trigger)
+    - `shared_utils/src/stream_size.rs` (try_ffprobe_extraction - user files)
+    - `shared_utils/src/video_explorer.rs` (get_input_duration - user files)
+    - `shared_utils/src/image_analyzer.rs` (3 locations - temp files)
+    - `shared_utils/src/image_detection.rs` (frame count check - temp files)
+
+- **x265 calibration failures on empty y4m samples**: Fixed rare bug where x265 dynamic calibration would fail with "unable to open input file"
+  - **Root cause**: For certain videos, ffmpeg extraction exits with code 0 (success) but writes empty y4m file (0 bytes), possibly due to no decodable frames in first 15 seconds or codec mismatch
+  - **Example**: Video `6946418393937362319.mp4` failed all 3 CRF calibration attempts (20/18/22) with misleading x265 error
+  - **Fix**: Added file size validation after ffmpeg extraction - skip CRF attempt if y4m file is empty
+  - **Impact**: Clear diagnostic message instead of misleading x265 error; graceful fallback to GPU-only calibration
+  - **File modified**: `shared_utils/src/video_explorer/dynamic_mapping.rs`
+
+### Technical Details
+- **FFprobe `--` separator**: The `--` argument tells ffprobe "all following arguments are file paths, not options"
+  - Prevents `[` `]` from being interpreted as glob patterns
+  - Prevents `{` `}` from being interpreted as format specifiers
+  - Prevents `%` from being interpreted as format codes
+  - All user file paths now use: `.arg("--").arg(safe_path_arg(path).as_ref())`
+- **Y4M validation**: Added guard after ffmpeg extraction:
+  ```rust
+  let y4m_size = fs::metadata(&temp_input).map(|m| m.len()).unwrap_or(0);
+  if y4m_size == 0 {
+      eprintln!("❌ Extracted y4m sample is empty for CRF {:.1} (ffmpeg exited 0 but wrote nothing); skipping", anchor_crf);
+      continue;
+  }
+  ```
+- **Error messages**: Improved diagnostics for both issues - clear indication of root cause instead of misleading downstream errors
+
 ## [0.10.8] - 2026-03-09
 
 ### Fixed

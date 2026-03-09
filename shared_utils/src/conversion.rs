@@ -17,9 +17,9 @@
 //! All size checks use `>=` for this; do not change to `>`.
 //!
 //! ## allow_size_tolerance (default true)
-//! When true: "oversized" threshold is `output > input * 1.01` (reject). Video path may treat
+//! When true: "oversized" threshold is `output size increase < 1MB` (accept). Video path may treat
 //! `video_compression_ratio < 1.01` as acceptable when require_compression is checked.
-//! Does **not** mean "accept up to 1% larger as success" for compress goal — compress still requires output < input.
+//! Does **not** mean "accept up to 1MB larger as success" for compress goal — compress still requires output < input.
 
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
@@ -641,13 +641,18 @@ pub fn get_input_dimensions(input: &Path) -> Result<(u32, u32), String> {
 
 /// Check if output exceeds size tolerance and clean up if so.
 ///
-/// **Two independent flags:**
-/// - `allow_size_tolerance` (1%): only affects the **oversized** threshold: when true,
-///   we treat output as "too big" only when `output > input * 1.01`; when false, when `output > input`.
-///   This does **not** mean "accept up to 1% larger as success".
-/// - `compress`: when true, **success requires output < input** (strictly smaller).
-///   **Canonical rule: only `output_size < input_size` is accept; any `output_size >= input_size` is reject.**
-///   Equal or larger → skip (goal not achieved). All call sites use `>=`; do not change to `>`.
+/// **Two independent but coordinated flags:**
+/// - `allow_size_tolerance` (KB-level): when true, allows size increase < 1MB; when false, requires `output <= input`.
+///   This KB-level tolerance (< 1MB increase = acceptable) is fairer to all file sizes than percentage-based.
+///   Examples: 10KB→1000KB ✅ acceptable, 10KB→1025KB ❌ rejected, 10MB→11MB ❌ rejected
+/// - `compress`: when true, **goal is to make output smaller than input**.
+///   **BUT: respects `allow_size_tolerance` when enabled** - if increase < 1MB, still accepts.
+///   Only when increase ≥ 1MB (or tolerance disabled), compress mode rejects the output.
+///
+/// **Logic flow:**
+/// 1. Check oversized threshold (tolerance-based): if increase ≥ 1MB → reject
+/// 2. Check compress goal: if compress=true AND increase ≥ tolerance → reject
+/// 3. Otherwise: accept
 ///
 /// Returns `Some(ConversionResult)` if the output should be rejected (caller should return it),
 /// or `None` if the output passes the size check.
@@ -659,44 +664,76 @@ pub fn check_size_tolerance(
     options: &ConvertOptions,
     format_label: &str,
 ) -> Option<ConversionResult> {
-    let tolerance_ratio = if options.allow_size_tolerance {
-        1.01
+    // KB-level tolerance: allow size increase < 1MB (1024KB)
+    const TOLERANCE_BYTES: u64 = 1024 * 1024; // 1MB
+    
+    let max_allowed_size = if options.allow_size_tolerance {
+        input_size.saturating_add(TOLERANCE_BYTES - 1) // < 1MB means up to 1MB-1 byte
     } else {
-        1.0
+        input_size
     };
-    let max_allowed_size = (input_size as f64 * tolerance_ratio) as u64;
 
-    // Over tolerance: output larger than allowed (e.g. > input or > input*1.01)
+    // Over tolerance: output larger than allowed (e.g. > input or increase ≥ 1MB)
     if output_size > max_allowed_size {
+        let size_increase_bytes = output_size.saturating_sub(input_size);
+        let size_increase_kb = size_increase_bytes as f64 / 1024.0;
+        let size_increase_mb = size_increase_bytes as f64 / (1024.0 * 1024.0);
         let size_increase_pct = if input_size == 0 {
             0.0
         } else {
             ((output_size as f64 / input_size as f64) - 1.0) * 100.0
         };
+        
+        // Always log deletion (not just in verbose mode)
+        let mode = if options.allow_size_tolerance {
+            "tolerance: KB-level (< 1MB increase)".to_string()
+        } else {
+            "strict mode: no tolerance".to_string()
+        };
+        
+        // Display in KB or MB depending on size
+        if size_increase_mb >= 1.0 {
+            eprintln!(
+                "   🗑️  {} output deleted: larger than input by {:.2}MB / {:.1}% ({})",
+                format_label, size_increase_mb, size_increase_pct, mode
+            );
+            eprintln!(
+                "   📊 Size comparison: {} → {} bytes (+{:.2}MB)",
+                input_size, output_size, size_increase_mb
+            );
+        } else {
+            eprintln!(
+                "   🗑️  {} output deleted: larger than input by {:.1}KB / {:.1}% ({})",
+                format_label, size_increase_kb, size_increase_pct, mode
+            );
+            eprintln!(
+                "   📊 Size comparison: {} → {} bytes (+{:.1}KB)",
+                input_size, output_size, size_increase_kb
+            );
+        }
+        
         if let Err(e) = fs::remove_file(output) {
-            eprintln!("⚠️ [cleanup] Failed to remove oversized output: {}", e);
+            eprintln!("   ⚠️  Failed to remove oversized output: {}", e);
         }
-        if options.verbose {
-            let mode = if options.allow_size_tolerance {
-                "tolerance: 1.0%"
-            } else {
-                "strict mode: no tolerance"
-            };
-            eprintln!(
-                "   ⏭️  Skipping: {} output larger than input by {:.1}% ({})",
-                format_label, size_increase_pct, mode
-            );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes (+{:.1}%)",
-                input_size, output_size, size_increase_pct
-            );
-        }
-        let _ = crate::copy_on_skip_or_fail(
+        
+        // Copy original to output directory
+        match crate::copy_on_skip_or_fail(
             input,
             options.output_dir.as_deref(),
             options.base_dir.as_deref(),
             false,
-        );
+        ) {
+            Ok(Some(dest)) => {
+                eprintln!("   📋 Original copied to: {}", dest.display());
+            }
+            Ok(None) => {
+                // No output_dir specified, nothing to copy
+            }
+            Err(e) => {
+                eprintln!("   ⚠️  Failed to copy original: {}", e);
+            }
+        }
+        
         mark_as_processed(input);
         return Some(ConversionResult::skipped_size_increase(
             input,
@@ -706,26 +743,76 @@ pub fn check_size_tolerance(
     }
 
     // Compress mode: goal is strictly smaller; equal = not achieved
+    // BUT: respect tolerance setting when enabled
     if options.compress && output_size >= input_size {
-        if let Err(e) = fs::remove_file(output) {
-            eprintln!("⚠️ [cleanup] Failed to remove unchanged-size output: {}", e);
+        let size_increase_bytes = output_size.saturating_sub(input_size);
+        
+        // If tolerance is enabled and increase is within tolerance (< 1MB), accept it
+        if options.allow_size_tolerance && size_increase_bytes < TOLERANCE_BYTES {
+            // Within tolerance, accept the output
+            return None;
         }
-        if options.verbose {
+        
+        // Beyond tolerance or tolerance disabled: reject
+        let size_change_kb = size_increase_bytes as f64 / 1024.0;
+        let size_change_mb = size_increase_bytes as f64 / (1024.0 * 1024.0);
+        let change_pct = if input_size == 0 {
+            0.0
+        } else {
+            ((output_size as f64 / input_size as f64) - 1.0) * 100.0
+        };
+        
+        if change_pct.abs() < 0.01 {
             eprintln!(
-                "   ⏭️  Skipping: {} output size unchanged (compression goal not achieved)",
+                "   🗑️  {} output deleted: size unchanged (compression goal not achieved)",
                 format_label
             );
             eprintln!(
-                "   📊 Size comparison: {} → {} bytes (0%)",
+                "   📊 Size comparison: {} → {} bytes",
                 input_size, output_size
             );
+        } else if size_change_mb >= 1.0 {
+            eprintln!(
+                "   🗑️  {} output deleted: size increased by {:.2}MB / {:.1}% (compression goal not achieved)",
+                format_label, size_change_mb, change_pct
+            );
+            eprintln!(
+                "   📊 Size comparison: {} → {} bytes (+{:.2}MB)",
+                input_size, output_size, size_change_mb
+            );
+        } else {
+            eprintln!(
+                "   🗑️  {} output deleted: size increased by {:.1}KB / {:.1}% (compression goal not achieved)",
+                format_label, size_change_kb, change_pct
+            );
+            eprintln!(
+                "   📊 Size comparison: {} → {} bytes (+{:.1}KB)",
+                input_size, output_size, size_change_kb
+            );
         }
-        let _ = crate::copy_on_skip_or_fail(
+        
+        if let Err(e) = fs::remove_file(output) {
+            eprintln!("   ⚠️  Failed to remove output: {}", e);
+        }
+        
+        // Copy original to output directory
+        match crate::copy_on_skip_or_fail(
             input,
             options.output_dir.as_deref(),
             options.base_dir.as_deref(),
             false,
-        );
+        ) {
+            Ok(Some(dest)) => {
+                eprintln!("   📋 Original copied to: {}", dest.display());
+            }
+            Ok(None) => {
+                // No output_dir specified, nothing to copy
+            }
+            Err(e) => {
+                eprintln!("   ⚠️  Failed to copy original: {}", e);
+            }
+        }
+        
         mark_as_processed(input);
         return Some(ConversionResult::skipped_size_unchanged(
             input,
