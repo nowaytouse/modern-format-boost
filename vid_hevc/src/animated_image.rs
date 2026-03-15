@@ -51,7 +51,7 @@ fn extract_webp_to_apng(input: &Path, output_apng: &Path, verbose: bool) -> Resu
             l.split_whitespace()
                 .find_map(|s| s.parse::<u32>().ok())
         })
-        .unwrap_or(100); // Default to 100ms if parsing fails
+        .ok_or_else(|| VidQualityError::ConversionError("Failed to parse frame duration from WebP".to_string()))?;
     
     let fps = 1000.0 / frame_duration_ms as f64;
     
@@ -118,7 +118,7 @@ fn extract_webp_to_apng(input: &Path, output_apng: &Path, verbose: bool) -> Resu
     }
     
     if verbose {
-        eprintln!("   ✅ WebP → APNG conversion successful ({} frames, {:.2}fps)", frame_count, fps);
+        shared_utils::progress_mode::emit_stderr(&format!("   ✅ WebP → APNG conversion successful ({} frames, {:.2}fps)", frame_count, fps));
     }
     
     Ok(())
@@ -214,7 +214,12 @@ fn is_gif_meme(path: &Path) -> bool {
     }
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if let Ok(probe) = shared_utils::probe_video(path) {
-        if let Some(meta) = shared_utils::gif_meta_from_probe_with_path(&probe, file_size, path) {
+        if let Some(mut meta) = shared_utils::gif_meta_from_probe_with_path(&probe, file_size, path) {
+            // ── NEW: Perform cheap GIF header scan for palette/CDN markers ──
+            if let Ok((pal, exts)) = shared_utils::scan_gif_headers(path) {
+                meta.palette_size = pal;
+                meta.app_extensions = exts;
+            }
             return shared_utils::should_keep_as_gif(&meta);
         }
     }
@@ -233,8 +238,7 @@ fn is_static_animated_image(path: &Path) -> bool {
         return false;
     }
     if let Ok(analysis) = shared_utils::image_analyzer::analyze_image(path) {
-        if analysis.is_animated {
-            let duration_secs = analysis.duration_secs.unwrap_or(1.0);
+        if let Some(duration_secs) = analysis.duration_secs {
             if duration_secs < 0.01 {
                 return true;
             }
@@ -288,7 +292,7 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
             input_size,
             output_size: None,
             size_reduction: None,
-            message: "Skipped: GIF identified as meme/sticker (meme-score ≥ 0.50)".to_string(),
+            message: "Skipped: GIF identified as meme/sticker (meme-score ≥ 0.60 or veto)".to_string(),
             skipped: true,
             skip_reason: Some("gif_meme".to_string()),
         });
@@ -355,7 +359,7 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
             match djxl_result {
                 Ok(output) if output.status.success() && temp_apng_path.exists() => {
                     if options.verbose {
-                        eprintln!("   ✅ JXL → APNG conversion successful");
+                        shared_utils::progress_mode::emit_stderr("   ✅ JXL → APNG conversion successful");
                     }
                     (temp_apng_path, Some(temp_apng))
                 }
@@ -524,13 +528,15 @@ pub fn convert_to_hevc_mp4(input: &Path, options: &ConvertOptions) -> Result<Con
             let reduction_pct = reduction * 100.0;
             let message = if reduction >= 0.0 {
                 format!(
-                    "HEVC conversion successful: size reduced {:.1}%",
+                    "HEVC conversion successful: size reduced \x1b[1;32m{:.1}%\x1b[0m",
                     reduction_pct
                 )
             } else {
+                let diff_bytes = output_size as i64 - input_size as i64;
+                let size_diff = shared_utils::modern_ui::format_size_diff(diff_bytes);
                 format!(
-                    "HEVC conversion successful: size increased {:.1}%",
-                    -reduction_pct
+                    "HEVC conversion successful: size increased \x1b[1;33m{}\x1b[0m",
+                    size_diff
                 )
             };
 
@@ -615,7 +621,7 @@ pub fn convert_to_hevc_mp4_matched(
             input_size,
             output_size: None,
             size_reduction: None,
-            message: "Skipped: GIF identified as meme/sticker (meme-score ≥ 0.50)".to_string(),
+            message: "Skipped: GIF identified as meme/sticker (meme-score ≥ 0.60 or veto)".to_string(),
             skipped: true,
             skip_reason: Some("gif_meme".to_string()),
         });
@@ -672,7 +678,7 @@ pub fn convert_to_hevc_mp4_matched(
             match djxl_result {
                 Ok(output) if output.status.success() && temp_apng_path.exists() => {
                     if options.verbose {
-                        eprintln!("   ✅ JXL → APNG conversion successful");
+                        shared_utils::progress_mode::emit_stderr("   ✅ JXL → APNG conversion successful");
                     }
                     (temp_apng_path, Some(temp_apng))
                 }
@@ -794,7 +800,7 @@ pub fn convert_to_hevc_mp4_matched(
                     match extract_result {
                         Ok(output) if output.status.success() && temp_stream_path.exists() => {
                             if options.verbose {
-                                eprintln!("   ✅ Stream → APNG conversion successful");
+                                shared_utils::progress_mode::emit_stderr("   ✅ Stream → APNG conversion successful");
                             }
                             (temp_stream_path, Some(temp_stream))
                         }
@@ -827,16 +833,24 @@ pub fn convert_to_hevc_mp4_matched(
         eprintln!("   🖥️  CPU Mode: Using libx265 for higher SSIM (≥0.98)");
     }
 
+    let mut actual_initial_crf = initial_crf;
+    if let Some(hint) = shared_utils::crf_constants::get_global_last_hit_crf_hevc() {
+        if options.verbose {
+            eprintln!("   💡 Using global last hit CRF: {:.1} (warm start)", hint);
+        }
+        actual_initial_crf = hint;
+    }
+
     if options.verbose {
         eprintln!(
-            "   {} Mode: CRF {:.1} (based on input analysis)",
+            "   {} Mode: CRF {:.1} (based on input analysis/cache)",
             flag_mode.description_en(),
-            initial_crf
+            actual_initial_crf
         );
     }
 
     let (_max_crf, _min_ssim) = shared_utils::video_explorer::calculate_smart_thresholds(
-        initial_crf,
+        actual_initial_crf,
         shared_utils::VideoEncoder::Hevc,
     );
 
@@ -845,8 +859,9 @@ pub fn convert_to_hevc_mp4_matched(
             &final_input,
             &temp_output,
             vf_args,
-            initial_crf,
+            actual_initial_crf,
             true,
+            options.allow_size_tolerance,
             options.child_threads,
         )
     } else {
@@ -854,7 +869,8 @@ pub fn convert_to_hevc_mp4_matched(
             &final_input,
             &temp_output,
             vf_args,
-            initial_crf,
+            actual_initial_crf,
+            options.allow_size_tolerance,
             options.child_threads,
         )
     }
@@ -925,7 +941,30 @@ pub fn convert_to_hevc_mp4_matched(
         || (options.apple_compat && explore_result.ssim.is_some_and(|s| s >= 0.90));
 
     if !quality_or_compat_ok {
-        let actual_ssim = explore_result.ssim.unwrap_or(0.0);
+        let actual_ssim = match explore_result.ssim {
+            Some(s) => s,
+            None => {
+                tracing::warn!(input = %input.display(), "SSIM calculation failed — cannot validate quality");
+                let _ = shared_utils::copy_on_skip_or_fail(
+                    input,
+                    options.output_dir.as_deref(),
+                    options.base_dir.as_deref(),
+                    false,
+                );
+                mark_as_processed(input);
+                return Ok(ConversionResult {
+                    success: false,
+                    input_path: input.display().to_string(),
+                    output_path: None,
+                    input_size,
+                    output_size: None,
+                    size_reduction: None,
+                    message: "Skipped: SSIM calculation failed".to_string(),
+                    skipped: true,
+                    skip_reason: Some("ssim_failed".to_string()),
+                });
+            }
+        };
         let threshold = explore_result.actual_min_ssim;
 
         let video_stream_compressed =
@@ -941,27 +980,28 @@ pub fn convert_to_hevc_mp4_matched(
             };
             tracing::warn!(input = %input.display(), "Video stream compression failed: {:.1}KB → {:.1}KB", input_stream_kb, output_stream_kb);
             eprintln!(
-                "   ⚠️  VIDEO STREAM COMPRESSION FAILED: {:.1} KB → {:.1} KB ({:+.1}%)",
+                "   ⚠️  VIDEO STREAM COMPRESSION FAILED: {:.1} KB → {:.1} KB ({:+.1}%) │ File may already be highly optimized",
                 input_stream_kb, output_stream_kb, stream_change_pct
             );
-            eprintln!("   ⚠️  File may already be highly optimized");
             (
                 "Original file PROTECTED (output did not compress)".to_string(),
                 "Output discarded (video stream larger than original)".to_string(),
             )
         } else if explore_result.ssim.is_none() {
             tracing::warn!(input = %input.display(), "SSIM calculation failed — cannot validate quality");
-            eprintln!("   ⚠️  SSIM CALCULATION FAILED - cannot validate quality!");
-            eprintln!("   ⚠️  This may indicate codec compatibility issues");
+            eprintln!("   ⚠️  SSIM CALCULATION FAILED │ cannot validate quality │ may indicate codec compatibility issues");
             (
                 "Original file PROTECTED (SSIM not available)".to_string(),
                 "Output discarded (SSIM calculation failed)".to_string(),
             )
         } else if actual_ssim < threshold {
-            tracing::warn!(input = %input.display(), ssim = actual_ssim, threshold, "Quality validation failed");
+            let score_str = explore_result.ms_ssim_score
+                .map(|s| format!("{:.4}", s))
+                .unwrap_or_else(|| "Unknown".to_string());
+            tracing::warn!(input = %input.display(), ssim = actual_ssim, threshold, score = score_str, "Quality validation failed");
             eprintln!(
-                "   ⚠️  Quality validation FAILED: SSIM {:.4} < {:.4}",
-                actual_ssim, threshold
+                "   ⚠️  Quality validation FAILED: SSIM {:.4} < {:.4} (Score: {})",
+                actual_ssim, threshold, score_str
             );
             (
                 "Original file PROTECTED (quality below threshold)".to_string(),
@@ -979,14 +1019,11 @@ pub fn convert_to_hevc_mp4_matched(
                 "Output discarded (quality/size check failed)".to_string(),
             )
         };
-        eprintln!("   🛡️  {}", protect_msg);
-
-        // GIF/animated image has no Apple compatibility issue; exclude from Apple compat fallback. On fail: discard output, copy original only.
-        if let Err(e) = fs::remove_file(&temp_output) {
-            eprintln!("⚠️ [cleanup] Failed to remove output: {}", e);
-        } else {
-            eprintln!("   🗑️  {}", delete_msg);
-        }
+        eprintln!("   ⚠️  {} │ 🛡️  {} │ 🗑️  {}", 
+            if !video_stream_compressed { "VIDEO STREAM COMPRESSION FAILED" } 
+            else if explore_result.ssim.is_none() { "SSIM CALCULATION FAILED" }
+            else { "QUALITY VALIDATION FAILED" },
+            protect_msg, delete_msg);
 
         let _ = shared_utils::copy_on_skip_or_fail(
             input,
@@ -1028,11 +1065,15 @@ pub fn convert_to_hevc_mp4_matched(
     }
 
     let reduction_pct = -explore_result.size_change_pct;
-    let explored_msg = if (explore_result.optimal_crf - initial_crf).abs() > 0.1 {
-        format!(" (explored from CRF {:.1})", initial_crf)
+    let explored_msg = if (explore_result.optimal_crf - actual_initial_crf).abs() > 0.1 {
+        format!(" (explored from CRF {:.1})", actual_initial_crf)
     } else {
         String::new()
     };
+
+    if explore_result.quality_passed && explore_result.optimal_crf > 0.0 {
+        shared_utils::crf_constants::update_global_last_hit_crf_hevc(explore_result.optimal_crf);
+    }
 
     let ssim_msg = explore_result
         .ssim
@@ -1132,9 +1173,11 @@ pub fn convert_to_hevc_mkv_lossless(
 
             let reduction_pct = reduction * 100.0;
             let message = if reduction >= 0.0 {
-                format!("Lossless HEVC: size reduced {:.1}%", reduction_pct)
+                format!("Lossless HEVC: size reduced \x1b[1;32m{:.1}%\x1b[0m", reduction_pct)
             } else {
-                format!("Lossless HEVC: size increased {:.1}%", -reduction_pct)
+                let diff_bytes = output_size as i64 - input_size as i64;
+                let size_diff = shared_utils::modern_ui::format_size_diff(diff_bytes);
+                format!("Lossless HEVC: size increased \x1b[1;33m{}\x1b[0m", size_diff)
             };
 
             Ok(ConversionResult {
@@ -1300,7 +1343,7 @@ pub fn convert_to_gif_apple_compat(
             match djxl_result {
                 Ok(output) if output.status.success() && temp_apng_path.exists() => {
                     if options.verbose {
-                        eprintln!("   ✅ JXL → APNG conversion successful");
+                        shared_utils::progress_mode::emit_stderr("   ✅ JXL → APNG conversion successful");
                     }
                     (temp_apng_path, Some(temp_apng))
                 }
@@ -1556,9 +1599,11 @@ pub fn convert_to_gif_apple_compat(
 
     let reduction_pct = reduction * 100.0;
     let message = if reduction >= 0.0 {
-        format!("GIF (Apple Compat): size reduced {:.1}%", reduction_pct)
+        format!("GIF (Apple Compat): size reduced \x1b[1;32m{:.1}%\x1b[0m", reduction_pct)
     } else {
-        format!("GIF (Apple Compat): size increased {:.1}%", -reduction_pct)
+        let diff_bytes = output_size as i64 - input_size as i64;
+        let size_diff = shared_utils::modern_ui::format_size_diff(diff_bytes);
+        format!("GIF (Apple Compat): size increased \x1b[1;33m{}\x1b[0m", size_diff)
     };
 
     Ok(ConversionResult {

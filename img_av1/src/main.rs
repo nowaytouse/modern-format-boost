@@ -1,11 +1,12 @@
 use clap::{Parser, Subcommand};
-use img_av1::analyze_image;
 use img_av1::{calculate_psnr, calculate_ssim, psnr_quality_description, ssim_quality_description};
 use rayon::prelude::*;
 use shared_utils::{check_dangerous_directory, print_summary_report, BatchResult};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
+use shared_utils::analysis_cache::AnalysisCache;
 
 use img_av1::conversion_api::ConversionOutput;
 
@@ -16,7 +17,6 @@ struct AutoConvertConfig {
     recursive: bool,
     delete_original: bool,
     in_place: bool,
-    lossless: bool,
     explore: bool,
     match_quality: bool,
     compress: bool,
@@ -27,6 +27,7 @@ struct AutoConvertConfig {
     base_dir: Option<PathBuf>,
     child_threads: usize,
     allow_size_tolerance: bool,
+    cache: Option<Arc<AnalysisCache>>,
 }
 
 #[derive(Parser)]
@@ -61,9 +62,6 @@ enum Commands {
 
         #[arg(long)]
         in_place: bool,
-
-        #[arg(long)]
-        lossless: bool,
 
         #[arg(long, default_value_t = true)]
         explore: bool,
@@ -123,8 +121,23 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
+    // 🧠 Global security bypass for complex/large boxes (e.g. Weibo processed HEICs)
+    // This must be set before any LibHeif initialization.
+    std::env::set_var("LIBHEIF_SECURITY_LIMITS", "2147483647");
     let _ =
         shared_utils::logging::init_logging("img_av1", shared_utils::logging::LogConfig::default());
+
+    let cache = AnalysisCache::default_local()
+        .map(Arc::new)
+        .map_err(|e| {
+            shared_utils::log_eprintln!("⚠️ [Cache] Failed to initialize SQLite cache: {}", e);
+            e
+        })
+        .ok();
+
+    if let Some(ref cache) = cache {
+        let _ = cache.cleanup_old_records(30 * 24 * 3600); // 30 days
+    }
 
     let cli = Cli::parse();
 
@@ -136,7 +149,6 @@ fn main() -> anyhow::Result<()> {
             recursive,
             delete_original,
             in_place,
-            lossless,
             explore,
             match_quality,
             compress,
@@ -165,42 +177,39 @@ fn main() -> anyhow::Result<()> {
             ) {
                 Ok(mode) => mode,
                 Err(e) => {
-                    eprintln!("{}", e);
+                    shared_utils::log_eprintln!("{}", e);
                     std::process::exit(1);
                 }
             };
 
-            if lossless {
-                eprintln!("⚠️  Mathematical lossless mode: ENABLED (VERY SLOW!)");
-                eprintln!("   Smart quality matching: DISABLED");
-            } else if verbose {
-                eprintln!("🎬 {} (for animated→video)", flag_mode.description_en());
-                eprintln!("📷 Static images: Always lossless (JPEG→JXL, PNG→JXL)");
+            if verbose {
+                shared_utils::log_eprintln!("🎬 {} (for animated→video)", flag_mode.description_en());
+                shared_utils::log_eprintln!("📷 Static: JPEG→JXL (reconstruct) │ Modern Lossless→JXL (d=0.0) │ PNG/Legacy→JXL (d=0.0/0.1)");
             }
             shared_utils::progress_mode::set_verbose_mode(verbose);
-            // Run 时自动写入当前目录的 img_av1_run.log（质量/进度始终有据可查）
+            // Create run log automatically; quality and progress are always recorded
             if let Err(e) = shared_utils::progress_mode::set_default_run_log_file("img_av1") {
-                eprintln!("⚠️  Could not open default log file: {}", e);
+                shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not open default log file\x1b[0m", e);
             }
             if apple_compat {
-                eprintln!("🍎 Apple Compatibility: ENABLED (animated WebP → AV1)");
+                shared_utils::log_eprintln!("🍎 Apple Compatibility: ENABLED (animated WebP → AV1)");
                 std::env::set_var("MODERN_FORMAT_BOOST_APPLE_COMPAT", "1");
             }
             if in_place {
-                eprintln!(
+                shared_utils::log_eprintln!(
                     "🔄 In-place mode: ENABLED (original files will be deleted after conversion)"
                 );
             }
             if ultimate {
-                eprintln!("🔥 Ultimate Explore: ENABLED (search until SSIM saturates)");
+                shared_utils::log_eprintln!("🔍 Ultimate Explore: ENABLED (search until SSIM saturates)");
             }
             if !allow_size_tolerance {
-                eprintln!(
+                shared_utils::log_eprintln!(
                     "📏 Size Tolerance: DISABLED (output must be strictly smaller than input)"
                 );
             }
             if cpu {
-                eprintln!("🖥️  CPU Encoding: ENABLED (libaom for maximum SSIM)");
+                shared_utils::log_eprintln!("🖥️  CPU Encoding: ENABLED (libaom for maximum SSIM)");
             }
 
             let workload = if input.is_dir() {
@@ -216,7 +225,6 @@ fn main() -> anyhow::Result<()> {
                 recursive,
                 delete_original: should_delete,
                 in_place,
-                lossless,
                 explore,
                 match_quality,
                 compress,
@@ -231,6 +239,7 @@ fn main() -> anyhow::Result<()> {
                     thread_config.child_threads
                 },
                 allow_size_tolerance,
+                cache: cache.clone(),
             };
 
             if input.is_file() {
@@ -240,7 +249,7 @@ fn main() -> anyhow::Result<()> {
                 if resume {
                     if let Err(e) = shared_utils::load_processed_list(&progress_path) {
                         if config.verbose {
-                            eprintln!("⚠️  Could not load progress file: {}", e);
+                            shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not load progress file\x1b[0m", e);
                         }
                     } else if config.verbose && progress_path.exists() {
                         println!("📂 Resume: loading progress from {}", progress_path.display());
@@ -255,11 +264,11 @@ fn main() -> anyhow::Result<()> {
                 auto_convert_directory(&input, &config)?;
                 if let Err(e) = shared_utils::save_processed_list(&progress_path) {
                     if config.verbose {
-                        eprintln!("⚠️  Could not save progress file: {}", e);
+                        shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not save progress file\x1b[0m", e);
                     }
                 }
             } else {
-                eprintln!("❌ Error: Input path does not exist: {}", input.display());
+                shared_utils::log_eprintln!("❌ {}: {}", "\x1b[1;31mError: Input path does not exist\x1b[0m", input.display());
                 std::process::exit(1);
             }
         }
@@ -268,13 +277,13 @@ fn main() -> anyhow::Result<()> {
             original,
             converted,
         } => {
-            verify_conversion(&original, &converted)?;
+            verify_conversion(&original, &converted, cache.as_deref())?;
         }
 
         Commands::RestoreTimestamps { source, output } => {
             if let Err(e) = shared_utils::restore_timestamps_from_source_to_output(&source, &output)
             {
-                eprintln!("⚠️ restore-timestamps failed: {}", e);
+                shared_utils::log_eprintln!("⚠️ {}: {}", "\x1b[33mrestore-timestamps failed\x1b[0m", e);
                 std::process::exit(1);
             }
         }
@@ -283,13 +292,13 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn verify_conversion(original: &PathBuf, converted: &PathBuf) -> anyhow::Result<()> {
+fn verify_conversion(original: &Path, converted: &Path, cache: Option<&AnalysisCache>) -> anyhow::Result<()> {
     println!("🔍 Verifying conversion quality...");
     println!("   Original:  {}", original.display());
     println!("   Converted: {}", converted.display());
 
-    let original_analysis = analyze_image(original)?;
-    let converted_analysis = analyze_image(converted)?;
+    let original_analysis = shared_utils::image_analyzer::analyze_image_with_cache(original, cache)?;
+    let converted_analysis = shared_utils::image_analyzer::analyze_image_with_cache(converted, cache)?;
 
     println!("\n📊 Size Comparison:");
     println!(
@@ -332,7 +341,7 @@ fn verify_conversion(original: &PathBuf, converted: &PathBuf) -> anyhow::Result<
     Ok(())
 }
 
-fn load_image_safe(path: &PathBuf) -> anyhow::Result<image::DynamicImage> {
+fn load_image_safe(path: &Path) -> anyhow::Result<image::DynamicImage> {
     let is_jxl = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase() == "jxl")
@@ -358,12 +367,12 @@ fn load_image_safe(path: &PathBuf) -> anyhow::Result<image::DynamicImage> {
             return Err(anyhow::anyhow!("djxl failed to decode JXL file"));
         }
 
-        let img = image::open(temp_path)
+        let img = shared_utils::image_detection::open_image_with_limits(temp_path)
             .map_err(|e| anyhow::anyhow!("Failed to open decoded PNG: {}", e))?;
 
         Ok(img)
     } else {
-        Ok(image::open(path)?)
+        Ok(shared_utils::image_detection::open_image_with_limits(path)?)
     }
 }
 
@@ -506,9 +515,12 @@ fn auto_convert_single_file(
     config: &AutoConvertConfig,
 ) -> anyhow::Result<ConversionOutput> {
     use img_av1::lossless_converter::{
-        convert_jpeg_to_jxl, convert_to_av1_mp4, convert_to_av1_mp4_lossless,
+        convert_jpeg_to_jxl, convert_to_av1_mp4,
         convert_to_av1_mp4_matched, convert_to_jxl, convert_to_jxl_matched, ConvertOptions,
     };
+
+    // Pause if the user is being prompted to exit via Ctrl+C
+    shared_utils::ctrlc_guard::wait_if_prompt_active();
 
     // Check for Apple Photos library before processing
     if let Err(e) = shared_utils::check_apple_photos_library(input) {
@@ -519,22 +531,23 @@ fn auto_convert_single_file(
     let fixed_input = shared_utils::fix_extension_if_mismatch(input)?;
     let input = fixed_input.as_path();
 
-    // Apple compat: HEIC/HEIF are already native — skip without running heavy analysis (avoids SecurityLimitExceeded etc.)
-    if config.apple_compat && shared_utils::image_heic_analysis::is_heic_file(input) {
+    // Always skip HEIC/HEIF: Lossless is extremely rare, and re-encoding lossy HEIC causes generational loss.
+    // Apple ecosystem also heavily relies on original HEIC/HEIF files.
+    if shared_utils::image_heic_analysis::is_heic_file(input) {
         let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         copy_original_if_adjacent_mode(input, config)?;
         return Ok(ConversionOutput {
             original_path: input.display().to_string(),
             output_path: input.display().to_string(),
             skipped: true,
-            message: "HEIC/HEIF is Apple native, skipping".to_string(),
+            message: "HEIC/HEIF detected; skipping to avoid generational loss and preserve original fidelity".to_string(),
             original_size: file_size,
             output_size: None,
             size_reduction: None,
         });
     }
 
-    let analysis = analyze_image(input)?;
+    let analysis = shared_utils::image_analyzer::analyze_image_with_cache(input, config.cache.as_deref())?;
 
     // Single source of truth for static skip: JXL + modern lossy (avoid generational loss).
     if !analysis.is_animated {
@@ -556,6 +569,27 @@ fn auto_convert_single_file(
         }
     }
 
+    // 完整接入图像质量分析：静态图始终做像素级分析，用于路由 + 质量输出（自动写入 run log）
+    // 针对性：JPEG 这种已经明确走 lossless transcode 到 JXL 的不需要开启昂贵的像素级分析
+    let pixel_analysis = if !analysis.is_animated && analysis.format != "JPEG" {
+        shared_utils::image_quality_detector::analyze_image_quality_with_cache(input, config.cache.as_deref())
+    } else {
+        None
+    };
+    if let Some(ref q) = pixel_analysis {
+        shared_utils::log_media_info_for_image_quality(q, input);
+    }
+
+    let mut quality_label = analysis.quality_summary();
+    if let Some(ref pa) = pixel_analysis {
+        let ct_str = pa.content_type.name.to_uppercase();
+        quality_label = if quality_label.is_empty() {
+            ct_str
+        } else {
+            format!("{}: {}", ct_str, quality_label)
+        };
+    }
+
     let options = ConvertOptions {
         force: config.force,
         output_dir: config.output_dir.clone(),
@@ -572,41 +606,9 @@ fn auto_convert_single_file(
         verbose: config.verbose,
         child_threads: config.child_threads,
         input_format: Some(analysis.format.clone()),
+        quality_label: Some(quality_label),
     };
 
-    // 完整接入图像质量分析：静态图始终做像素级分析，用于路由 + 质量输出（自动写入 run log）
-    let pixel_analysis = if !analysis.is_animated {
-        shared_utils::analyze_image_quality_from_path(input)
-    } else {
-        None
-    };
-    if let Some(ref q) = pixel_analysis {
-        shared_utils::log_media_info_for_image_quality(q, input);
-    }
-    // 路由：像素级建议跳过则跳过（与 format 级互补）
-    #[allow(deprecated)]
-    if let Some(ref q) = pixel_analysis {
-        let rd = &q.routing_decision;
-        if rd.should_skip {
-            let msg = rd
-                .skip_reason
-                .clone()
-                .unwrap_or_else(|| "Pixel-based: skip".to_string());
-            if config.verbose {
-                println!("⏭️ {}: {}", msg, input.display());
-            }
-            copy_original_if_adjacent_mode(input, config)?;
-            return Ok(ConversionOutput {
-                original_path: input.display().to_string(),
-                output_path: input.display().to_string(),
-                skipped: true,
-                message: msg,
-                original_size: analysis.file_size,
-                output_size: None,
-                size_reduction: None,
-            });
-        }
-    }
 
     macro_rules! verbose_log {
         ($($arg:tt)*) => {
@@ -635,6 +637,7 @@ fn auto_convert_single_file(
     ) {
         ("WebP", true, false)
         | ("AVIF", true, false)
+        | ("TIFF", true, false)
         | ("HEIC", true, false)
         | ("HEIF", true, false) => {
             verbose_log!("🔄 Modern Lossless→JXL: {}", input.display());
@@ -662,12 +665,13 @@ fn auto_convert_single_file(
                     if let Some(d) = shared_utils::image_analyzer::get_animation_duration_for_path(input) {
                         d
                     } else {
-                        eprintln!(
-                            "⚠️  Cannot get animation duration, skipping conversion: {}",
+                        shared_utils::log_eprintln!(
+                            "⚠️  {}: {}",
+                            "\x1b[33mCannot get animation duration, skipping conversion\x1b[0m",
                             input.display()
                         );
-                        eprintln!("   💡 Possible cause: ffprobe not installed or file format doesn't support duration detection");
-                        eprintln!("   💡 Suggestion: install ffprobe: brew install ffmpeg");
+                        shared_utils::log_eprintln!("   💡 Possible cause: ffprobe not installed or file format doesn't support duration detection");
+                        shared_utils::log_eprintln!("   💡 Suggestion: install ffprobe: brew install ffmpeg");
                         copy_original_if_adjacent_mode(input, config)?;
                         return Ok(make_skipped("Cannot get animation duration"));
                     }
@@ -683,21 +687,12 @@ fn auto_convert_single_file(
                 return Ok(make_skipped("Skipping short animation"));
             }
 
-            if config.lossless {
-                verbose_log!(
-                    "🔄 Animated lossless→AV1 MP4 (LOSSLESS, {:.1}s): {}",
-                    duration,
-                    input.display()
-                );
-                convert_to_av1_mp4_lossless(input, &options)?
-            } else {
-                verbose_log!(
-                    "🔄 Animated lossless→AV1 MP4 (CRF 0, {:.1}s): {}",
-                    duration,
-                    input.display()
-                );
-                convert_to_av1_mp4(input, &options)?
-            }
+            verbose_log!(
+                "🔄 Animated lossless→AV1 MP4 (CRF 0, {:.1}s): {}",
+                duration,
+                input.display()
+            );
+            convert_to_av1_mp4(input, &options)?
         }
         (_, false, true) => {
             let duration = match analysis.duration_secs {
@@ -706,11 +701,12 @@ fn auto_convert_single_file(
                     if let Some(d) = shared_utils::image_analyzer::get_animation_duration_for_path(input) {
                         d
                     } else {
-                        eprintln!(
-                            "⚠️  Cannot get animation duration, skipping conversion: {}",
+                        shared_utils::log_eprintln!(
+                            "⚠️  {}: {}",
+                            "\x1b[33mCannot get animation duration, skipping conversion\x1b[0m",
                             input.display()
                         );
-                        eprintln!("   💡 Possible cause: ffprobe not installed or file format doesn't support duration detection");
+                        shared_utils::log_eprintln!("   💡 Possible cause: ffprobe not installed or file format doesn't support duration detection");
                         copy_original_if_adjacent_mode(input, config)?;
                         return Ok(make_skipped("Cannot get animation duration"));
                     }
@@ -726,21 +722,12 @@ fn auto_convert_single_file(
                 return Ok(make_skipped("Skipping short animation"));
             }
 
-            if config.lossless {
-                verbose_log!(
-                    "🔄 Animated lossy→AV1 MP4 (LOSSLESS, {:.1}s): {}",
-                    duration,
-                    input.display()
-                );
-                convert_to_av1_mp4_lossless(input, &options)?
-            } else {
-                verbose_log!(
-                    "🔄 Animated lossy→AV1 MP4 (MATCH QUALITY, {:.1}s): {}",
-                    duration,
-                    input.display()
-                );
-                convert_to_av1_mp4_matched(input, &options, &analysis)?
-            }
+            verbose_log!(
+                "🔄 Animated lossy→AV1 MP4 (MATCH QUALITY, {:.1}s): {}",
+                duration,
+                input.display()
+            );
+            convert_to_av1_mp4_matched(input, &options, &analysis)?
         }
         (_, false, false) => {
             // Modern lossy static already skipped above; only legacy lossy reach here.
@@ -748,29 +735,8 @@ fn auto_convert_single_file(
                 verbose_log!("🔄 Legacy Lossy→JXL (MATCH QUALITY): {}", input.display());
                 convert_to_jxl_matched(input, &options, &analysis)?
             } else {
-                // 路由：像素级建议无损则用 0.0，否则 0.1
-                #[allow(deprecated)]
-                let jxl_distance = match &pixel_analysis {
-                    Some(q) => {
-                        let rd = &q.routing_decision;
-                        if rd.use_lossless {
-                            0.0
-                        } else {
-                            0.1
-                        }
-                    }
-                    None => 0.1,
-                };
-                verbose_log!(
-                    "🔄 Legacy Lossy→JXL ({}): {}",
-                    if jxl_distance == 0.0 {
-                        "Lossless"
-                    } else {
-                        "Quality 100"
-                    },
-                    input.display()
-                );
-                convert_to_jxl(input, &options, jxl_distance)?
+                verbose_log!("🔄 Legacy Lossy→JXL (Quality 100): {}", input.display());
+                convert_to_jxl(input, &options, 0.1)?
             }
         }
     };
@@ -787,9 +753,10 @@ fn auto_convert_single_file(
 
     if output.skipped {
         verbose_log!("⏭️ {}", output.message);
+    } else if output.is_jpeg_transcode() {
+        shared_utils::verbose_eprintln!("{}", output.message);
     } else {
-        // Always show success message (not just in verbose mode)
-        println!("✅ {}", output.message);
+        shared_utils::log_eprintln!("{}", output.message);
     }
 
     Ok(output)
@@ -848,9 +815,6 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
     if config.verbose {
         println!("📂 Found {} files to process", total);
     }
-    if config.lossless && config.verbose {
-        println!("⚠️  Mathematical lossless mode: ENABLED (VERY SLOW!)");
-    }
 
     let success = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
@@ -859,7 +823,8 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
     let actual_input_bytes = std::sync::atomic::AtomicU64::new(0);
     let actual_output_bytes = std::sync::atomic::AtomicU64::new(0);
 
-    let pb = shared_utils::UnifiedProgressBar::new(total as u64, "Converting");
+    // Initialize Ctrl+C guard for long-running batch operations
+    shared_utils::ctrlc_guard::init();
 
     shared_utils::progress_mode::enable_quiet_mode();
 
@@ -904,7 +869,7 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
                         skipped.fetch_add(1, Ordering::Relaxed);
                     } else {
                         let err_str = e.to_string();
-                        eprintln!("❌ Conversion failed {}: {}", path.display(), e);
+                        shared_utils::log_auto_error!("Image conversion", "Failed {}: {}", path.display(), e);
                         shared_utils::progress_mode::log_conversion_failure(path, &err_str);
                         failed.fetch_add(1, Ordering::Relaxed);
                         shared_utils::progress_mode::image_processed_failure();
@@ -921,17 +886,9 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
                 }
             }
             let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
-            pb.set_position(current as u64);
-            pb.set_message(
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            );
+            let _ = current;
         });
     });
-
-    pb.finish_with_message("Complete!");
 
     shared_utils::progress_mode::disable_quiet_mode();
     shared_utils::progress_mode::xmp_merge_finalize();
@@ -971,7 +928,7 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
             }
         }
         shared_utils::restore_directory_timestamps(saved);
-        println!("✅ Directory timestamps restored");
+        shared_utils::log_eprintln!("✅ Directory timestamps restored");
     }
 
     Ok(())

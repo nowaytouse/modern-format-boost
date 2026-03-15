@@ -190,23 +190,19 @@ pub const GPU_SAMPLE_DURATION: f32 = 60.0;
 /// Duration (seconds) per segment in multi-segment sampling (5 segments). Longer segments improve SSIM representativeness across media types.
 pub const GPU_SEGMENT_DURATION: f32 = 15.0;
 
-/// Ultimate mode: longer sample for pursuit of best quality (SSIM saturation search).
-pub const GPU_SAMPLE_DURATION_ULTIMATE: f32 = 90.0;
+/// Ultimate mode: longer sample for better accuracy (was 45.0)
+pub const GPU_SAMPLE_DURATION_ULTIMATE: f32 = 60.0;
 
-/// Ultimate mode: longer segment per position in multi-segment sampling (5 segments = 125s total).
-pub const GPU_SEGMENT_DURATION_ULTIMATE: f32 = 25.0;
+/// Ultimate mode: longer segment per position (5 segments = 65s total, was 50s)
+pub const GPU_SEGMENT_DURATION_ULTIMATE: f32 = 13.0;
 
 pub const GPU_SAMPLE_SEGMENTS: usize = 5;
 
-pub const GPU_COARSE_STEP: f32 = 2.0;
+pub const GPU_COARSE_STEP: f32 = 1.0;
 
 pub const GPU_ABSOLUTE_MAX_ITERATIONS: u32 = 750;
 
 pub const GPU_MAX_ITERATIONS: u32 = GPU_ABSOLUTE_MAX_ITERATIONS;
-
-pub const GPU_DEFAULT_MIN_CRF: f32 = 1.0;
-
-pub const GPU_DEFAULT_MAX_CRF: f32 = 48.0;
 
 static GPU_ACCEL: OnceLock<GpuAccel> = OnceLock::new();
 
@@ -1172,8 +1168,8 @@ impl Default for GpuCoarseConfig {
     fn default() -> Self {
         Self {
             initial_crf: 18.0,
-            min_crf: GPU_DEFAULT_MIN_CRF,
-            max_crf: GPU_DEFAULT_MAX_CRF,
+            min_crf: 0.0,
+            max_crf: 51.0,
             step: GPU_COARSE_STEP,
             max_iterations: GPU_MAX_ITERATIONS,
             ultimate_mode: false,
@@ -1187,17 +1183,24 @@ fn calculate_psnr_fast(input: &str, output: &str) -> Result<f64, String> {
         .arg(crate::safe_path_arg(std::path::Path::new(input)).as_ref())
         .arg("-i")
         .arg(crate::safe_path_arg(std::path::Path::new(output)).as_ref())
-        .arg("-lavfi")
-        .arg("psnr")
+        .arg("-filter_complex")
+        .arg("[0:v][1:v]psnr=stats_file=-")
         .arg("-f")
         .arg("null")
         .arg("-")
         .output()
         .map_err(|e| format!("PSNR calculation failed: {}", e))?;
 
+    if !psnr_output.status.success() {
+        let stderr = String::from_utf8_lossy(&psnr_output.stderr);
+        return Err(format!("ffmpeg psnr failed: {}", stderr.lines().last().unwrap_or("unknown error")));
+    }
+
     let stderr = String::from_utf8_lossy(&psnr_output.stderr);
 
+    // Try multiple parsing strategies
     for line in stderr.lines() {
+        // Strategy 1: Look for "psnr_avg:" in stats output
         if line.contains("psnr_avg:") {
             if let Some(pos) = line.find("psnr_avg:") {
                 let after = &line[pos + 9..];
@@ -1210,9 +1213,23 @@ fn calculate_psnr_fast(input: &str, output: &str) -> Result<f64, String> {
                 }
             }
         }
+
+        // Strategy 2: Look for "average:" in stats output
+        if line.contains("average:") {
+            if let Some(pos) = line.find("average:") {
+                let after = &line[pos + 8..];
+                let parts: Vec<&str> = after.split_whitespace().collect();
+                if !parts.is_empty() {
+                    if let Ok(psnr) = parts[0].trim().parse::<f64>() {
+                        return Ok(psnr);
+                    }
+                }
+            }
+        }
     }
 
-    Err("Failed to parse PSNR from ffmpeg output".to_string())
+    Err(format!("Failed to parse PSNR from ffmpeg output. Last line: {}",
+        stderr.lines().last().unwrap_or("(empty)")))
 }
 
 #[derive(Debug)]
@@ -1399,12 +1416,30 @@ pub fn gpu_coarse_search_with_log(
     progress_cb: Option<&dyn Fn(f32, u64)>,
     log_cb: Option<&dyn Fn(&str)>,
 ) -> anyhow::Result<GpuCoarseResult> {
+    let result = gpu_coarse_search_with_log_impl(
+        input, output, encoder, input_size, config, progress_cb, log_cb,
+    );
+    // Ensure temp output is always deleted, regardless of success/failure
+    let _ = std::fs::remove_file(output);
+    result
+}
+
+fn gpu_coarse_search_with_log_impl(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    encoder: &str,
+    input_size: u64,
+    config: &GpuCoarseConfig,
+    progress_cb: Option<&dyn Fn(f32, u64)>,
+    log_cb: Option<&dyn Fn(&str)>,
+) -> anyhow::Result<GpuCoarseResult> {
     use anyhow::{bail, Context};
     use std::process::Command;
 
     let mut log = Vec::new();
 
-    let silent_mode = progress_cb.is_some();
+    // Always show GPU search logs in ultimate mode for transparency
+    let silent_mode = progress_cb.is_some() && !config.ultimate_mode;
 
     macro_rules! log_msg {
         ($($arg:tt)*) => {{
@@ -1479,8 +1514,8 @@ pub fn gpu_coarse_search_with_log(
         }
     };
 
-    const SKIP_GPU_SIZE_THRESHOLD: u64 = 500 * 1024;
-    const SKIP_GPU_DURATION_THRESHOLD: f32 = 3.0;
+    let skip_gpu_size_threshold: u64 = if config.ultimate_mode { 100 * 1024 } else { 500 * 1024 };
+    let skip_gpu_duration_threshold: f32 = if config.ultimate_mode { 1.0 } else { 3.0 };
 
     const LARGE_FILE_THRESHOLD: u64 = 500 * 1024 * 1024;
     const VERY_LARGE_FILE_THRESHOLD: u64 = 2 * 1024 * 1024 * 1024;
@@ -1508,16 +1543,17 @@ pub fn gpu_coarse_search_with_log(
     };
 
     let skip_gpu =
-        input_size < SKIP_GPU_SIZE_THRESHOLD || quick_duration < SKIP_GPU_DURATION_THRESHOLD;
+        input_size < skip_gpu_size_threshold || quick_duration < skip_gpu_duration_threshold;
 
     if skip_gpu {
-        let reason = if input_size < SKIP_GPU_SIZE_THRESHOLD {
+        let reason = if input_size < skip_gpu_size_threshold {
             format!(
-                "file too small ({:.1}KB < 500KB)",
-                input_size as f64 / 1024.0
+                "file too small ({:.1}KB < {}KB)",
+                input_size as f64 / 1024.0,
+                skip_gpu_size_threshold / 1024
             )
         } else {
-            format!("duration too short ({:.1}s < 3s)", quick_duration)
+            format!("duration too short ({:.1}s < {:.1}s)", quick_duration, skip_gpu_duration_threshold)
         };
         log_msg!("   ⚡ Skip GPU: {} → CPU-only mode", reason);
         return Ok(GpuCoarseResult {
@@ -1571,7 +1607,7 @@ pub fn gpu_coarse_search_with_log(
     let max_iterations_limit = GPU_ABSOLUTE_MAX_ITERATIONS;
 
     log_msg!(
-        "GPU搜索 ({}, {:.2}MB, {:.1}s)",
+        "GPU Search ({}, {:.2}MB, {:.1}s)",
         gpu.gpu_type,
         input_size as f64 / 1024.0 / 1024.0,
         quick_duration
@@ -1676,8 +1712,18 @@ pub fn gpu_coarse_search_with_log(
         config.max_crf
     );
 
+    let seg_dur = if config.ultimate_mode {
+        GPU_SEGMENT_DURATION_ULTIMATE
+    } else {
+        GPU_SEGMENT_DURATION
+    };
+
     if duration >= 60.0 {
-        log_msg!("   📊 Multi-segment sampling: 5 segments × 10s = 50s (0%, 25%, 50%, 75%, 90%)");
+        log_msg!(
+            "   📊 Multi-segment sampling: 5 segments × {:.0}s = {:.0}s (0%, 25%, 50%, 75%, 90%)",
+            seg_dur,
+            seg_dur * 5.0
+        );
     } else {
         log_msg!("   📊 Full video sampling: {:.1}s", duration);
     }
@@ -1988,14 +2034,14 @@ pub fn gpu_coarse_search_with_log(
 
     let probe_crfs = if use_initial {
         log_msg!(
-            "   🎯 Using initial_crf {:.0} as search anchor",
+            "   🎯 [GPU] Using initial_crf {:.0} as search anchor",
             config.initial_crf
         );
         vec![config.initial_crf, config.max_crf, config.min_crf]
     } else {
         let mid_crf = (config.min_crf + config.max_crf) / 2.0;
         log_msg!(
-            "   ⚠️ initial_crf {:.0} out of range, using mid_crf {:.0}",
+            "   ⚠️ [GPU] initial_crf {:.0} out of range, using mid_crf {:.0}",
             config.initial_crf,
             mid_crf
         );
@@ -2005,7 +2051,7 @@ pub fn gpu_coarse_search_with_log(
     let probe_results = if skip_parallel {
         log_msg!("   ⚡ Skip parallel probe (large file mode)");
         let test_crf = probe_crfs[0];
-        log_msg!("   🔄 Testing CRF {:.0} (anchor point)...", test_crf);
+        log_msg!("   🔄 [GPU] Testing CRF {:.0} (anchor point)...", test_crf);
         let single_result = encode_gpu(test_crf);
         if let Ok(size) = &single_result {
             size_cache.insert(test_crf, *size);
@@ -2018,7 +2064,7 @@ pub fn gpu_coarse_search_with_log(
         vec![(test_crf, single_result)]
     } else {
         log_msg!(
-            "   🚀 Parallel probe: CRF {:.0}, {:.0}, {:.0}",
+            "   🚀 [GPU] Parallel probe: CRF {:.0}, {:.0}, {:.0}",
             probe_crfs[0],
             probe_crfs[1],
             probe_crfs[2]
@@ -2105,11 +2151,13 @@ pub fn gpu_coarse_search_with_log(
         }
     }
 
-    const GPU_DECAY_FACTOR: f32 = 0.5;
-    const GPU_MAX_WALL_HITS: u32 = 4;
-    const GPU_MIN_STEP: f32 = 0.5;
+    let gpu_decay_factor: f32 = if config.ultimate_mode { 0.6 } else { 0.5 };
+    let gpu_max_wall_hits: u32 = if config.ultimate_mode { 6 } else { 4 };
+    let gpu_min_step: f32 = if config.ultimate_mode { 0.1 } else { 0.5 };
 
-    if (boundary_high - boundary_low) > 4.0 {
+    let stage1_threshold = if config.ultimate_mode { 2.0 } else { 4.0 };
+
+    if (boundary_high - boundary_low) > stage1_threshold {
         if found_compress_point {
             let crf_range = config.max_crf - boundary_low;
             let initial_step = (crf_range / 2.0).clamp(4.0, 15.0);
@@ -2122,8 +2170,8 @@ pub fn gpu_coarse_search_with_log(
             );
             log_msg!(
                 "      Strategy: step × {:.1} per wall hit, max {} hits",
-                GPU_DECAY_FACTOR,
-                GPU_MAX_WALL_HITS
+                gpu_decay_factor,
+                gpu_max_wall_hits
             );
 
             let mut current_step = initial_step;
@@ -2170,27 +2218,27 @@ pub fn gpu_coarse_search_with_log(
                                 (size as f64 / sample_input_size as f64 - 1.0) * 100.0
                             );
 
-                            if wall_hits >= GPU_MAX_WALL_HITS {
+                            if wall_hits >= gpu_max_wall_hits {
                                 log_msg!(
                                     "   🧱 MAX WALL HITS ({})! Stopping at CRF {:.1}",
-                                    GPU_MAX_WALL_HITS,
+                                    gpu_max_wall_hits,
                                     last_compressible_crf
                                 );
                                 boundary_high = test_crf;
                                 break;
                             }
 
-                            let curve_step = initial_step * GPU_DECAY_FACTOR.powi(wall_hits as i32);
+                            let curve_step = initial_step * gpu_decay_factor.powi(wall_hits as i32);
                             let new_step = if curve_step < 1.0 {
-                                GPU_MIN_STEP
+                                gpu_min_step
                             } else {
                                 curve_step
                             };
 
-                            let phase_info = if new_step <= GPU_MIN_STEP + 0.01 {
+                            let phase_info = if new_step <= gpu_min_step + 0.01 {
                                 "→ FINE TUNING".to_string()
                             } else {
-                                format!("decay ×{:.1}^{}", GPU_DECAY_FACTOR, wall_hits)
+                                format!("decay ×{:.1}^{}", gpu_decay_factor, wall_hits)
                             };
                             log_msg!(
                                 "   ↩️ Curve backtrack: step {:.1} → {:.1} ({})",
@@ -2265,17 +2313,17 @@ pub fn gpu_coarse_search_with_log(
                                 (size as f64 / sample_input_size as f64 - 1.0) * 100.0
                             );
 
-                            if wall_hits >= GPU_MAX_WALL_HITS {
+                            if wall_hits >= gpu_max_wall_hits {
                                 log_msg!(
                                     "   🧱 MAX WALL HITS ({})! Cannot find compress point",
-                                    GPU_MAX_WALL_HITS
+                                    gpu_max_wall_hits
                                 );
                                 break;
                             }
 
-                            let curve_step = initial_step * GPU_DECAY_FACTOR.powi(wall_hits as i32);
+                            let curve_step = initial_step * gpu_decay_factor.powi(wall_hits as i32);
                             let new_step = if curve_step < 1.0 {
-                                GPU_MIN_STEP
+                                gpu_min_step
                             } else {
                                 curve_step
                             };
@@ -2370,9 +2418,10 @@ pub fn gpu_coarse_search_with_log(
                 max_iterations_limit
             );
         } else {
-            log_msg!("   📍 Stage 3: Fine-tune with 0.5 step (quality ceiling detection)");
+            let stage3_step = if config.ultimate_mode { 0.1 } else { 0.5 };
+            log_msg!("   📍 Stage 3: Fine-tune with {:.1} step (quality ceiling detection)", stage3_step);
 
-            let mut offset = 0.5_f32;
+            let mut offset = stage3_step;
             let mut consecutive_small_improvements = 0;
 
             #[allow(clippy::while_immutable_condition)]

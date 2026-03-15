@@ -26,43 +26,81 @@ clear_screen() { printf '\033[2J\033[H'; }
 
 SPINNER_PID=""
 ELAPSED_START=0
-_tty() { [[ -c /dev/tty ]] && printf '\r   %s Running: %s   ' "$1" "$2" > /dev/tty 2>/dev/null; }
+
+# Format seconds matching Rust format_duration_compact() style (without ms).
+# Bash only has second precision, so ms is omitted.
+# Short: 45s | Medium: 05m00s | Long: 01h  00m00s
+# Day+: 01D   01h  00m00s | Week+: 01W   01D   01h  00m00s
+_fmt_elapsed() {
+    local t=$1
+    [[ "$t" -lt 0 ]] && t=0
+    local Y M W D h m s
+    Y=$(( t / (365*86400) )); t=$(( t % (365*86400) ))
+    M=$(( t / (30*86400) ));  t=$(( t % (30*86400) ))
+    W=$(( t / (7*86400) ));   t=$(( t % (7*86400) ))
+    D=$(( t / 86400 ));       t=$(( t % 86400 ))
+    h=$(( t / 3600 ));        t=$(( t % 3600 ))
+    m=$(( t / 60 ));          s=$(( t % 60 ))
+
+    if [[ $Y -gt 0 ]]; then
+        printf '%02dY   %02dM   %02dW   %02dD   %02dh  %02dm%02ds' "$Y" "$M" "$W" "$D" "$h" "$m" "$s"
+    elif [[ $M -gt 0 ]]; then
+        printf '%02dM   %02dW   %02dD   %02dh  %02dm%02ds' "$M" "$W" "$D" "$h" "$m" "$s"
+    elif [[ $W -gt 0 ]]; then
+        printf '%02dW   %02dD   %02dh  %02dm%02ds' "$W" "$D" "$h" "$m" "$s"
+    elif [[ $D -gt 0 ]]; then
+        printf '%02dD   %02dh  %02dm%02ds' "$D" "$h" "$m" "$s"
+    elif [[ $h -gt 0 ]]; then
+        printf '%02dh  %02dm%02ds' "$h" "$m" "$s"
+    elif [[ $m -gt 0 ]]; then
+        printf '%02dm%02ds' "$m" "$s"
+    else
+        printf '%02ds' "$s"
+    fi
+}
+
+# Write elapsed time to terminal TITLE BAR (OSC escape), not content area.
+# This completely avoids collision with binary output in the content area.
+# No padding needed - terminal will clear the rest automatically.
+_tty_title() { [[ -c /dev/tty ]] && printf '\033]0;⏱ %s\007' "$1" > /dev/tty 2>/dev/null; }
 start_elapsed_spinner() {
     ELAPSED_START=$(date +%s)
+    [[ -n "$SPINNER_PID" ]] && return
     (
-        local idx=0
-        local sp
         local start=$ELAPSED_START
         while true; do
             now=$(date +%s)
             elapsed_sec=$(( now - start ))
-            [[ "$elapsed_sec" -lt 0 ]] && elapsed_sec=0
-            h=$(( elapsed_sec / 3600 ))
-            m=$(( (elapsed_sec % 3600) / 60 ))
-            s=$(( elapsed_sec % 60 ))
-            elapsed_str=$(printf '%02d:%02d:%02d' "$h" "$m" "$s")
-            case $(( idx % 4 )) in 0) sp='|';; 1) sp='/';; 2) sp='-';; *) sp='\';; esac
-            _tty "$sp" "$elapsed_str"
-            idx=$(( idx + 1 ))
+            _tty_title "$(_fmt_elapsed "$elapsed_sec")"
             sleep 0.15
         done
     ) 2>/dev/null &
     SPINNER_PID=$!
     disown "$SPINNER_PID" 2>/dev/null || true
+    
+    # Ensure spinner is killed when bash exits (including on Ctrl+C)
+    trap 'stop_elapsed_spinner' EXIT
 }
 stop_elapsed_spinner() {
-    [[ -z "$SPINNER_PID" ]] && return
-    ( kill "$SPINNER_PID" 2>/dev/null; wait "$SPINNER_PID" 2>/dev/null ) 2>/dev/null || true
-    SPINNER_PID=""
-    now=$(date +%s)
-    elapsed_sec=$(( now - ELAPSED_START ))
+    if [[ -n "$SPINNER_PID" ]]; then
+        ( kill "$SPINNER_PID" 2>/dev/null; wait "$SPINNER_PID" 2>/dev/null ) 2>/dev/null || true
+        SPINNER_PID=""
+    fi
+    [[ "$ELAPSED_START" -eq 0 ]] && return
+    local end
+    end=$(date +%s)
+    local elapsed_sec=$(( end - ELAPSED_START ))
     [[ "$elapsed_sec" -lt 0 ]] && elapsed_sec=0
-    h=$(( elapsed_sec / 3600 ))
-    m=$(( (elapsed_sec % 3600) / 60 ))
-    s=$(( elapsed_sec % 60 ))
-    elapsed_str=$(printf '%02d:%02d:%02d' "$h" "$m" "$s")
-    [[ -c /dev/tty ]] && printf '\r   ✅ Total time: %s    \n' "$elapsed_str" > /dev/tty 2>/dev/null
+    local elapsed_str
+    elapsed_str=$(_fmt_elapsed "$elapsed_sec")
+
+    echo "   Total time: $elapsed_str"
+    # Clear title bar
+    [[ -c /dev/tty ]] && printf '\033]0;\007' > /dev/tty 2>/dev/null
 }
+
+# (Ctrl+C confirmation is now exclusively handled by the Rust binaries)
+
 
 LOG_DIR="$PROJECT_ROOT/logs"
 LOG_FILE=""
@@ -74,6 +112,61 @@ init_log() {
     mkdir -p "$LOG_DIR"
     LOG_FILE="$LOG_DIR/drag_drop_${SESSION_START_TIME}.log"
     VERBOSE_LOG_FILE="$LOG_DIR/verbose_${SESSION_START_TIME}.log"
+}
+
+merge_run_logs() {
+    [[ -z "$LOG_FILE" ]] && return
+    [[ -z "$SESSION_START_TIME" ]] && return
+
+    # Only merge if running via app
+    if [[ -n "$FROM_APP" ]]; then
+        local merged_log="$LOG_DIR/merged_${SESSION_START_TIME}.log"
+
+        # Find the most recent img and vid logs (they may have slightly different timestamps)
+        local img_log=$(ls -t "$LOG_DIR"/img_hevc_run_*.log 2>/dev/null | head -1)
+        local vid_log=$(ls -t "$LOG_DIR"/vid_hevc_run_*.log 2>/dev/null | head -1)
+
+        {
+            echo "========================================"
+            echo "📋 MERGED LOG - Modern Format Boost"
+            echo "========================================"
+            echo "Session: $SESSION_START_TIME"
+            echo ""
+
+            if [[ -f "$LOG_FILE" ]]; then
+                echo "========================================"
+                echo "🔧 Drag & Drop Script Log"
+                echo "========================================"
+                cat "$LOG_FILE"
+                echo ""
+            fi
+
+            if [[ -n "$img_log" && -f "$img_log" ]]; then
+                echo "========================================"
+                echo "🖼️  Image Processing Log"
+                echo "========================================"
+                cat "$img_log"
+                echo ""
+            fi
+
+            if [[ -n "$vid_log" && -f "$vid_log" ]]; then
+                echo "========================================"
+                echo "🎬 Video Processing Log"
+                echo "========================================"
+                cat "$vid_log"
+                echo ""
+            fi
+
+            echo "========================================"
+            echo "✅ Log Merge Complete"
+            echo "========================================"
+        } > "$merged_log"
+
+        # Remove individual logs after merge
+        [[ -f "$LOG_FILE" ]] && rm -f "$LOG_FILE"
+        [[ -n "$img_log" && -f "$img_log" ]] && rm -f "$img_log"
+        [[ -n "$vid_log" && -f "$vid_log" ]] && rm -f "$vid_log"
+    fi
 }
 
 save_log() {
@@ -128,7 +221,7 @@ draw_header() {
     echo -e "${BLUE}╭$(printf '─%.0s' {1..70})╮${RESET}"
     printf "${BLUE}│${RESET}${BG_HEADER}%*s${BOLD}${WHITE}%s${RESET}${BG_HEADER}%*s${RESET}${BLUE}│${RESET}\n" $padding "" "$title" $padding ""
     echo -e "${BLUE}│$(printf '─%.0s' {1..70})│${RESET}"
-    echo -e "${BLUE}│${RESET}  ${DIM}PREMIUM MEDIA OPTIMIZER${RESET}                                            ${BLUE}│${RESET}"
+    echo -e "${BLUE}│${RESET}  ${DIM}PREMIUM MEDIA OPTIMIZER${RESET}               ${BLUE}│${RESET}"
     echo -e "${BLUE}│${RESET}  ${GREEN}●${RESET} ${DIM}No Data Loss${RESET}   ${GREEN}●${RESET} ${DIM}Smart Conversion${RESET}   ${GREEN}●${RESET} ${DIM}Auto-Repair${RESET}               ${BLUE}│${RESET}"
     echo -e "${BLUE}╰$(printf '─%.0s' {1..70})╯${RESET}"
     echo ""
@@ -191,8 +284,8 @@ select_mode() {
     SELECTED=0
     hide_cursor
 
-    local options=("📂 Output to Adjacent Folder" "🚀 In-Place Optimization" "🩹 Fix iCloud Import Errors")
-    local descriptions=("Safe mode. Keeps originals untouched." "Replaces original files. Saves disk space." "Fix corrupted Brotli EXIF metadata that prevents iCloud Photos import.")
+    local options=("📂 Output to Adjacent Folder" "🚀 In-Place Optimization" "🩹 Fix iCloud Import Errors" "🧹 Clean Cache & Logs")
+    local descriptions=("Safe mode. Keeps originals untouched." "Replaces original files. Saves disk space." "Fix corrupted Brotli EXIF metadata that prevents iCloud Photos import." "Clear metadata cache and session logs to free disk space.")
     
     while true; do
         clear_screen
@@ -217,9 +310,9 @@ select_mode() {
         if [[ "$key" == $'\x1b' ]]; then
             read -rsn2 key
             if [[ "$key" == "[A" ]]; then
-                SELECTED=$(( (SELECTED - 1 + 3) % 3 ))
+                SELECTED=$(( (SELECTED - 1 + 4) % 4 ))
             elif [[ "$key" == "[B" ]]; then
-                SELECTED=$(( (SELECTED + 1) % 3 ))
+                SELECTED=$(( (SELECTED + 1) % 4 ))
             fi
         elif [[ "$key" == "" ]]; then
             break
@@ -248,11 +341,15 @@ select_mode() {
         drain_stdin
         read -r confirm
         [[ ! "$confirm" =~ ^[Yy]$ ]] && exit 0
-    else
+    elif [[ $SELECTED -eq 2 ]]; then
         OUTPUT_MODE="brotli_fix_only"
         echo -e "\n${MAGENTA}🩹 ICLOUD IMPORT FIX MODE${RESET}"
         echo -e "${DIM}   Only files with corrupted Brotli EXIF will be fixed.${RESET}"
         echo -e "${DIM}   This resolves 'Unable to import to iCloud Photos' errors.${RESET}"
+        echo ""
+    else
+        OUTPUT_MODE="cache_clean"
+        echo -e "\n${CYAN}🧹 CACHE CLEANING MODE${RESET}"
         echo ""
     fi
 }
@@ -294,7 +391,7 @@ count_files() {
 process_images() {
     [[ $IMG_COUNT -eq 0 ]] && return 0
     draw_separator "Processing Images ($IMG_COUNT)"
-    local args=(run --recursive)
+    local args=(run --recursive --allow-size-tolerance)
     [[ "$ULTIMATE_MODE" == true ]] && args+=(--ultimate)
     [[ "$VERBOSE_MODE" == true ]] && args+=(--verbose)
 
@@ -304,20 +401,32 @@ process_images() {
         args+=("$TARGET_DIR" --output "$OUTPUT_DIR")
     fi
 
-    local output
+    # Run the tool streaming directly to the terminal (no $() capture).
+    # Capturing into $() causes the TTY title-bar escape sequence (thousands of
+    # spaces from _tty_title) to leak into the captured string, which is then
+    # dumped back to the terminal all at once at subshell exit — causing the
+    # periodic "clear" / macOS Terminal notification badge.
+    local tmp_out
+    tmp_out=$(mktemp)
     if [[ -n "$LOG_FILE" ]]; then
-        output=$("$IMGQUALITY_HEVC" "${args[@]}" 2>&1 | tee /dev/tty | tee -a "$LOG_FILE")
+        "$IMGQUALITY_HEVC" "${args[@]}" 2>&1 | (trap '' INT; tee "$tmp_out") | (trap '' INT; tee -a "$LOG_FILE")
     else
-        output=$("$IMGQUALITY_HEVC" "${args[@]}" 2>&1 | tee /dev/tty)
+        "$IMGQUALITY_HEVC" "${args[@]}" 2>&1 | (trap '' INT; tee "$tmp_out")
     fi
-    parse_tool_stats "$output" "img"
+    local rust_exit="${PIPESTATUS[0]}"
+    if [[ $rust_exit -eq 130 ]]; then
+        rm -f "$tmp_out"
+        exit 130
+    fi
+    parse_tool_stats "$(cat "$tmp_out")" "img"
+    rm -f "$tmp_out"
     echo ""
 }
 
 process_videos() {
     [[ $VID_COUNT -eq 0 ]] && return 0
     draw_separator "Processing Videos ($VID_COUNT)"
-    local args=(run --recursive)
+    local args=(run --recursive --allow-size-tolerance)
     [[ "$ULTIMATE_MODE" == true ]] && args+=(--ultimate)
     [[ "$VERBOSE_MODE" == true ]] && args+=(--verbose)
 
@@ -327,13 +436,20 @@ process_videos() {
         args+=("$TARGET_DIR" --output "$OUTPUT_DIR")
     fi
 
-    local output
+    local tmp_out
+    tmp_out=$(mktemp)
     if [[ -n "$LOG_FILE" ]]; then
-        output=$("$VIDQUALITY_HEVC" "${args[@]}" 2>&1 | tee /dev/tty | tee -a "$LOG_FILE")
+        "$VIDQUALITY_HEVC" "${args[@]}" 2>&1 | (trap '' INT; tee "$tmp_out") | (trap '' INT; tee -a "$LOG_FILE")
     else
-        output=$("$VIDQUALITY_HEVC" "${args[@]}" 2>&1 | tee /dev/tty)
+        "$VIDQUALITY_HEVC" "${args[@]}" 2>&1 | (trap '' INT; tee "$tmp_out")
     fi
-    parse_tool_stats "$output" "vid"
+    local rust_exit="${PIPESTATUS[0]}"
+    if [[ $rust_exit -eq 130 ]]; then
+        rm -f "$tmp_out"
+        exit 130
+    fi
+    parse_tool_stats "$(cat "$tmp_out")" "vid"
+    rm -f "$tmp_out"
     echo ""
 }
 
@@ -396,10 +512,10 @@ show_summary() {
     drain_stdin
     read -rsn1
     save_log
+    merge_run_logs
 }
 
 _main() {
-    clear_screen
     for arg in "$@"; do
         if [[ "$arg" == "--ultimate" ]]; then
             ULTIMATE_MODE=true
@@ -429,6 +545,9 @@ _main() {
         echo ""
         echo -e "${DIM}Press any key to exit...${RESET}"
         read -rsn1
+        exit 0
+    elif [[ "$OUTPUT_MODE" == "cache_clean" ]]; then
+        "$SCRIPT_DIR/cache_cleaner.sh"
         exit 0
     fi
 
@@ -474,11 +593,19 @@ if [[ "$1" == "--internal-worker" ]]; then
 fi
 
 main() {
+    export FORCE_COLOR=1
     init_log
     export LOG_FILE
     export VERBOSE_LOG_FILE
-    ( "$BASH" "$0" --internal-worker "$@" ) 2>&1 | tee "$LOG_FILE"
-    exit "${PIPESTATUS[0]:-$?}"
+    # Wrap tee to ignore SIGINT so it doesn't break the pipe when the user presses Ctrl+C
+    # while the Rust Universal Heartbeat is prompting for confirmation.
+    ( "$BASH" "$0" --internal-worker "$@" ) 2>&1 | (trap '' INT; tee "$LOG_FILE")
+    # Ensure Bash exits correctly if Rust triggers exit 130
+    local exit_status="${PIPESTATUS[0]:-$?}"
+    if [[ $exit_status -eq 130 ]]; then
+        exit 130
+    fi
+    exit $exit_status
 }
 
 main "$@"

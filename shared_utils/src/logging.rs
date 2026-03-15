@@ -29,11 +29,104 @@ use tracing::Level;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{
     filter::FilterFn,
-    fmt::{self, writer::MakeWriter},
+    fmt::{self, format::FormatEvent, writer::MakeWriter, FmtContext, FormatFields},
     layer::{Layer, SubscriberExt},
+    registry::LookupSpan,
     util::SubscriberInitExt,
     EnvFilter,
+    field::Visit,
 };
+use tracing::field::Field;
+use crate::modern_ui::{colors, symbols};
+
+struct ModernFormatter;
+
+impl<S, N> FormatEvent<S, N> for ModernFormatter
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let metadata = event.metadata();
+        let level = *metadata.level();
+
+        // Pause output if the Ctrl+C confirmation prompt is currently waiting for input
+        crate::ctrlc_guard::wait_if_prompt_active();
+
+        // 1. Level Design / Hierarchy
+        let (icon, color, label) = match level {
+            tracing::Level::ERROR => (symbols::ERROR, colors::MFB_RED, " ERR "),
+            tracing::Level::WARN => (symbols::WARNING, colors::MFB_ORANGE, " WRN "),
+            tracing::Level::INFO => ("", "", ""), // Info often has its own icons in the message
+            tracing::Level::DEBUG => (symbols::DIAMOND, colors::MFB_CYAN, " DBG "),
+            tracing::Level::TRACE => (symbols::BULLET, colors::MFB_PURPLE, " TRC "),
+        };
+
+        if level != tracing::Level::INFO {
+            write!(writer, "{}{}{} ", color, icon, colors::RESET)?;
+            write!(writer, "{}{}{}{} ", colors::DIM, color, label, colors::RESET)?;
+        }
+
+        // 2. Message and Fields
+        {
+            let mut visitor = FieldVisitor {
+                writer: &mut writer,
+                is_first: true,
+                has_message: false,
+            };
+            event.record(&mut visitor);
+        }
+
+        // 3. Milestone Stats: Append to ERROR, WARN, INFO (but skip trace/debug for less noise)
+        if level <= tracing::Level::INFO {
+            let stats = crate::progress_mode::get_current_stats_string();
+            // Align stats for tracing logs
+            write!(writer, "  {}", stats)?;
+        }
+
+        writeln!(writer)
+    }
+}
+
+struct FieldVisitor<'a, 'b> {
+    writer: &'a mut fmt::format::Writer<'b>,
+    is_first: bool,
+    has_message: bool,
+}
+
+impl<'a, 'b> Visit for FieldVisitor<'a, 'b> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            let msg = format!("{:?}", value);
+            // Strip quotes from Debug format of string
+            let msg = msg.trim_start_matches('"').trim_end_matches('"');
+            let _ = write!(self.writer, "{}", msg);
+            self.has_message = true;
+        } else {
+            if self.is_first && self.has_message {
+                let _ = write!(self.writer, " ");
+            } else if !self.is_first {
+                let _ = write!(self.writer, " ");
+            }
+            
+            let _ = write!(
+                self.writer,
+                "{}{}={}{:?}{}",
+                colors::DIM,
+                field.name(),
+                colors::RESET,
+                value,
+                colors::RESET
+            );
+            self.is_first = false;
+        }
+    }
+}
 
 // ── Current log level: so progress_mode direct writes respect the same level as the tracing filter ──
 /// Cached level from init_logging; used by progress_mode::write_to_log_at_level so direct run-log writes respect the level.
@@ -127,22 +220,34 @@ impl<'a> MakeWriter<'a> for RunLogMaker {
     }
 }
 
-/// Strip ANSI escape sequences from a string (for stderr when not a TTY so captured output is plain text).
+/// Strip ANSI escape sequences from a string.
+///
+/// Handles all CSI sequences (`ESC [ <params> <final>` where final is `0x40–0x7E`),
+/// including SGR colour codes (`ESC[…m`), cursor-movement codes, and others.
+/// Non-escape characters (including multi-byte UTF-8) are passed through unchanged.
 pub fn strip_ansi_str(s: &str) -> String {
-    let mut result = String::new();
-    let mut in_escape = false;
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c == 'm' || c.is_ascii_alphabetic() {
-                in_escape = false;
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            // Consume ESC [ <params> <final_byte>, where final is 0x40..=0x7E
+            i += 2;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
             }
+        } else if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            result.push(c);
+            i += 1;
         }
     }
-    result
+    out
 }
 
 /// Strip ANSI escape sequences (e.g. `\x1b[92m`) so log files are plain text, not raw codes.
@@ -267,6 +372,11 @@ impl LogConfig {
 }
 
 pub fn init_logging(program_name: &str, config: LogConfig) -> Result<()> {
+    if std::env::var("FORCE_COLOR").is_ok() {
+        console::set_colors_enabled(true);
+        console::set_colors_enabled_stderr(true);
+    }
+
     let _ = CURRENT_LOG_LEVEL.set(config.level);
     std::fs::create_dir_all(&config.log_dir)
         .with_context(|| format!("Failed to create log directory: {:?}", config.log_dir))?;
@@ -305,15 +415,14 @@ pub fn init_logging(program_name: &str, config: LogConfig) -> Result<()> {
         .with_thread_ids(false)
         .with_line_number(false);
 
-    // Stderr (terminal): filtered for display — exclude gpu_detection, no level/target in message.
+    // Stderr (terminal): filtered for display — exclude DEBUG level, no level/target in message.
     let stderr_layer = fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(true)
-        .with_target(false)
-        .with_level(false)
-        .with_line_number(false)
-        .without_time()
-        .with_filter(FilterFn::new(|m: &tracing::Metadata| m.target() != "gpu_detection"));
+        .with_writer(io::stderr)
+        .event_format(ModernFormatter)
+        .with_filter(FilterFn::new(|m: &tracing::Metadata| {
+            // Only show INFO, WARN, ERROR in terminal (no DEBUG or TRACE)
+            m.level() <= &tracing::Level::INFO
+        }));
 
     tracing_subscriber::registry()
         .with(registry_filter)
@@ -323,18 +432,13 @@ pub fn init_logging(program_name: &str, config: LogConfig) -> Result<()> {
         .init();
 
     let init_msg = format!(
-        "  Logging system initialized program=\"{}\" log_dir=\"{:?}\" log_file=\"{}\" max_file_size={} max_files={} level={:?}",
+        "Logging system initialized program=\"{}\" log_dir=\"{:?}\" log_file=\"{}\" max_file_size={} max_files={} level={:?}",
         program_name, config.log_dir, log_file_name, config.max_file_size, config.max_files, config.level
     );
-    tracing::info!(
-        program = program_name,
-        log_dir = ?config.log_dir,
-        log_file = log_file_name,
-        max_file_size = config.max_file_size,
-        max_files = config.max_files,
-        level = ?config.level,
-        "Logging system initialized"
-    );
+    // Note: We don't call append_stats_to_line here to avoid potential circular dependency during init.
+    // The run log writer will handle it if we pass it through.
+    
+    tracing::info!("{}", init_msg);
     store_init_message_for_run_log(init_msg);
 
     // Only prune old logs when an explicit limit is set (default usize::MAX = no limit).

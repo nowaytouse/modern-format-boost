@@ -5,9 +5,10 @@
 //! - Simple Mode: Always HEVC MP4
 //! - Size Exploration: Tries higher CRF if output is larger than input
 
-use crate::detection_api::{detect_video, CompressionType, VideoDetectionResult};
+use crate::detection_api::{CompressionType, VideoDetectionResult};
 use crate::{Result, VidQualityError};
 
+use shared_utils::analysis_cache::AnalysisCache;
 use shared_utils::conversion_types::{
     ConversionConfig, ConversionOutput, ConversionStrategy, TargetVideoFormat,
 };
@@ -271,7 +272,7 @@ pub fn simple_convert(input: &Path, output_dir: Option<&Path>) -> Result<Convers
         return Err(VidQualityError::ConversionError(e));
     }
 
-    let detection = detect_video(input)?;
+    let detection = crate::detection_api::detect_video_with_cache(input, None)?;
 
     let output_dir = output_dir
         .map(|p| p.to_path_buf())
@@ -336,6 +337,17 @@ pub fn simple_convert(input: &Path, output_dir: Option<&Path>) -> Result<Convers
 }
 
 pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<ConversionOutput> {
+    auto_convert_with_cache(input, config, None)
+}
+
+pub fn auto_convert_with_cache(
+    input: &Path,
+    config: &ConversionConfig,
+    cache: Option<&AnalysisCache>,
+) -> Result<ConversionOutput> {
+    // Pause if the user is being prompted to exit via Ctrl+C
+    shared_utils::ctrlc_guard::wait_if_prompt_active();
+
     // Validate input file (check symlinks, file type, readability)
     if let Err(e) = shared_utils::conversion::validate_input_file(input) {
         return Err(VidQualityError::ConversionError(e));
@@ -351,8 +363,8 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
 
     // Skip Live Photos in Apple compat mode
     if config.apple_compat && shared_utils::is_live_photo(input) {
-        info!("🎬 Auto Mode: {} → SKIP (Live Photo)", input.display());
-        info!("   Reason: Live Photo detected in Apple compat mode");
+        let reason = "Live Photo detected in Apple compat mode";
+        shared_utils::progress_mode::video_skipped(reason);
 
         let file_size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
 
@@ -385,7 +397,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
         });
     }
 
-    let detection = detect_video(input)?;
+    let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
     // Warn about dynamic HDR metadata that will be stripped during re-encode
     if detection.is_dolby_vision {
@@ -403,8 +415,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
     let strategy = determine_strategy_with_apple_compat(&detection, config.apple_compat);
 
     if strategy.target == TargetVideoFormat::Skip {
-        info!("🎬 Auto Mode: {} → SKIP", input.display());
-        info!("   Reason: {}", strategy.reason);
+        shared_utils::progress_mode::video_skipped(&strategy.reason);
 
         shared_utils::copy_on_skip_or_fail(
             input,
@@ -470,7 +481,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
 
     if output_path.exists() && !config.force {
-        info!("⏭️ Output exists, skipping: {}", output_path.display());
+        shared_utils::progress_mode::video_skipped(&format!("Output exists: {}", output_path.display()));
         return Ok(ConversionOutput {
             input_path: input.display().to_string(),
             output_path: String::new(),
@@ -536,23 +547,46 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                 }
 
                 let ultimate = flag_mode.is_ultimate();
-                let initial_crf = calculate_matched_crf(&detection);
+                
+                // 🚀 CRF Hint Logic: Use cached best CRF if available for "warm start"
+                let initial_crf = if let Some(hint) = detection.precision.last_best_crf {
+                    info!("   💡 Using cached CRF hint: {:.1} (warm start)", hint);
+                    hint
+                } else if let Some(hint) = shared_utils::crf_constants::get_global_last_hit_crf_hevc() {
+                    info!("   💡 Using global last hit CRF: {:.1} (warm start)", hint);
+                    hint
+                } else {
+                    calculate_matched_crf(&detection)?
+                };
                 info!(
                     "   {} {}: CRF {:.1}",
                     if ultimate { "🔥" } else { "🔬" },
                     flag_mode.description_en(),
                     initial_crf
                 );
-                let explore_result = shared_utils::explore_hevc_with_gpu_coarse_full(
-                    input_path,
-                    &temp_path,
-                    vf_args,
-                    initial_crf,
-                    ultimate,
-                    config.force_ms_ssim_long,
-                    config.min_ssim,
-                    config.child_threads,
-                )
+                let explore_result = if ultimate {
+                    shared_utils::explore_hevc_with_gpu_coarse_ultimate(
+                        input_path,
+                        &temp_path,
+                        vf_args,
+                        initial_crf,
+                        ultimate,
+                        config.allow_size_tolerance,
+                        config.child_threads,
+                    )
+                } else {
+                    shared_utils::explore_hevc_with_gpu_coarse_full(
+                        input_path,
+                        &temp_path,
+                        vf_args,
+                        initial_crf,
+                        ultimate,
+                        config.force_ms_ssim_long,
+                        config.allow_size_tolerance,
+                        config.min_ssim,
+                        config.child_threads,
+                    )
+                }
                 .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
 
                 for log_line in &explore_result.log {
@@ -563,10 +597,21 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                 if !explore_result.quality_passed
                     && (config.match_quality || config.explore_smaller)
                 {
-                    let actual_ssim = explore_result.ssim.unwrap_or(0.0);
+                    let actual_ssim = match explore_result.ssim {
+                        Some(s) => s,
+                        None => {
+                            warn!("   ⚠️  SSIM not measured, cannot verify quality");
+                            let _ = std::fs::remove_file(&temp_path);
+                            return Err(VidQualityError::GeneralError(
+                                "Quality verification failed: SSIM not measured".to_string()
+                            ));
+                        }
+                    };
                     let threshold = explore_result.actual_min_ssim;
                     let video_stream_compressed = explore_result.output_video_stream_size
-                        < explore_result.input_video_stream_size;
+                        < explore_result.input_video_stream_size ||
+                        (config.allow_size_tolerance &&
+                         (explore_result.output_video_stream_size as i64 - explore_result.input_video_stream_size as i64) < 1024 * 1024);
                     let total_file_compressed = explore_result.output_size < detection.file_size;
                     let total_size_ratio = if detection.file_size > 0 {
                         explore_result.output_size as f64 / detection.file_size as f64
@@ -574,8 +619,8 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                         1.0
                     };
 
-                    warn!(
-                        "   📊 DEBUG: input_stream={} bytes, output_stream={} bytes, compressed={}",
+                    tracing::debug!(
+                        "stream_size: input={} output={} compressed={}",
                         explore_result.input_video_stream_size,
                         explore_result.output_video_stream_size,
                         video_stream_compressed
@@ -590,31 +635,32 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                             } else {
                                 0.0
                             };
-                            // Use KB + 1 decimal for streams < 1 MB so displayed sizes match the percentage (0.07→0.08 MB rounded looked like +14%).
-                            let msg = if input_b < 1024.0 * 1024.0 {
+                            
+                            let base_msg = if input_b < 1024.0 * 1024.0 {
                                 format!(
-                                "   ⚠️  VIDEO STREAM COMPRESSION FAILED: {:.1} KB → {:.1} KB ({:+.1}%)",
+                                "⚠️  VIDEO STREAM COMPRESSION FAILED: {:.1} KB → {:.1} KB ({:+.1}%)",
                                 input_b / 1024.0,
                                 output_b / 1024.0,
                                 stream_change_pct
                             )
                             } else {
                                 format!(
-                                "   ⚠️  VIDEO STREAM COMPRESSION FAILED: {:.3} MB → {:.3} MB ({:+.1}%)",
+                                "⚠️  VIDEO STREAM COMPRESSION FAILED: {:.3} MB → {:.3} MB ({:+.1}%)",
                                 input_b / 1024.0 / 1024.0,
                                 output_b / 1024.0 / 1024.0,
                                 stream_change_pct
                             )
                             };
-                            warn!("{}", msg);
-                            if total_file_compressed {
-                                warn!("   ⚠️  Total file smaller but video stream larger (audio/container overhead)");
+                            
+                            // Create beautiful single-line format with visual separators
+                            let additional_info = if total_file_compressed {
+                                "│ Total file smaller but video stream larger"
                             } else {
-                                warn!(
-                                    "   ⚠️  Total file and video stream both larger than original"
-                                );
-                            }
-                            warn!("   ⚠️  File may already be highly optimized");
+                                "│ Total file and video stream both larger"
+                            };
+                            
+                            let final_msg = format!("{} {} │ File may already be highly optimized", base_msg, additional_info);
+                            tracing::debug!("   {}", final_msg);
                             (
                                 format!(
                                     "Video stream compression failed: {:+.1}%",
@@ -628,8 +674,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                                 "Output discarded (video stream larger than original)".to_string(),
                             )
                         } else if explore_result.ssim.is_none() {
-                            warn!("   ⚠️  SSIM CALCULATION FAILED - cannot validate quality!");
-                            warn!("   ⚠️  This may indicate codec compatibility issues (VP8/VP9/alpha channel)");
+                            warn!("   ⚠️  SSIM CALCULATION FAILED │ cannot validate quality │ may indicate codec compatibility issues (VP8/VP9/alpha channel)");
                             (
                                 "SSIM calculation failed".to_string(),
                                 "Skipped: SSIM calculation failed".to_string(),
@@ -666,7 +711,9 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                                 "Output discarded (quality/size check failed)".to_string(),
                             )
                         };
-                    warn!("   🛡️  {}", protect_msg);
+                    // Combine protection message with the main warning in a beautiful single line
+                    shared_utils::progress_mode::video_skipped(&fail_message);
+                    warn!("   🛡️  {} │ 🗑️  {}", protect_msg, delete_msg);
 
                     // Keep/discard by total file size only (video stream is internal metric).
                     if shared_utils::should_keep_apple_fallback_hevc_output(
@@ -677,12 +724,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                         config.apple_compat,
                         source_is_gif,
                     ) {
-                        warn!("   ⚠️  APPLE COMPAT FALLBACK (not full success): quality/size below target");
-                        warn!(
-                            "   Keeping best-effort output: last attempt CRF {:.1} ({} iterations), file is HEVC and importable",
-                            explore_result.optimal_crf,
-                            explore_result.iterations
-                        );
+                        warn!("   ⚠️  APPLE COMPAT FALLBACK: keeping best-effort HEVC output (CRF {:.1}, {} iters) to ensure iOS importability, despite missing quality/size targets", explore_result.optimal_crf, explore_result.iterations);
                         shared_utils::conversion::commit_temp_to_output(
                             &temp_path,
                             &output_path,
@@ -716,8 +758,6 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                     if let Err(e) = std::fs::remove_file(&temp_path) {
                         warn!("Failed to clean up temp file {}: {}", temp_path.display(), e);
                     }
-                    info!("   🗑️  {}", delete_msg);
-
                     shared_utils::copy_on_skip_or_fail(
                         input,
                         config.output_dir.as_deref(),
@@ -759,8 +799,46 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
         _ => unreachable!("HEVC tool should not return AV1/FFV1 target"),
     };
 
+    // 💾 Update cache with the new best CRF
+    if success_status_for_cache(strategy.target, &explore_result_opt) && final_crf > 0.0 {
+        shared_utils::crf_constants::update_global_last_hit_crf_hevc(final_crf);
+    }
+    if let Some(cache) = cache {
+        if success_status_for_cache(strategy.target, &explore_result_opt) {
+            detection.precision.last_best_crf = Some(final_crf);
+            if let Err(e) = cache.store_video_analysis(input, &detection) {
+                tracing::debug!("Failed to update video cache: {}", e);
+            } else {
+                tracing::debug!("Updated video cache with best CRF: {:.1}", final_crf);
+            }
+        }
+    }
+
+    // 💾 Update cache with the new best CRF
+    if success_status_for_cache(strategy.target, &explore_result_opt) && final_crf > 0.0 {
+        shared_utils::crf_constants::update_global_last_hit_crf_hevc(final_crf);
+    }
+    if let Some(cache) = cache {
+        if success_status_for_cache(strategy.target, &explore_result_opt) {
+            detection.precision.last_best_crf = Some(final_crf);
+            if let Err(e) = cache.store_video_analysis(input, &detection) {
+                tracing::debug!("Failed to update video cache: {}", e);
+            } else {
+                tracing::debug!("Updated video cache with best CRF: {:.1}", final_crf);
+            }
+        }
+    }
+
+    // Verify temp file exists before commit
+    if !temp_path.exists() {
+        warn!("⚠️  Temp file missing before commit: {}", temp_path.display());
+        return Err(VidQualityError::ConversionError(
+            format!("Temp file not found: {}", temp_path.display())
+        ));
+    }
+
     if !shared_utils::conversion::commit_temp_to_output(&temp_path, &output_path, config.force)
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+        .map_err(|e| VidQualityError::ConversionError(format!("Commit failed: {} (temp: {}, output: {})", e, temp_path.display(), output_path.display())))?
     {
         info!("⏭️ Output was created concurrently, skipping overwrite");
         return Ok(ConversionOutput {
@@ -779,12 +857,13 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
 
     if let Some(ref result) = explore_result_opt {
         if let Some(false) = result.ms_ssim_passed {
-            let ms_ssim_score = result.ms_ssim_score.unwrap_or(0.0);
+            let score_str = result.ms_ssim_score
+                .map(|s| format!("{:.4}", s))
+                .unwrap_or_else(|| "Unknown".to_string());
             // Note: In Ultimate Mode, ms_ssim_score stores VMAF-Y (0-1 scale).
             // The quality gate can fail even with high VMAF if CAMBI or PSNR-UV fail.
             // In Normal Mode, ms_ssim_score stores actual MS-SSIM or SSIM-All score.
-            warn!("   ❌ QUALITY TARGET FAILED (score: {:.4})", ms_ssim_score);
-            warn!("   🛡️  Original file PROTECTED (quality below threshold)");
+            warn!("   QUALITY TARGET FAILED (score: {}) │ 🛡️  Original file PROTECTED (quality below threshold) ❌", score_str);
 
             // Only keep best-effort HEVC when source is Apple-incompatible (AV1/VP9/VVC/AV2).
             if config.apple_compat
@@ -813,10 +892,10 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                     size_ratio: result.output_size as f64 / detection.file_size as f64,
                     success: true,
                     message: format!(
-                        "Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); quality score {:.4} below target — file is HEVC and importable",
+                        "Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); quality score {} below target — file is HEVC and importable",
                         result.optimal_crf,
                         result.iterations,
-                        ms_ssim_score
+                        score_str
                     ),
                     final_crf: result.optimal_crf,
                     exploration_attempts: result.iterations as u8,
@@ -826,6 +905,9 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
             if output_path.exists() {
                 let _ = std::fs::remove_file(&output_path);
                 info!("   🗑️  Low MS-SSIM output deleted");
+            }
+            if temp_path.exists() {
+                let _ = std::fs::remove_file(&temp_path);
             }
 
             shared_utils::copy_on_skip_or_fail(
@@ -841,7 +923,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                 output_path: input.display().to_string(),
                 strategy: ConversionStrategy {
                     target: TargetVideoFormat::Skip,
-                    reason: format!("Quality target failed (score: {:.4})", ms_ssim_score),
+                    reason: format!("Quality target failed (score: {})", score_str),
                     command: String::new(),
                     preserve_audio: detection.has_audio,
                     crf: result.optimal_crf,
@@ -851,7 +933,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
                 output_size: detection.file_size,
                 size_ratio: 1.0,
                 success: false,
-                message: format!("Skipped: MS-SSIM {:.4} below target 0.90", ms_ssim_score),
+                message: format!("Skipped: MS-SSIM {} below target 0.90", score_str),
                 final_crf: result.optimal_crf,
                 exploration_attempts: result.iterations as u8,
             });
@@ -873,7 +955,7 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
     let output_stream_info = shared_utils::extract_stream_sizes(&output_path);
 
     let verify_result =
-        shared_utils::verify_pure_media_compression(&input_stream_info, &output_stream_info);
+        shared_utils::verify_pure_media_compression(&input_stream_info, &output_stream_info, config.allow_size_tolerance);
 
     if metadata_delta > 0 || output_stream_info.container_overhead > 10000 {
         info!("   📋 Metadata: +{} bytes", metadata_delta);
@@ -899,7 +981,8 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
         1.0
     };
     let total_within_tolerance = if config.allow_size_tolerance {
-        total_size_ratio < 1.01
+        // Allow up to 1MB increase for container overhead
+        actual_output_size <= detection.file_size.saturating_add(1_048_576)
     } else {
         total_file_compressed
     };
@@ -969,6 +1052,9 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
         if output_path.exists() {
             let _ = std::fs::remove_file(&output_path);
             info!("   🗑️  Output deleted (cannot compress by total file size)");
+        }
+        if temp_path.exists() {
+            let _ = std::fs::remove_file(&temp_path);
         }
 
         shared_utils::copy_on_skip_or_fail(
@@ -1065,7 +1151,11 @@ pub fn auto_convert(input: &Path, config: &ConversionConfig) -> Result<Conversio
     })
 }
 
-pub fn calculate_matched_crf(detection: &VideoDetectionResult) -> f32 {
+fn success_status_for_cache(target: TargetVideoFormat, explore_result: &Option<shared_utils::ExploreResult>) -> bool {
+    matches!(target, TargetVideoFormat::HevcMp4) && explore_result.as_ref().map(|r| r.quality_passed).unwrap_or(false)
+}
+
+pub fn calculate_matched_crf(detection: &VideoDetectionResult) -> Result<f32> {
     let mut builder = shared_utils::VideoAnalysisBuilder::new()
         .basic(
             detection.codec.as_str(),
@@ -1107,13 +1197,12 @@ pub fn calculate_matched_crf(detection: &VideoDetectionResult) -> f32 {
     match shared_utils::calculate_hevc_crf(&analysis) {
         Ok(result) => {
             shared_utils::log_quality_analysis(&analysis, &result, shared_utils::EncoderType::Hevc);
-            result.crf
+            Ok(result.crf)
         }
-        Err(e) => {
-            warn!("   ⚠️  Quality analysis failed: {}", e);
-            warn!("   ⚠️  Using conservative CRF 23.0");
-            23.0
-        }
+        Err(e) => Err(crate::VidQualityError::AnalysisError(format!(
+            "Quality analysis failed: {}",
+            e
+        ))),
     }
 }
 
@@ -1217,9 +1306,13 @@ fn execute_hevc_conversion(
     let result = Command::new("ffmpeg").args(&args).output()?;
 
     if !result.status.success() {
-        return Err(VidQualityError::FFmpegError(
-            String::from_utf8_lossy(&result.stderr).to_string(),
-        ));
+        return Err(VidQualityError::FFmpegError {
+            message: "FFmpeg command failed".to_string(),
+            stderr: String::from_utf8_lossy(&result.stderr).to_string(),
+            exit_code: result.status.code(),
+            command: None,
+            file_path: None,
+        });
     }
 
     Ok(std::fs::metadata(output)?.len())
@@ -1317,9 +1410,13 @@ fn execute_hevc_lossless(
     let result = Command::new("ffmpeg").args(&args).output()?;
 
     if !result.status.success() {
-        return Err(VidQualityError::FFmpegError(
-            String::from_utf8_lossy(&result.stderr).to_string(),
-        ));
+        return Err(VidQualityError::FFmpegError {
+            message: "FFmpeg command failed".to_string(),
+            stderr: String::from_utf8_lossy(&result.stderr).to_string(),
+            exit_code: result.status.code(),
+            command: None,
+            file_path: None,
+        });
     }
 
     Ok(std::fs::metadata(output)?.len())
@@ -1381,8 +1478,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
 
         let strategy = determine_strategy(&detection);
@@ -1429,8 +1529,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
 
         let strategy = determine_strategy_with_apple_compat(&detection, true);
@@ -1482,8 +1585,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
 
         let normal = determine_strategy(&detection);
@@ -1537,8 +1643,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
 
         let normal = determine_strategy(&detection);
@@ -1595,8 +1704,11 @@ mod tests {
                 is_hdr10_plus: false,
                 has_subtitles: false,
                 subtitle_codec: None,
-                audio_channels: None,
-            is_variable_frame_rate: false,
+            max_b_frames: 0,
+            encoder_params: None,                audio_channels: None,
+                is_variable_frame_rate: false,
+                precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+                tags: std::collections::HashMap::new(),
             }
         };
 
@@ -1667,8 +1779,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
         let s = determine_strategy_with_apple_compat(&det, true);
         assert_eq!(s.target, TargetVideoFormat::HevcMp4);
@@ -1712,8 +1827,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
         let s = determine_strategy_with_apple_compat(&det, true);
         assert_ne!(
@@ -1760,10 +1878,13 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
-        let crf = calculate_matched_crf(&det);
+        let crf = calculate_matched_crf(&det).unwrap();
         assert!(
             (0.0..=35.0).contains(&crf),
             "CRF {:.1} should be in [0, 35]",
@@ -1813,10 +1934,13 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
-        let crf = calculate_matched_crf(&det);
+        let crf = calculate_matched_crf(&det).unwrap();
         assert!(
             (0.0..=22.0).contains(&crf),
             "High bitrate AV1 should get CRF <= 22, got {:.1}",
@@ -1861,8 +1985,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
         let s = determine_strategy_with_apple_compat(&det, true);
         assert_eq!(
@@ -1910,8 +2037,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
         let s = determine_strategy_with_apple_compat(&det, true);
         assert_eq!(s.target, TargetVideoFormat::HevcMp4);
@@ -1959,8 +2089,11 @@ mod tests {
             is_hdr10_plus: false,
             has_subtitles: false,
             subtitle_codec: None,
-            audio_channels: None,
+            max_b_frames: 0,
+            encoder_params: None,            audio_channels: None,
             is_variable_frame_rate: false,
+            precision: shared_utils::video_detection::VideoPrecisionMetadata::default(),
+            tags: std::collections::HashMap::new(),
         };
         let normal = determine_strategy(&det);
         assert_eq!(normal.target, TargetVideoFormat::Skip, "Unknown(\"vp9\") skipped in normal mode");

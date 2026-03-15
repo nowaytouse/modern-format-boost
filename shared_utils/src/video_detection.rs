@@ -7,7 +7,19 @@
 
 use crate::ffprobe::{probe_video, FFprobeError};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VideoPrecisionMetadata {
+    pub original_crf: Option<f32>,
+    pub original_preset: Option<String>,
+    pub original_encoder: Option<String>,
+    pub original_max_b_frames: Option<u8>,
+    pub is_lossless_deterministic: bool,
+    /// 🚀 Hint: The last successful CRF value found during exploration (stored in cache)
+    pub last_best_crf: Option<f32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DetectedCodec {
@@ -167,7 +179,9 @@ pub struct VideoDetectionResult {
     pub quality_score: u8,
     pub archival_candidate: bool,
     pub profile: Option<String>,
+    pub max_b_frames: u8,
     pub has_b_frames: bool,
+    pub encoder_params: Option<String>,
     pub video_bitrate: Option<u64>,
     pub bits_per_pixel: f64,
     /// color_primaries from ffprobe (e.g. "bt2020", "bt709")
@@ -194,6 +208,38 @@ pub struct VideoDetectionResult {
     pub audio_channels: Option<u32>,
     /// Variable frame rate (VFR) detected - common in iPhone slow-motion videos
     pub is_variable_frame_rate: bool,
+    /// Precise metadata from encoder tags
+    pub precision: VideoPrecisionMetadata,
+    /// Raw tags from format section
+    pub tags: HashMap<String, String>,
+    /// 🛠️ New Dimension: Processing history for cache invalidation logic
+    pub history: crate::types::ProcessHistory,
+    /// 🔬 New Dimension: Visual perception data (Auxiliary analysis)
+    pub perception: crate::types::VisualPerception,
+}
+
+impl VideoDetectionResult {
+    /// Returns true when the content is any form of HDR (PQ, HLG, DV, HDR10, HDR10+)
+    pub fn is_hdr(&self) -> bool {
+        self.is_dolby_vision
+            || self.is_hdr10_plus
+            || self.mastering_display.is_some()
+            || self.max_cll.is_some()
+            || matches!(
+                self.color_transfer.as_deref(),
+                Some("smpte2084") | Some("arib-std-b67")
+            )
+    }
+
+    /// Returns true for high-bitrate archival-grade content
+    pub fn is_high_fidelity(&self) -> bool {
+        self.bit_depth >= 10 && matches!(self.compression, CompressionType::Lossless | CompressionType::VisuallyLossless)
+    }
+
+    /// High-precision VFR detection including slow-motion recording analysis
+    pub fn is_apple_slow_mo(&self) -> bool {
+        self.tags.contains_key("com.apple.quicktime.fullframerate")
+    }
 }
 
 pub fn determine_compression_type(
@@ -202,13 +248,37 @@ pub fn determine_compression_type(
     width: u32,
     height: u32,
     fps: f64,
+    precision: &VideoPrecisionMetadata,
 ) -> CompressionType {
-    if codec.is_lossless() {
+    if codec.is_lossless() || precision.is_lossless_deterministic {
         return CompressionType::Lossless;
     }
+    
+    // HEVC/AV1 Lossless often uses specific profiles or encoder params
+    if let Some(ref settings) = precision.original_encoder {
+        if settings.contains("lossless=1") || settings.contains("qp=0") {
+            return CompressionType::Lossless;
+        }
+    }
+
+    // Use original CRF if available
+    if let Some(crf) = precision.original_crf {
+        if crf <= 15.0 {
+            return CompressionType::VisuallyLossless;
+        } else if crf <= 23.0 {
+            return CompressionType::HighQuality;
+        } else if crf <= 30.0 {
+            return CompressionType::Standard;
+        } else {
+            return CompressionType::LowQuality;
+        }
+    }
+
     if matches!(codec, DetectedCodec::ProRes | DetectedCodec::DNxHD) {
         return CompressionType::VisuallyLossless;
     }
+
+    // BPP (Bits Per Pixel) thresholding for generic streams
     let pixels_per_second = (width as f64) * (height as f64) * fps;
     if pixels_per_second > 0.0 {
         let bits_per_pixel = (bitrate as f64 * 8.0) / pixels_per_second;
@@ -246,6 +316,29 @@ pub fn calculate_quality_score(
     (base_score + depth_bonus + res_bonus).min(100)
 }
 
+/// Analyzes a video file with optional SQLite caching.
+pub fn detect_video_with_cache(
+    path: &Path,
+    cache: Option<&crate::analysis_cache::AnalysisCache>,
+) -> Result<VideoDetectionResult, FFprobeError> {
+    if let Some(cache) = cache {
+        if let Ok(Some(cached)) = cache.get_video_analysis(path) {
+            if std::env::var("IMGQUALITY_DEBUG").is_ok() {
+                eprintln!("🔍 [Video Cache] Hit: {}", path.display());
+            }
+            return Ok(cached);
+        }
+    }
+
+    let result = detect_video(path)?;
+
+    if let Some(cache) = cache {
+        let _ = cache.store_video_analysis(path, &result);
+    }
+
+    Ok(result)
+}
+
 pub fn detect_video(path: &Path) -> Result<VideoDetectionResult, FFprobeError> {
     let probe = probe_video(path)?;
 
@@ -258,12 +351,15 @@ pub fn detect_video(path: &Path) -> Result<VideoDetectionResult, FFprobeError> {
         0.0
     };
 
+    let precision = extract_video_precision(&probe.tags, probe.encoder_settings.as_deref(), probe.max_b_frames);
+
     let compression = determine_compression_type(
         &codec,
         probe.bit_rate,
         probe.width,
         probe.height,
         probe.frame_rate,
+        &precision,
     );
 
     let color_space = probe
@@ -306,7 +402,9 @@ pub fn detect_video(path: &Path) -> Result<VideoDetectionResult, FFprobeError> {
         quality_score,
         archival_candidate,
         profile: probe.profile,
+        max_b_frames: probe.max_b_frames,
         has_b_frames: probe.has_b_frames,
+        encoder_params: probe.encoder_settings.clone(),
         video_bitrate: probe.video_bit_rate,
         bits_per_pixel,
         color_primaries: probe.color_primaries,
@@ -321,5 +419,57 @@ pub fn detect_video(path: &Path) -> Result<VideoDetectionResult, FFprobeError> {
         subtitle_codec: probe.subtitle_codec,
         audio_channels: probe.audio_channels,
         is_variable_frame_rate: probe.is_variable_frame_rate,
+        precision,
+        tags: probe.tags,
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
     })
+}
+
+fn extract_video_precision(tags: &HashMap<String, String>, encoder_settings: Option<&str>, max_b_frames: u8) -> VideoPrecisionMetadata {
+    let mut precision = VideoPrecisionMetadata::default();
+    precision.original_max_b_frames = Some(max_b_frames);
+    
+    if let Some(encoder) = tags.get("encoder") {
+        precision.original_encoder = Some(encoder.clone());
+    }
+
+    // Prioritize explicit encoder_settings (x264-params/x265-params) over generic tags
+    let search_string = if let Some(settings) = encoder_settings {
+        settings.to_string()
+    } else if let Some(comment) = tags.get("comment") {
+        comment.clone()
+    } else {
+        String::new()
+    };
+
+    if !search_string.is_empty() {
+        let lower = search_string.to_lowercase();
+        
+        // Extract CRF
+        if let Some(crf_pos) = lower.find("crf=") {
+            let sub = &lower[crf_pos + 4..];
+            let val: String = sub.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if let Ok(v) = val.parse::<f32>() {
+                precision.original_crf = Some(v);
+            }
+        } else if let Some(qp_pos) = lower.find("qp=") {
+            let sub = &lower[qp_pos + 4..];
+            let val: String = sub.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if let Ok(v) = val.parse::<f32>() {
+                precision.original_crf = Some(v);
+            }
+        }
+
+        // Extract Preset
+        if let Some(preset_pos) = lower.find("preset=") {
+            let sub = &lower[preset_pos + 7..];
+            let val: String = sub.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            if !val.is_empty() {
+                precision.original_preset = Some(val);
+            }
+        }
+    }
+    
+    precision
 }

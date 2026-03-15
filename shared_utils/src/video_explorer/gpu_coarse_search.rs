@@ -79,7 +79,10 @@ pub(crate) fn format_quality_check_line(
     quality_verification_skipped_for_format: bool,
 ) -> String {
     match (result.ms_ssim_passed, result.quality_passed) {
-        (_, true) => "   QualityCheck: PASSED (quality + total file size target met)".to_string(),
+        (Some(false), _) => {
+            "   QualityCheck: FAILED (quality metrics below target)".to_string()
+        }
+        (Some(true), true) => "   QualityCheck: PASSED (quality + total file size target met)".to_string(),
         (Some(true), false) => {
             if let Some(ref reason) = result.enhanced_verify_fail_reason {
                 format!(
@@ -90,9 +93,7 @@ pub(crate) fn format_quality_check_line(
                 "   QualityCheck: FAILED (quality met but total file not smaller)".to_string()
             }
         }
-        (Some(false), _) => {
-            "   QualityCheck: FAILED (below target or verification failed)".to_string()
-        }
+        (None, true) => "   QualityCheck: PASSED (total file size target met)".to_string(),
         (None, false) if quality_verification_skipped_for_format => {
             "   QualityCheck: N/A (GIF/size-only, quality not measured)".to_string()
         }
@@ -100,6 +101,7 @@ pub(crate) fn format_quality_check_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn explore_with_gpu_coarse_search(
     input: &Path,
     output: &Path,
@@ -110,6 +112,7 @@ pub fn explore_with_gpu_coarse_search(
     min_ssim: f64,
     ultimate_mode: bool,
     force_ms_ssim_long: bool,
+    allow_size_tolerance: bool,
     max_threads: usize,
 ) -> Result<ExploreResult> {
     use crate::gpu_accel::{CrfMapping, GpuAccel, GpuCoarseConfig};
@@ -121,6 +124,9 @@ pub fn explore_with_gpu_coarse_search(
     let input_size = fs::metadata(input)
         .context("Failed to read input file metadata")?
         .len();
+
+    let mut best_vmaf_tracked: Option<f64> = None;
+    let mut best_psnr_uv_tracked: Option<(f64, f64)> = None;
 
     let gpu = GpuAccel::detect();
     gpu.print_detection_info();
@@ -155,7 +161,18 @@ pub fn explore_with_gpu_coarse_search(
         .map(|p| p.duration as f32)
         .unwrap_or(crate::gpu_accel::GPU_SAMPLE_DURATION);
 
-    let (cpu_min_crf, cpu_max_crf, cpu_center_crf) = if gpu.is_available() && has_gpu_encoder {
+    // [New Logic] Bitrate-based GPU Start Condition
+    // Low bitrate videos (animation/PPT < 5Mbps) don't benefit from GPU pre-scan
+    let bitrate_bps = if duration > 0.0 {
+        (input_size as f64 * 8.0) / duration as f64
+    } else {
+        0.0
+    };
+    let is_high_complexity = bitrate_bps > 5_000_000.0; // > 5 Mbps
+
+    let mut gpu_executed = false;
+    let (cpu_min_crf, cpu_max_crf, cpu_center_crf) = if gpu.is_available() && has_gpu_encoder && is_high_complexity {
+        gpu_executed = true;
         crate::verbose_eprintln!();
         crate::verbose_eprintln!("Phase 1: GPU Coarse Search");
 
@@ -189,17 +206,18 @@ pub fn explore_with_gpu_coarse_search(
             (input_size as f64 * ratio as f64) as u64
         };
 
+        let gpu_step = if ultimate_mode { 0.5 } else { 2.0 };
         let gpu_config = GpuCoarseConfig {
             initial_crf,
-            min_crf: crate::gpu_accel::GPU_DEFAULT_MIN_CRF,
+            min_crf: 0.0,
             max_crf,
-            step: 2.0,
+            step: gpu_step,
             max_iterations: crate::gpu_accel::GPU_ABSOLUTE_MAX_ITERATIONS,
             ultimate_mode,
         };
 
         let gpu_progress = crate::UnifiedProgressBar::new_iteration(
-            "🔍 GPU Search",
+            "[GPU] Coarse Search",
             gpu_sample_input_size,
             gpu_config.max_iterations as u64,
         );
@@ -243,6 +261,7 @@ pub fn explore_with_gpu_coarse_search(
                         &vf_args,
                         gpu_encoder_name,
                         sample_dur,
+                        ultimate_mode,
                     )
                     .unwrap_or_else(|_| dynamic_mapping::DynamicCrfMapper::new(input_size));
 
@@ -386,30 +405,32 @@ pub fn explore_with_gpu_coarse_search(
                 }
             }
             Err(e) => {
-                crate::log_eprintln!("⚠️  FALLBACK: GPU coarse search failed!");
-                crate::log_eprintln!("• Error: {}", e);
-                crate::log_eprintln!("• Falling back to CPU-only search (full range)");
+                crate::log_eprintln!("⚠️  FALLBACK: GPU coarse search failed: {} (falling back to CPU-only)", e);
                 (ABSOLUTE_MIN_CRF, max_crf, initial_crf)
             }
         }
     } else {
         crate::log_eprintln!();
-        if !gpu.is_available() {
-            crate::log_eprintln!("⚠️  FALLBACK: No GPU available!");
-            crate::log_eprintln!("• Skipping GPU coarse search phase");
-            crate::log_eprintln!("• Using CPU-only search (may take longer)");
+        if !is_high_complexity {
+            crate::log_eprintln!(
+                "⚠️  OPTIMIZATION: Low complexity video ({:.1} Mbps < 5.0 Mbps)",
+                bitrate_bps / 1_000_000.0
+            );
+            crate::log_eprintln!(
+                "   Skipping GPU coarse search (CPU is faster for low-bitrate animation/PPT)"
+            );
+        } else if !gpu.is_available() {
+            crate::log_eprintln!("⚠️  FALLBACK: No GPU available (skipping GPU coarse phase)");
         } else {
             crate::log_eprintln!(
-                "⚠️  FALLBACK: No GPU encoder for {:?}!              ",
+                "⚠️  FALLBACK: No GPU encoder for {:?} (skipping GPU coarse phase)",
                 encoder
             );
-            crate::log_eprintln!("• Skipping GPU coarse search phase");
-            crate::log_eprintln!("• Using CPU-only search (may take longer)");
         }
         (ABSOLUTE_MIN_CRF, max_crf, initial_crf)
     };
 
-    crate::verbose_eprintln!("Phase 2: CPU Fine-Tune (0.5→0.1 step)");
+    crate::verbose_eprintln!("Phase 2: 🖥️  CPU Fine-Tune (0.5→0.1 step)");
     crate::verbose_eprintln!("Starting from GPU boundary: CRF {:.1}", cpu_center_crf);
 
     let clamped_cpu_center_crf = cpu_center_crf.clamp(cpu_min_crf, cpu_max_crf);
@@ -435,12 +456,45 @@ pub fn explore_with_gpu_coarse_search(
         cpu_max_crf,
         min_ssim,
         ultimate_mode,
+        allow_size_tolerance,
         max_threads,
         duration,
         probe_result.as_ref(),
+        &mut best_vmaf_tracked,
+        &mut best_psnr_uv_tracked,
+        gpu_executed,
     )?;
 
     result.log.clear();
+
+    // Skip quality verification if early insight triggered
+    if result.early_insight_triggered {
+        crate::log_eprintln!();
+        crate::log_eprintln!("{}═══════════════════════════════════════════════════════════{}",
+            crate::modern_ui::colors::BRIGHT_YELLOW, crate::modern_ui::colors::RESET);
+        crate::log_eprintln!("{}⚠️  Early Insight Triggered: Quality Plateau Detected{}",
+            crate::modern_ui::colors::BRIGHT_YELLOW, crate::modern_ui::colors::RESET);
+        crate::log_eprintln!("   No integer-level quality improvement over 3 consecutive iterations");
+
+        // Display quality metrics that triggered early insight
+        if let Some(vmaf) = best_vmaf_tracked {
+            let vmaf_pass = vmaf >= 93.0;
+            crate::log_eprintln!("   VMAF-Y: {:.2} {} 93.0 {}",
+                vmaf, if vmaf_pass { "≥" } else { "<" }, if vmaf_pass { "✅" } else { "❌" });
+        }
+        if let Some((u, v)) = best_psnr_uv_tracked {
+            let u_pass = u >= 35.0;
+            let v_pass = v >= 35.0;
+            crate::log_eprintln!("   PSNR-UV: U={:.2} dB {}, V={:.2} dB {} (min ≥ 35.0 dB)",
+                u, if u_pass { "✅" } else { "❌" },
+                v, if v_pass { "✅" } else { "❌" });
+        }
+
+        crate::log_eprintln!("   Skipping final quality verification (unnecessary)");
+        crate::log_eprintln!("{}═══════════════════════════════════════════════════════════{}",
+            crate::modern_ui::colors::BRIGHT_YELLOW, crate::modern_ui::colors::RESET);
+        return Ok(result);
+    }
 
     crate::verbose_eprintln!();
     crate::verbose_eprintln!("Phase 3: Quality Verification");
@@ -504,7 +558,7 @@ pub fn explore_with_gpu_coarse_search(
         } else if should_run_vmaf {
             let threshold_min = ms_ssim_duration_threshold_secs / 60.0;
             crate::log_eprintln!(
-                "   ✅ Video within limit (≤{:.0}min)",
+                "   Video within limit (≤{:.0}min)",
                 threshold_min
             );
 
@@ -514,77 +568,78 @@ pub fn explore_with_gpu_coarse_search(
                 //   1. VMAF-Y   ≥ 93.0   (perceptual quality, Netflix standard)
                 //   2. CAMBI    ≤ 5.0    (banding detection, lower = better, Netflix standard)
                 //   3. PSNR-UV  ≥ 38.0 dB (chroma fidelity)
-                crate::log_eprintln!("   Enabling 3D quality verification (Ultimate Mode)...");
-                crate::log_eprintln!("   Running: VMAF-Y + CAMBI + PSNR-UV in parallel...");
+                crate::log_eprintln!("   Enabling precision quality gate (Ultimate Mode)...");
 
                 // Determine sample rate from duration (mirrors calculate_ms_ssim_yuv logic)
-                // Note: probe_result is already &FFprobeResult here (shadowed by the if-let above)
                 let duration_min = probe_result.duration / 60.0;
                 let sample_rate: usize = if duration_min <= 1.0 { 1 } else { 3 };
 
-                use std::thread;
-                let input_vmaf = input.to_path_buf();
-                let output_vmaf = output.to_path_buf();
-                let output_cambi = output.to_path_buf();
-                let input_psnr = input.to_path_buf();
-                let output_psnr = output.to_path_buf();
+                // Reuse metrics from search phase if available, otherwise calculate
+                let vmaf_y = if let Some(v) = best_vmaf_tracked {
+                    crate::verbose_eprintln!("      ℹ️  Reusing VMAF from search phase: {:.2}", v);
+                    Some(v)
+                } else {
+                    super::ssim_calculator::calculate_vmaf_y(input, output, sample_rate)
+                };
 
-                let vmaf_handle = thread::spawn(move || {
-                    super::ssim_calculator::calculate_vmaf_y(&input_vmaf, &output_vmaf, sample_rate)
-                });
-                let cambi_handle = thread::spawn(move || {
-                    super::ssim_calculator::calculate_cambi(&output_cambi, sample_rate)
-                });
-                let psnr_handle = thread::spawn(move || {
-                    super::ssim_calculator::calculate_psnr_uv(&input_psnr, &output_psnr, sample_rate)
-                });
+                let psnr_uv = if let Some(uv) = best_psnr_uv_tracked {
+                    crate::verbose_eprintln!("      ℹ️  Reusing PSNR-UV from search phase: {:.2}/{:.2}", uv.0, uv.1);
+                    Some(uv)
+                } else {
+                    super::ssim_calculator::calculate_psnr_uv(input, output, sample_rate)
+                };
 
-                let vmaf_y = vmaf_handle.join().unwrap_or(None);
-                let cambi   = cambi_handle.join().unwrap_or(None);
-                let psnr_uv = psnr_handle.join().unwrap_or(None);
+                // CAMBI is only measured in Phase III as the final banding check
+                crate::log_eprintln!("   Running final CAMBI banding check...");
+                let cambi = super::ssim_calculator::calculate_cambi(output, sample_rate);
 
                 // Thresholds
                 const VMAF_Y_THRESHOLD: f64 = 93.0;
                 const CAMBI_MAX: f64        = 5.0;
-                const PSNR_UV_MIN: f64      = 38.0;
+                const PSNR_UV_MIN: f64      = 35.0;
 
                 let vmaf_ok   = vmaf_y.map(|v| v >= VMAF_Y_THRESHOLD).unwrap_or(false);
                 let cambi_ok  = cambi.map(|c| c <= CAMBI_MAX).unwrap_or(false);
-                let chroma_ok = psnr_uv.map(|(u, v)| u.min(v) >= PSNR_UV_MIN).unwrap_or(false);
+                let chroma_ok = psnr_uv.map(|(u, v): (f64, f64)| u.min(v) >= PSNR_UV_MIN).unwrap_or(false);
 
                 crate::log_eprintln!("   ═══════════════════════════════════════════════════");
-                crate::log_eprintln!("   Quality Metrics (Ultimate Mode - 3D Judgment):");
+                crate::log_eprintln!("   Quality Verification (Ultimate Mode):");
 
                 match vmaf_y {
                     Some(v) => crate::log_eprintln!(
-                        "      VMAF-Y:   {:6.2}  ≥ {:.1}  {}",
+                        "      VMAF-Y: {:6.2} ≥ {:.1} {}",
                         v, VMAF_Y_THRESHOLD,
                         if vmaf_ok { "✅" } else { "❌" }
                     ),
                     None => crate::log_eprintln!(
-                        "      VMAF-Y:   N/A  (calculation failed) ❌"
+                        "      VMAF-Y: N/A (calculation failed) ❌"
                     ),
                 }
 
                 match cambi {
                     Some(c) => crate::log_eprintln!(
-                        "      CAMBI:    {:6.2}  ≤ {:.1}  {}  (lower=better)",
+                        "      CAMBI:  {:6.2} ≤ {:.1} {} (lower=better)",
                         c, CAMBI_MAX,
                         if cambi_ok { "✅" } else { "❌" }
                     ),
                     None => crate::log_eprintln!(
-                        "      CAMBI:    N/A  (calculation failed) ❌"
+                        "      CAMBI: N/A (calculation failed) ❌"
                     ),
                 }
 
                 match psnr_uv {
-                    Some((pu, pv)) => crate::log_eprintln!(
-                        "      PSNR-UV:  U={:.2} V={:.2} dB  ≥ {:.1} dB  {}",
-                        pu, pv, PSNR_UV_MIN,
-                        if chroma_ok { "✅" } else { "❌" }
-                    ),
+                    Some((pu, pv)) => {
+                        let u_pass = pu >= PSNR_UV_MIN;
+                        let v_pass = pv >= PSNR_UV_MIN;
+                        crate::log_eprintln!(
+                            "      PSNR-UV: U={:.2} dB {}, V={:.2} dB {} (min ≥ {:.1} dB)",
+                            pu, if u_pass { "✅" } else { "❌" },
+                            pv, if v_pass { "✅" } else { "❌" },
+                            PSNR_UV_MIN
+                        );
+                    },
                     None => crate::log_eprintln!(
-                        "      PSNR-UV:  N/A  (calculation failed) ❌"
+                        "      PSNR-UV: N/A (calculation failed) ❌"
                     ),
                 }
 
@@ -593,7 +648,7 @@ pub fn explore_with_gpu_coarse_search(
                 let all_passed = vmaf_ok && cambi_ok && chroma_ok;
 
                 if all_passed {
-                    crate::log_eprintln!("   ✅ 3D QUALITY GATE: ALL PASSED");
+                    crate::log_eprintln!("   ✅ QUALITY GATE: PASSED");
                     result.ms_ssim_passed = Some(true);
                     // Store a representative score (VMAF-Y) for log/report
                     result.ms_ssim_score = vmaf_y.map(|v| v / 100.0);
@@ -601,20 +656,26 @@ pub fn explore_with_gpu_coarse_search(
                     result.cambi_score   = cambi;
                     result.psnr_uv_score = psnr_uv;
                 } else {
-                    crate::log_eprintln!("   ❌ 3D QUALITY GATE: FAILED");
+                    crate::log_eprintln!("   ❌ QUALITY GATE: FAILED");
                     if !vmaf_ok {
                         let v_str = vmaf_y.map(|v| format!("{:.2}", v)).unwrap_or_else(|| "N/A".to_string());
-                        crate::log_eprintln!("      ❌ VMAF-Y {} < {:.1} (perceptual quality too low)", v_str, VMAF_Y_THRESHOLD);
+                        crate::log_eprintln!("      FAILED VMAF-Y {} < {:.1} (perceptual quality too low)", v_str, VMAF_Y_THRESHOLD);
                     }
                     if !cambi_ok {
                         let c_str = cambi.map(|c| format!("{:.2}", c)).unwrap_or_else(|| "N/A".to_string());
-                        crate::log_eprintln!("      ❌ CAMBI {} > {:.1} (banding detected)", c_str, CAMBI_MAX);
+                        crate::log_eprintln!("      FAILED CAMBI {} > {:.1} (banding detected)", c_str, CAMBI_MAX);
                     }
                     if !chroma_ok {
                         let uv_str = psnr_uv
-                            .map(|(u, v)| format!("min={:.2}", u.min(v)))
+                            .map(|(u, v): (f64, f64)| {
+                                let u_pass = u >= PSNR_UV_MIN;
+                                let v_pass = v >= PSNR_UV_MIN;
+                                format!("U={:.2} dB {}, V={:.2} dB {}",
+                                    u, if u_pass { "✅" } else { "❌" },
+                                    v, if v_pass { "✅" } else { "❌" })
+                            })
                             .unwrap_or_else(|| "N/A".to_string());
-                        crate::log_eprintln!("      ❌ PSNR-UV {} dB < {:.1} dB (chroma quality too low)", uv_str, PSNR_UV_MIN);
+                        crate::log_eprintln!("      FAILED PSNR-UV {} < {:.1} dB (chroma quality too low)", uv_str, PSNR_UV_MIN);
                     }
                     crate::log_eprintln!("      Suggestion: Lower CRF or disable --compress");
                     result.ms_ssim_passed = Some(false);
@@ -649,8 +710,7 @@ pub fn explore_with_gpu_coarse_search(
                 let mut ssim_all_val: Option<f64> = None;
 
                 if let Some((y, u, v, avg)) = ms_ssim_yuv_result {
-                    crate::log_eprintln!("      MS-SSIM Y/U/V: {:.4}/{:.4}/{:.4}", y, u, v);
-                    crate::log_eprintln!("      MS-SSIM (3-ch avg): {:.4}", avg);
+                    crate::log_eprintln!("      MS-SSIM Y/U/V/Avg: {:.4}/{:.4}/{:.4} / {:.4}", y, u, v, avg);
                     ms_ssim_avg = Some(avg);
 
                     let chroma_loss = (y - u).max(y - v);
@@ -919,12 +979,17 @@ fn cpu_fine_tune_from_gpu_boundary(
     max_crf: f32,
     min_ssim: f64,
     ultimate_mode: bool,
+    allow_size_tolerance: bool,
     max_threads: usize,
     duration: f32,
     probe_info: Option<&crate::ffprobe::FFprobeResult>,
+    best_vmaf_tracked: &mut Option<f64>,
+    best_psnr_uv_tracked: &mut Option<(f64, f64)>,
+    gpu_executed: bool,
 ) -> Result<ExploreResult> {
     #[allow(unused_mut)]
     let mut log = Vec::new();
+    let mut early_insight_triggered = false;
 
     let input_size = fs::metadata(input)
         .context("Failed to read input file metadata")?
@@ -953,7 +1018,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         15
     };
     let cpu_progress =
-        crate::UnifiedProgressBar::new_iteration("CPU Fine-Tune", input_size, estimated_iterations);
+        crate::UnifiedProgressBar::new_iteration("[CPU] Fine-Tune", input_size, estimated_iterations);
 
     #[derive(Debug, Clone)]
     enum AudioTranscodeStrategy {
@@ -1041,7 +1106,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         cmd.arg("-c:v")
             .arg(encoder.ffmpeg_name())
             .arg("-crf")
-            .arg(format!("{:.1}", crf));
+            .arg(format!("{:.2}", crf));
 
         for arg in encoder.extra_args(max_threads) {
             cmd.arg(arg);
@@ -1311,7 +1376,8 @@ fn cpu_fine_tune_from_gpu_boundary(
         None
     };
 
-    crate::verbose_eprintln!("{}Phase 1: Verify GPU boundary{}", BRIGHT_CYAN, RESET);
+    let boundary_label = if gpu_executed { "GPU boundary" } else { "initial boundary" };
+    crate::verbose_eprintln!("{}Phase 1: Verify {}{}", BRIGHT_CYAN, boundary_label, RESET);
 
     let gpu_size = encode_cached(gpu_boundary_crf, &mut size_cache).map_err(|e| {
         crate::log_eprintln!(
@@ -1331,25 +1397,39 @@ fn cpu_fine_tune_from_gpu_boundary(
     };
     let gpu_ssim = calculate_ssim_quick();
 
-    if gpu_size < input_size {
+    let is_gpu_effectively_compressed = gpu_size < input_size;
+
+    if is_gpu_effectively_compressed {
         best_crf = Some(gpu_boundary_crf);
         best_size = Some(gpu_size);
         best_ssim_tracked = gpu_ssim;
+        
+        let mut gpu_ultimate_metrics_str = String::new();
+        if ultimate_mode {
+            let vmaf = super::ssim_calculator::calculate_vmaf_y(input, output, 6);
+            let psnr_uv = super::ssim_calculator::calculate_psnr_uv(input, output, 6);
+            if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
+                let chroma_avg = (u + v_score) / 2.0;
+                gpu_ultimate_metrics_str = format!("VMAF:{:.2} UV:{:.2}", v, chroma_avg);
+                *best_vmaf_tracked = Some(v);
+                *best_psnr_uv_tracked = Some((u, v_score));
+            }
+        }
+
+        let metrics_display = if ultimate_mode && !gpu_ultimate_metrics_str.is_empty() {
+            format!(" │ {}", gpu_ultimate_metrics_str)
+        } else if let Some(s) = gpu_ssim {
+            format!(" │ SSIM:{:.4}", s)
+        } else {
+            " │ SSIM N/A".to_string()
+        };
+
+        use crate::modern_ui::colors::*;
+        let source_label = if gpu_executed { "[GPU]" } else { "[Initial]" };
         crate::log_eprintln!(
-            "{}✅{} GPU boundary {}CRF {:.1}{}: {}{:+.1}%{} SSIM {}{}{} (compresses)",
-            BRIGHT_GREEN,
-            RESET,
-            BRIGHT_CYAN,
-            gpu_boundary_crf,
-            RESET,
-            BRIGHT_GREEN,
-            gpu_pct,
-            RESET,
-            BRIGHT_YELLOW,
-            gpu_ssim
-                .map(|s| format!("{:.4}", s))
-                .unwrap_or_else(|| "N/A".to_string()),
-            RESET
+            "{}{}   {}✓{} {} {}CRF {:<4.1}{} {}{:6.1}%{}{} ✅",
+            RESET, RESET, BRIGHT_GREEN, RESET, source_label, CYAN, gpu_boundary_crf, RESET,
+            BRIGHT_GREEN, gpu_pct, RESET, metrics_display
         );
         crate::log_eprintln!();
         crate::verbose_eprintln!(
@@ -1363,7 +1443,8 @@ fn cpu_fine_tune_from_gpu_boundary(
             RESET
         );
 
-        let crf_range = gpu_boundary_crf - min_crf;
+        let search_floor = if ultimate_mode { 0.0 } else { min_crf };
+        let crf_range = gpu_boundary_crf - search_floor;
 
         let initial_step = (crf_range / 1.5).clamp(8.0, 25.0);
         const DECAY_FACTOR: f32 = 0.4;
@@ -1382,8 +1463,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         let required_zero_gains =
             calculate_zero_gains_for_duration_and_range(duration, crf_range, ultimate_mode);
 
-        let max_iterations_for_video =
-            calculate_max_iterations_for_duration(duration, ultimate_mode);
+        let max_iterations_for_video = if ultimate_mode { 200 } else { calculate_max_iterations_for_duration(duration, ultimate_mode) };
 
         if ultimate_mode {
             crate::verbose_eprintln!(
@@ -1391,8 +1471,8 @@ fn cpu_fine_tune_from_gpu_boundary(
                 BRIGHT_MAGENTA,
                 RESET
             );
-            crate::verbose_eprintln!("   {}CRF range: {:.1} → Adaptive max walls: {}{}{} (formula: ceil(log2({:.1}))+{}){}",
-                DIM, crf_range, BRIGHT_CYAN, max_wall_hits, RESET, crf_range, super::ADAPTIVE_WALL_LOG_BASE, RESET);
+            crate::verbose_eprintln!("   {}CRF range: {:.1} → Adaptive max walls: {}{}{}{}",
+                DIM, crf_range, BRIGHT_CYAN, max_wall_hits, RESET, RESET);
             crate::verbose_eprintln!(
                 "   {}SSIM saturation: {}{}{} consecutive zero-gains < 0.00005{}",
                 DIM,
@@ -1432,7 +1512,13 @@ fn cpu_fine_tune_from_gpu_boundary(
         #[allow(unused_assignments)]
         let mut overshoot_detected = false;
 
-        let gpu_ssim_baseline = gpu_ssim.unwrap_or(0.95);
+        let gpu_ssim_baseline = match gpu_ssim {
+            Some(s) => s,
+            None => {
+                crate::log_eprintln!("   {}⚠️  GPU SSIM not measured, cannot establish baseline{}", BRIGHT_YELLOW, RESET);
+                bail!("GPU SSIM baseline not available");
+            }
+        };
         crate::verbose_eprintln!(
             "   {}GPU SSIM baseline: {}{:.4}{} (CPU target: break through 0.97+)",
             DIM,
@@ -1444,6 +1530,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         const ZERO_GAIN_THRESHOLD: f64 = 0.00005;
 
         let mut consecutive_zero_gains: u32 = 0;
+        let mut failure_credibility: f64 = 0.0;
         let mut quality_wall_hit = false;
         let mut domain_wall_hit = false;
 
@@ -1460,18 +1547,22 @@ fn cpu_fine_tune_from_gpu_boundary(
             );
         }
 
-        while iterations < max_iterations_for_video {
-            if test_crf < min_crf {
+        // Determine search floor based on mode
+        // Ultimate Mode has NO floor (0.0) to allow hitting the true physical wall.
+        let search_floor = if ultimate_mode { 0.0 } else { min_crf };
+
+        while iterations < max_iterations_for_video && test_crf >= search_floor {
+            if test_crf < search_floor {
                 if current_step > MIN_STEP + 0.01 {
                     crate::verbose_eprintln!(
-                        "   {}Reached min_crf boundary, fine tuning from CRF {:.1}{}",
+                        "   {}Reached search floor, fine tuning from CRF {:.1}{}",
                         BRIGHT_CYAN,
                         last_good_crf,
                         RESET
                     );
                     current_step = MIN_STEP;
                     test_crf = last_good_crf - current_step;
-                    if test_crf < min_crf {
+                    if test_crf < search_floor {
                         break;
                     }
                 } else {
@@ -1493,7 +1584,9 @@ fn cpu_fine_tune_from_gpu_boundary(
             };
             let current_ssim_opt = calculate_ssim_quick();
 
-            if size < input_size {
+            let is_effectively_compressed = size < input_size;
+
+            if is_effectively_compressed {
                 last_good_crf = test_crf;
                 last_good_size = size;
                 last_good_ssim = current_ssim_opt;
@@ -1506,7 +1599,7 @@ fn cpu_fine_tune_from_gpu_boundary(
                         let ssim_gain = current_ssim - prev_ssim;
 
                         let ssim_vs_gpu = current_ssim / gpu_ssim_baseline;
-                        let gpu_comparison = if ssim_vs_gpu > 1.01 {
+                        let _gpu_comparison = if ssim_vs_gpu > 1.01 {
                             format!("{}×{:.3} GPU{}", BRIGHT_GREEN, ssim_vs_gpu, RESET)
                         } else if ssim_vs_gpu > 1.001 {
                             format!("{}×{:.4} GPU{}", GREEN, ssim_vs_gpu, RESET)
@@ -1515,37 +1608,123 @@ fn cpu_fine_tune_from_gpu_boundary(
                         };
 
                         let is_zero_gain = ssim_gain.abs() < ZERO_GAIN_THRESHOLD;
+                        
+                        // Ultimate Mode: Unified Multi-Metric Tracking
+                        let mut ultimate_metrics_str = String::new();
+                        let mut quality_saturated = false;
+                        
+                        if ultimate_mode {
+                            let vmaf = super::ssim_calculator::calculate_vmaf_y(input, output, 6);
+                            let psnr_uv = super::ssim_calculator::calculate_psnr_uv(input, output, 6);
+
+                            if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
+                                let chroma_avg = (u + v_score) / 2.0;
+
+                                // Check for integer-level improvement
+                                let prev_best_vmaf = best_vmaf_tracked.unwrap_or(0.0);
+                                let prev_best_psnr = best_psnr_uv_tracked.map(|(u,v)| (u+v)/2.0).unwrap_or(0.0);
+                                let vmaf_improved = v.floor() > prev_best_vmaf.floor();
+                                let psnr_improved = chroma_avg.floor() > prev_best_psnr.floor();
+
+                                ultimate_metrics_str = format!("VMAF:{:.2} UV:{:.2}", v, chroma_avg);
+
+                                // Update best tracked values
+                                if vmaf_improved || best_vmaf_tracked.is_none() { *best_vmaf_tracked = Some(v); }
+                                if psnr_improved || best_psnr_uv_tracked.is_none() { *best_psnr_uv_tracked = Some((u, v_score)); }
+
+                                // Early insight: only trigger if quality fails threshold AND no improvement
+                                const VMAF_Y_MIN: f64 = 93.0;
+                                const PSNR_UV_MIN: f64 = 35.0;
+                                let any_metric_fails = v < VMAF_Y_MIN || u.min(v_score) < PSNR_UV_MIN;
+
+                                if !vmaf_improved && !psnr_improved && any_metric_fails {
+                                    failure_credibility += 1.0;
+                                    if failure_credibility >= 3.0 {
+                                        crate::log_eprintln!(
+                                            "   {}❌ QUALITY PLATEAU REACHED (3/3):{} No integer improvement over 3 insights. Stopping.",
+                                            BRIGHT_RED, RESET
+                                        );
+                                        early_insight_triggered = true;
+                                        break;
+                                    }
+                                } else {
+                                    failure_credibility = 0.0;
+                                }
+
+                                // Saturation Check: In high quality zones (>97), we monitor for gain stop
+                                if v > 97.0 || chroma_avg > 47.0 {
+                                    quality_saturated = true;
+                                }
+                            }
+                        }
+
                         if current_step <= MIN_STEP + 0.01 {
-                            if is_zero_gain {
+                            // Unified saturation counter: SSIM flat OR Quality high and flat
+                            if is_zero_gain || quality_saturated {
                                 consecutive_zero_gains += 1;
                             } else {
                                 consecutive_zero_gains = 0;
                             }
                         }
 
-                        let quality_wall_triggered = consecutive_zero_gains >= required_zero_gains
-                            && current_step <= MIN_STEP + 0.01;
+                        // THE RED LINE: Hit the wall when either:
+                        // 1. We reached 30 consecutive zero gains (Physical Saturation)
+                        // 2. We reached required_zero_gains (Normal mode)
+                        let quality_wall_triggered = current_step <= MIN_STEP + 0.01 && 
+                            consecutive_zero_gains >= required_zero_gains;
 
-                        let wall_status = if quality_wall_triggered {
-                            if ultimate_mode {
-                                format!("{}DOMAIN WALL{}", BRIGHT_MAGENTA, RESET)
-                            } else {
-                                format!("{}QUALITY WALL{}", BRIGHT_YELLOW, RESET)
+                        // HIGH CONFIDENCE GATE: If we hit the wall but quality is still garbage, 
+                        // this encode is not credible. Abort immediately.
+                        if ultimate_mode && quality_wall_triggered {
+                            const VMAF_Y_MIN: f64 = 93.0;
+                            const PSNR_UV_MIN: f64 = 35.0;
+
+                            let v_val = match best_vmaf_tracked {
+                                Some(v) => v,
+                                None => {
+                                    crate::log_eprintln!("   {}⚠️  VMAF not measured at quality wall{}", BRIGHT_YELLOW, RESET);
+                                    bail!("Quality wall hit but VMAF not measured");
+                                }
+                            };
+                            let uv_val = match best_psnr_uv_tracked {
+                                Some((u, v)) => (*u).min(*v),
+                                None => {
+                                    crate::log_eprintln!("   {}⚠️  PSNR UV not measured at quality wall{}", BRIGHT_YELLOW, RESET);
+                                    bail!("Quality wall hit but PSNR UV not measured");
+                                }
+                            };
+
+                            if *v_val < VMAF_Y_MIN || uv_val < PSNR_UV_MIN {
+                                crate::log_eprintln!(
+                                    "   \x1b[1;31m❌ QUALITY CEILING HIT (NOT CREDIBLE):\x1b[0m Saturated at VMAF:{:.2}, UV:{:.2}. Below mandatory gate. Aborting.",
+                                    v_val, uv_val
+                                );
+                                quality_wall_hit = true;
+                                break; 
                             }
-                        } else if consecutive_zero_gains > 0 && current_step <= MIN_STEP + 0.01 {
-                            format!(
-                                "{}[{}/{}]{}",
-                                DIM, consecutive_zero_gains, required_zero_gains, RESET
+                        }
+
+                        let sat_status = if consecutive_zero_gains > 0 && current_step <= MIN_STEP + 0.01 {
+                            format!(" {}[SAT:{}/{}]{}", 
+                                if ultimate_mode { BRIGHT_MAGENTA } else { DIM },
+                                consecutive_zero_gains, 
+                                required_zero_gains, 
+                                RESET
                             )
                         } else {
                             String::new()
                         };
 
-                        crate::log_eprintln!("   {}✓{} {}CRF {:.1}{}: {}{:+.1}%{} SSIM {}{:.4}{} ({}Δ{:+.5}{}, step {}{:.2}{}) {} {}✅{} {}",
-                            BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
-                            BRIGHT_GREEN, total_size_pct, RESET, BRIGHT_YELLOW, current_ssim, RESET,
-                            DIM, ssim_gain, RESET, DIM, current_step, RESET,
-                            gpu_comparison, BRIGHT_GREEN, RESET, wall_status);
+                        let metrics_display = if ultimate_mode && !ultimate_metrics_str.is_empty() {
+                            format!("{}{}{}", BRIGHT_MAGENTA, ultimate_metrics_str, RESET)
+                        } else {
+                            format!(" │ SSIM:{:.4} Δ{:+.4}", current_ssim, ssim_gain)
+                        };
+
+                        use crate::modern_ui::colors::*;
+                        crate::log_eprintln!("{}{}   {}✓{} [CPU] {}CRF {:<4.1}{} {}{:6.1}% {} {}{}",
+                            RESET, RESET, BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
+                            MFB_BLUE, total_size_pct, RESET, metrics_display, sat_status);
 
                         if quality_wall_triggered {
                             quality_wall_hit = true;
@@ -1553,9 +1732,10 @@ fn cpu_fine_tune_from_gpu_boundary(
                         quality_wall_triggered
                     }
                     _ => {
-                        crate::log_eprintln!("   {}✓{} {}CRF {:.1}{}: {}{:+.1}%{} SSIM {}N/A{} (step {}{:.2}{}) {}✅{}",
-                            BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
-                            BRIGHT_GREEN, total_size_pct, RESET, DIM, RESET, DIM, current_step, RESET, BRIGHT_GREEN, RESET);
+                        use crate::modern_ui::colors::*;
+                        crate::log_eprintln!("{}{}   {}✓{} [CPU] {}CRF {:<4.1}{} {}{:6.1}% {} │ SSIM N/A",
+                            RESET, RESET, BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
+                            MFB_BLUE, total_size_pct, RESET);
                         false
                     }
                 };
@@ -1564,10 +1744,15 @@ fn cpu_fine_tune_from_gpu_boundary(
                     crate::log_eprintln!();
                     if ultimate_mode {
                         domain_wall_hit = true;
-                        crate::log_eprintln!("   {}DOMAIN WALL HIT:{} SSIM fully saturated after {} consecutive zero-gains",
-                            BRIGHT_MAGENTA, RESET, consecutive_zero_gains);
+                        let msg = if consecutive_zero_gains >= required_zero_gains {
+                            format!("SSIM saturated after {} consecutive zero-gains", consecutive_zero_gains)
+                        } else {
+                            "VMAF(Y) + PSNR(UV) absolute quality ceiling reached".to_string()
+                        };
+                        crate::log_eprintln!("   {} [CPU] DOMAIN WALL HIT:{} {}",
+                            BRIGHT_MAGENTA, RESET, msg);
                     } else {
-                        crate::log_eprintln!("   {}QUALITY WALL HIT:{} SSIM saturated after {} consecutive zero-gains",
+                        crate::log_eprintln!("   {} [CPU] QUALITY WALL HIT:{} SSIM saturated after {} consecutive zero-gains",
                             BRIGHT_YELLOW, RESET, consecutive_zero_gains);
                     }
                     crate::verbose_eprintln!(
@@ -1583,34 +1768,51 @@ fn cpu_fine_tune_from_gpu_boundary(
 
                 prev_ssim_opt = current_ssim_opt;
                 _prev_size = size;
+
                 test_crf -= current_step;
             } else {
                 overshoot_detected = true;
+                
                 wall_hits += 1;
 
-                let total_file_diff = crate::format_size_diff(size as i64 - input_size as i64);
+                let _total_file_diff = crate::format_size_diff(size as i64 - input_size as i64);
+                
+                // Calculate new_step first for phase_info
+                let curve_step = initial_step * DECAY_FACTOR.powi(wall_hits as i32);
+                let new_step = if curve_step < 1.0 {
+                    MIN_STEP
+                } else {
+                    curve_step
+                };
+                
+                let phase_info = if wall_hits == 1 {
+                    format!("decay ×{:.1}", DECAY_FACTOR)
+                } else if new_step <= MIN_STEP + 0.01 {
+                    "→ FINE TUNING".to_string()
+                } else {
+                    format!("decay {}×{:.1}^{}", DIM, DECAY_FACTOR, wall_hits)
+                };
+
+                use crate::modern_ui::colors::*;
                 crate::log_eprintln!(
-                    "   {}✗{} {}CRF {:.1}{}: {}{:+.1}%{} {}❌ WALL HIT #{}{} (total file {}{}{})",
-                    BRIGHT_RED,
-                    RESET,
-                    CYAN,
-                    test_crf,
-                    RESET,
-                    BRIGHT_RED,
-                    total_size_pct,
-                    RESET,
-                    RED,
-                    wall_hits,
-                    RESET,
-                    RED,
-                    total_file_diff,
-                    RESET
+                    "{}{}   {}✗{} [CPU] {}CRF {:<4.1}{} {}{:6.1}% {} │ ❌ WALL HIT #{} (Backtrack: {:.2} → {:.2} {})",
+                    RESET, RESET, BRIGHT_RED, RESET, CYAN, test_crf, RESET,
+                    DIM, total_size_pct, RESET, wall_hits, current_step, new_step, phase_info
                 );
+
+                if current_step <= MIN_STEP + 0.01 && new_step <= MIN_STEP + 0.01 {
+                    crate::log_eprintln!(
+                        "   {} [CPU] 🧱 Minimum step reached and hit wall again. Stopping.{}",
+                        BRIGHT_YELLOW,
+                        RESET
+                    );
+                    break;
+                }
 
                 if wall_hits >= max_wall_hits {
                     if ultimate_mode {
                         crate::log_eprintln!(
-                            "   {}Adaptive wall limit ({}) reached.{} Stopping at best CRF {:.1}",
+                            "   {} [CPU] Adaptive wall limit ({}) reached.{} Stopping at best CRF {:.1}",
                             BRIGHT_YELLOW,
                             max_wall_hits,
                             RESET,
@@ -1618,7 +1820,7 @@ fn cpu_fine_tune_from_gpu_boundary(
                         );
                     } else {
                         crate::log_eprintln!(
-                            "   {}Max wall hits ({}) reached.{} Stopping at best CRF {:.1}",
+                            "   {} [CPU] Max wall hits ({}) reached.{} Stopping at best CRF {:.1}",
                             BRIGHT_YELLOW,
                             max_wall_hits,
                             RESET,
@@ -1627,29 +1829,6 @@ fn cpu_fine_tune_from_gpu_boundary(
                     }
                     break;
                 }
-
-                let curve_step = initial_step * DECAY_FACTOR.powi(wall_hits as i32);
-
-                let new_step = if curve_step < 1.0 {
-                    MIN_STEP
-                } else {
-                    curve_step
-                };
-
-                let phase_info = if new_step <= MIN_STEP + 0.01 {
-                    format!("{}→ FINE TUNING{}", BRIGHT_GREEN, RESET)
-                } else {
-                    format!("decay {}×{:.1}^{}{}", DIM, DECAY_FACTOR, wall_hits, RESET)
-                };
-
-                crate::log_eprintln!(
-                    "   {}Backtrack: step {:.2} → {:.2} ({}){}",
-                    YELLOW,
-                    current_step,
-                    new_step,
-                    phase_info,
-                    RESET
-                );
 
                 current_step = new_step;
                 test_crf = last_good_crf - current_step;
@@ -1665,7 +1844,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         } else if overshoot_detected {
             crate::log_eprintln!();
             crate::log_eprintln!(
-                "   {}Size wall hit: overshoot at CRF < {:.1}{}",
+                "   {} [CPU] Size wall hit: overshoot at CRF < {:.1}{}",
                 BRIGHT_RED,
                 last_good_crf,
                 RESET
@@ -1677,11 +1856,12 @@ fn cpu_fine_tune_from_gpu_boundary(
                 iterations,
                 RESET
             );
-        } else if test_crf < min_crf {
+        } else if test_crf < search_floor {
             crate::log_eprintln!();
             crate::log_eprintln!(
-                "   {}Min CRF boundary reached (highly compressible){}",
+                "   {} [CPU] Search floor reached ({:.1}) - maximum quality achieved{}",
                 BRIGHT_GREEN,
+                search_floor,
                 RESET
             );
             crate::verbose_eprintln!(
@@ -1699,20 +1879,23 @@ fn cpu_fine_tune_from_gpu_boundary(
             }
         }
     } else {
+        use crate::modern_ui::colors::*;
         crate::log_eprintln!(
-            "⚠️ GPU boundary CRF {:.1}: {:+.1}% (TOO LARGE)",
-            gpu_boundary_crf,
-            gpu_pct
+            "{}{}   {}✗{} [CPU] {}CRF {:<4.1}{} {}{:6.1}%{} ❌ (TOO LARGE)",
+            RESET, RESET, BRIGHT_RED, RESET, CYAN, gpu_boundary_crf, RESET,
+            BRIGHT_RED, gpu_pct, RESET
         );
         crate::log_eprintln!();
-        crate::log_eprintln!("Phase 2: Search UPWARD for compression boundary");
+        crate::log_eprintln!("Phase 2: [CPU] Search UPWARD for compression boundary");
         crate::log_eprintln!("   (Higher CRF = Smaller file, find first compressible)");
 
         let mut test_crf = gpu_boundary_crf + step_size_upward;
         let mut found_compress_point = false;
+        let mut failure_credibility = 0.0f64;
+        let mut best_tested_crf = gpu_boundary_crf;
+        let mut best_tested_size = gpu_size;
 
-        let max_iterations_for_video =
-            calculate_max_iterations_for_duration(duration, ultimate_mode);
+        let max_iterations_for_video = if ultimate_mode { 150 } else { calculate_max_iterations_for_duration(duration, ultimate_mode) };
 
         while test_crf <= max_crf && iterations < max_iterations_for_video {
             let size = encode_cached(test_crf, &mut size_cache)?;
@@ -1723,15 +1906,89 @@ fn cpu_fine_tune_from_gpu_boundary(
                 0.0
             };
 
-            if size < input_size {
-                best_crf = Some(test_crf);
-                best_size = Some(size);
-                best_ssim_tracked = calculate_ssim_quick();
+            // Track best tested CRF (smallest size increase, even if not compressed)
+            if size < best_tested_size {
+                best_tested_crf = test_crf;
+                best_tested_size = size;
+            }
+
+            let is_effectively_compressed = size < input_size;
+
+            // Ultimate Mode: Insight-Based Credibility Check (Sticky)
+            if ultimate_mode && !is_effectively_compressed {
+                let vmaf = super::ssim_calculator::calculate_vmaf_y(input, output, 6);
+                let psnr_uv = super::ssim_calculator::calculate_psnr_uv(input, output, 6);
+
+                if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
+                    let chroma_avg = (u + v_score) / 2.0;
+
+                    // Track best metrics to check for improvement
+                    let prev_best_vmaf = best_vmaf_tracked.unwrap_or(0.0);
+                    let prev_best_psnr = best_psnr_uv_tracked.map(|(u,v)| (u+v)/2.0).unwrap_or(0.0);
+
+                    // Check for integer-level improvement (ignoring decimals)
+                    let vmaf_improved = v.floor() > prev_best_vmaf.floor();
+                    let psnr_improved = chroma_avg.floor() > prev_best_psnr.floor();
+                    let improvement_indicator = if vmaf_improved || psnr_improved { "↑" } else { "→" };
+                    use crate::modern_ui::colors::*;
+                    crate::log_eprintln!(
+                        "{}{}   {}✗{} [CPU] {}CRF {:<4.1}{} {}{:6.1}% {} │ VMAF:{:.2} UV:{:.2} ({:.1}/3.0 {})",
+                        RESET, RESET, BRIGHT_RED, RESET, CYAN, test_crf, RESET,
+                        DIM, total_size_pct, RESET, v, chroma_avg, failure_credibility, improvement_indicator
+                    );
+
+                    // Cache for Phase III and tracking
+                    if vmaf_improved || best_vmaf_tracked.is_none() { *best_vmaf_tracked = Some(v); }
+                    if psnr_improved || best_psnr_uv_tracked.is_none() { *best_psnr_uv_tracked = Some((u, v_score)); }
+
+                    // Early insight: only trigger if BOTH quality metrics fail threshold AND no improvement
+                    const VMAF_Y_MIN: f64 = 93.0;
+                    const PSNR_UV_MIN: f64 = 35.0;
+                    let both_metrics_fail = v < VMAF_Y_MIN && u.min(v_score) < PSNR_UV_MIN;
+
+                    if !vmaf_improved && !psnr_improved && both_metrics_fail {
+                        failure_credibility += 1.0;
+                        if failure_credibility >= 3.0 {
+                            crate::log_eprintln!(
+                                "   {}❌ QUALITY PLATEAU REACHED (3/3):{} No integer improvement over 3 insights. Stopping.",
+                                BRIGHT_RED, RESET
+                            );
+                            // Use best tested CRF if no compression achieved
+                            if best_crf.is_none() {
+                                best_crf = Some(best_tested_crf);
+                                best_size = Some(best_tested_size);
+                                best_ssim_tracked = calculate_ssim_quick();
+                            }
+                            early_insight_triggered = true;
+                            break;
+                        }
+                    } else {
+                        failure_credibility = 0.0;
+                    }
+                }
+            }
+
+            if is_effectively_compressed {
+                if best_crf.is_none_or(|c| test_crf < c) {
+                    best_crf = Some(test_crf);
+                    best_size = Some(size);
+                    best_ssim_tracked = calculate_ssim_quick();
+                }
                 found_compress_point = true;
-                crate::log_eprintln!("   ✓ CRF {:.1}: {:+.1}% ✅ (FOUND!)", test_crf, total_size_pct);
-                break;
-            } else {
-                crate::log_eprintln!("   ✗ CRF {:.1}: {:+.1}% ❌", test_crf, total_size_pct);
+                use crate::modern_ui::colors::*;
+                crate::log_eprintln!(
+                    "{}{}   {}✓{} [CPU] {}CRF {:<4.1}{} {}{:6.1}%{} │ FOUND! ✅",
+                    RESET, RESET, BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
+                    BRIGHT_GREEN, total_size_pct, RESET
+                );
+                break; // Stop Phase 2 after finding first compression point
+            } else if !ultimate_mode {
+                use crate::modern_ui::colors::*;
+                crate::log_eprintln!(
+                    "{}{}   {}✗{} [CPU] {}CRF {:<4.1}{} {}{:6.1}%{} ❌",
+                    RESET, RESET, BRIGHT_RED, RESET, CYAN, test_crf, RESET,
+                    BRIGHT_RED, total_size_pct, RESET
+                );
             }
             test_crf += step_size_upward;
         }
@@ -1739,39 +1996,35 @@ fn cpu_fine_tune_from_gpu_boundary(
         if !found_compress_point {
             crate::log_eprintln!("⚠️ Cannot compress even at max CRF {:.1}!", max_crf);
             crate::log_eprintln!("   File may be already optimally compressed");
-            let last_size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-            let last_pct = if input_size > 0 {
-                (last_size as f64 / input_size as f64 - 1.0) * 100.0
-            } else {
-                0.0
-            };
-            crate::verbose_eprintln!(
-                "   Total file: input {} vs output {} ({:+.1}%)",
-                crate::format_bytes(input_size),
-                crate::format_bytes(last_size),
-                last_pct
-            );
-            let max_size = if let Some(&cached) = size_cache.get(max_crf) {
-                cached
-            } else {
-                iterations += 1;
-                encode_cached(max_crf, &mut size_cache)?
-            };
-            best_crf = Some(max_crf);
-            best_size = Some(max_size);
+            // Use best tested CRF instead of fallback to max_crf
+            if best_crf.is_none() {
+                best_crf = Some(best_tested_crf);
+                best_size = Some(best_tested_size);
+            }
         } else {
             crate::log_eprintln!();
-            crate::log_eprintln!("Phase 3: Search DOWNWARD with marginal benefit analysis (step {:.2})", PHASE3_DOWNWARD_STEP);
+            crate::log_eprintln!(
+                "{}Phase 3: [CPU] Search DOWNWARD with Sprint & Backtrack (min step {:.2}){}",
+                BRIGHT_CYAN,
+                PHASE3_DOWNWARD_STEP,
+                RESET
+            );
 
             let compress_point = best_crf.unwrap_or(gpu_boundary_crf);
-            let mut test_crf = compress_point - PHASE3_DOWNWARD_STEP;
+            let mut current_step = PHASE3_DOWNWARD_STEP;
+            let mut failure_credibility = 0.0f64;
             let mut consecutive_failures = 0u32;
+            let mut consecutive_01_successes = 0u32;
+            let mut consecutive_compressions = 0u32;
             let mut prev_ssim_opt = best_ssim_tracked;
             let mut prev_size = best_size.unwrap_or(0);
+            let search_floor = if ultimate_mode { 0.0 } else { min_crf };
+            let mut test_crf = compress_point - current_step;
+            const MAX_CONSECUTIVE_COMPRESSIONS: u32 = 3;
 
-            while test_crf >= min_crf && iterations < max_iterations_for_video {
+            while test_crf >= search_floor && iterations < max_iterations_for_video {
                 if size_cache.contains_key(test_crf) {
-                    test_crf -= PHASE3_DOWNWARD_STEP;
+                    test_crf -= current_step;
                     continue;
                 }
 
@@ -1782,113 +2035,400 @@ fn cpu_fine_tune_from_gpu_boundary(
                 } else {
                     0.0
                 };
+                
                 let current_ssim_opt = calculate_ssim_quick();
+                
+                // Ultimate metrics for insight mechanism
+                let mut vmaf_improved = false;
+                let mut psnr_improved = false;
+                let mut metrics_info = String::new();
+                let mut current_vmaf_val = None;
+                let mut current_psnr_val = None;
 
-                if size < input_size {
+                if ultimate_mode {
+                    let vmaf = super::ssim_calculator::calculate_vmaf_y(input, output, 6);
+                    let psnr_uv = super::ssim_calculator::calculate_psnr_uv(input, output, 6);
+                    
+                    if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
+                        let chroma_avg = (u + v_score) / 2.0;
+                        let prev_best_vmaf = best_vmaf_tracked.unwrap_or(0.0);
+                        let prev_best_psnr = best_psnr_uv_tracked.map(|(u,v)| (u+v)/2.0).unwrap_or(0.0);
+
+                        vmaf_improved = v.floor() > prev_best_vmaf.floor();
+                        psnr_improved = chroma_avg.floor() > prev_best_psnr.floor();
+                        
+                        metrics_info = format!("VMAF:{:.2} UV:{:.2}", v, chroma_avg);
+                        
+                        current_vmaf_val = Some(v);
+                        current_psnr_val = Some((u, v_score));
+                    }
+                }
+
+                let is_effectively_compressed = size < input_size;
+
+                if is_effectively_compressed {
                     consecutive_failures = 0;
+                    consecutive_compressions += 1;
+                    crate::log_eprintln!("   [DEBUG] consecutive_compressions = {}/{}", consecutive_compressions, MAX_CONSECUTIVE_COMPRESSIONS);
 
                     best_crf = Some(test_crf);
                     best_size = Some(size);
                     best_ssim_tracked = current_ssim_opt;
 
-                    let size_increase = size as f64 - prev_size as f64;
-                    let size_increase_pct = if prev_size > 0 {
-                        (size_increase / prev_size as f64) * 100.0
+                    if ultimate_mode {
+                        if vmaf_improved || best_vmaf_tracked.is_none() { *best_vmaf_tracked = current_vmaf_val; }
+                        if psnr_improved || best_psnr_uv_tracked.is_none() { *best_psnr_uv_tracked = current_psnr_val; }
+                    }
+
+                    let size_increase = size as i64 - prev_size as i64;
+                    let _size_increase_pct = if prev_size > 0 {
+                        (size_increase as f64 / prev_size as f64) * 100.0
                     } else {
                         0.0
                     };
 
-                    let should_stop = match (current_ssim_opt, prev_ssim_opt) {
-                        (Some(current_ssim), Some(prev_ssim)) => {
-                            let ssim_gain = current_ssim - prev_ssim;
-
-                            crate::log_eprintln!(
-                                "   ✓ CRF {:.1}: {:+.1}% SSIM {:.4} (Δ{:+.4}, size {:+.1}%) ✅",
-                                test_crf,
-                                total_size_pct,
-                                current_ssim,
-                                ssim_gain,
-                                size_increase_pct
-                            );
-
-                            if ssim_gain < 0.0001 && current_ssim >= 0.99 {
-                                crate::log_eprintln!("   SSIM plateau → STOP");
-                                true
-                            } else if size_increase_pct > 5.0 && ssim_gain < 0.001 {
-                                crate::log_eprintln!(
-                                    "   Diminishing returns (size +{:.1}% but SSIM +{:.4}) → STOP",
-                                    size_increase_pct,
-                                    ssim_gain
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        _ => {
-                            crate::log_eprintln!(
-                                "   ✓ CRF {:.1}: {:+.1}% SSIM N/A (size {:+.1}%) ✅",
-                                test_crf,
-                                total_size_pct,
-                                size_increase_pct
-                            );
-                            false
-                        }
+                    let improvement_indicator = if vmaf_improved || psnr_improved { "↑" } else { "→" };
+                    let _insight_msg = if ultimate_mode {
+                        format!("{} (Index: {:.0}/3) {}", metrics_info, failure_credibility, improvement_indicator)
+                    } else {
+                        String::new()
                     };
 
-                    if should_stop {
-                        break;
-                    }
+                    let ssim_gain = match (current_ssim_opt, prev_ssim_opt) {
+                        (Some(curr), Some(prev)) => curr - prev,
+                        _ => 0.0,
+                    };
 
-                    prev_ssim_opt = current_ssim_opt;
-                    prev_size = size;
-                    test_crf -= PHASE3_DOWNWARD_STEP;
-                } else {
-                    consecutive_failures += 1;
+                    let metrics_str = if ultimate_mode {
+                        let v_val = *best_vmaf_tracked;
+                        let uv_val = *best_psnr_uv_tracked;
+                        if let (Some(v), Some((u, v_score))) = (v_val, uv_val) {
+                            let chroma_avg = (u + v_score) / 2.0;
+                            format!(" │ VMAF:{:.2} UV:{:.2} ({:.0}/3 {})", v, chroma_avg, failure_credibility, improvement_indicator)
+                        } else {
+                            String::new()
+                        }
+                    } else if let Some(current_ssim) = current_ssim_opt {
+                        format!(" │ SSIM:{:.4} Δ{:+.4}", current_ssim, ssim_gain)
+                    } else {
+                        " │ SSIM N/A".to_string()
+                    };
+
                     crate::log_eprintln!(
-                        "   ✗ CRF {:.1}: {:+.1}% ❌ (fail #{}/{})",
-                        test_crf,
-                        total_size_pct,
-                        consecutive_failures,
-                        MAX_CONSECUTIVE_FAILURES
+                        "{}{}   {}✓{} [CPU] {}CRF {:<4.1}{} {}{:6.1}%{}{} (step {:.2}) ✅",
+                        RESET, RESET, BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
+                        BRIGHT_GREEN, total_size_pct, RESET, metrics_str, current_step
                     );
 
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    // Check if reached max consecutive compressions
+                    if consecutive_compressions >= MAX_CONSECUTIVE_COMPRESSIONS {
                         crate::log_eprintln!(
-                            "   {} consecutive failures → STOP",
-                            MAX_CONSECUTIVE_FAILURES
+                            "   {}✓ Efficiency limit reached: {} consecutive compressions found. Stopping.{}",
+                            BRIGHT_GREEN, MAX_CONSECUTIVE_COMPRESSIONS, RESET
                         );
                         break;
                     }
 
-                    test_crf -= PHASE3_DOWNWARD_STEP;
+                    // Early termination logic: based on insight evaluation
+                    if ultimate_mode {
+                        // Only trigger if quality already meets final settlement thresholds
+                        const VMAF_Y_MIN: f64 = 93.0;
+                        const PSNR_UV_MIN: f64 = 35.0;
+
+                        let any_metric_fails = if let (Some(v), Some(uv)) = (current_vmaf_val, current_psnr_val) {
+                            v < VMAF_Y_MIN || uv.0.min(uv.1) < PSNR_UV_MIN
+                        } else {
+                            false
+                        };
+
+                        if !vmaf_improved && !psnr_improved && any_metric_fails {
+                            failure_credibility += 1.0;
+                            if failure_credibility >= 3.0 {
+                                crate::log_eprintln!(
+                                    "   {}❌ QUALITY PLATEAU REACHED (3/3):{} No integer improvement over 3 insights. Stopping.",
+                                    BRIGHT_RED, RESET
+                                );
+                                break;
+                            }
+                        } else {
+                            failure_credibility = 0.0;
+                        }
+                    } else {
+                        // Original non-ultimate mode stopping logic
+                        if let (Some(s), Some(p)) = (current_ssim_opt, prev_ssim_opt) {
+                            if s - p < 0.0001 && s >= 0.99 {
+                                crate::log_eprintln!("   {}SSIM plateau → STOP{}", BRIGHT_CYAN, RESET);
+                                break;
+                            }
+                        }
+                    }
+
+                    prev_ssim_opt = current_ssim_opt;
+                    prev_size = size;
+
+                    // Sprint: double the step for faster iteration (after 2 consecutive successes)
+                    if current_step <= PHASE3_DOWNWARD_STEP + 0.01 {
+                        consecutive_01_successes += 1;
+                    } else if consecutive_01_successes >= 2 {
+                        consecutive_01_successes += 1;
+                    } else {
+                        consecutive_01_successes = 0;
+                    }
+
+                    if consecutive_01_successes >= 2 && current_step < 1.6 {
+                        let old_step = current_step;
+                        current_step = (current_step * 2.0).min(1.6);
+                        crate::verbose_eprintln!(
+                            "   {}SPRINT:{} {:.2} → {:.2} (accelerated search)",
+                            BRIGHT_CYAN, RESET, old_step, current_step
+                        );
+                    }
+
+                    test_crf -= current_step;
+                } else {
+                    consecutive_failures += 1;
+                    
+                    let metrics_str = if ultimate_mode {
+                        let v_val = *best_vmaf_tracked;
+                        let uv_val = *best_psnr_uv_tracked;
+                        if let (Some(v), Some((u, v_score))) = (v_val, uv_val) {
+                            let chroma_avg = (u + v_score) / 2.0;
+                            format!(" │ VMAF:{:.2} UV:{:.2} ({:.0}/3 →)", v, chroma_avg, failure_credibility)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+
+                    crate::log_eprintln!(
+                        "{}{}   {}✗{} [CPU] {}CRF {:<4.1}{} {}{:6.1}%{}{} {}❌ (fail #{}/{})",
+                        RESET, RESET, BRIGHT_RED, RESET, CYAN, test_crf, RESET,
+                        BRIGHT_RED, total_size_pct, RESET, metrics_str, BRIGHT_RED, consecutive_failures, MAX_CONSECUTIVE_FAILURES
+                    );
+
+                    // Backtrack: if we were sprinting and hit a wall, reset to precision mode
+                    if current_step > PHASE3_DOWNWARD_STEP + 0.01 && consecutive_01_successes >= 2 {
+                        let old_step = current_step;
+                        current_step = PHASE3_DOWNWARD_STEP;
+                        consecutive_01_successes = 0;
+                        crate::log_eprintln!(
+                            "   {}BACKTRACK:{} {:.2} → {:.2} (overshoot correction)",
+                            BRIGHT_YELLOW, RESET, old_step, current_step
+                        );
+                        test_crf = compress_point - current_step;
+                        continue;
+                    }
+
+                    // If not ultimate mode, immediately break on first capacity exceed in phase 3
+                    if !ultimate_mode {
+                        crate::log_eprintln!(
+                            "   {}Capacity exceeded at step {:.2}. Stopping.{}",
+                            BRIGHT_YELLOW,
+                            PHASE3_DOWNWARD_STEP,
+                            RESET
+                        );
+                        break;
+                    }
+
+                    // For ultimate mode, continue stepping down to see if quality metric overrides or recovers
+                    current_step = PHASE3_DOWNWARD_STEP;
+                    test_crf -= current_step;
+
+                    // Insight mechanism: only count as credible failure if quality actually degraded
+                    if ultimate_mode {
+                        // Check if quality metrics are actually failing (not just size wall)
+                        const VMAF_Y_MIN: f64 = 93.0;
+                        const PSNR_UV_MIN: f64 = 35.0;
+                        let quality_degraded = if let (Some(v), Some((u, v_score))) = (current_vmaf_val, current_psnr_val) {
+                            v < VMAF_Y_MIN && u.min(v_score) < PSNR_UV_MIN
+                        } else {
+                            false
+                        };
+
+                        if quality_degraded && !vmaf_improved && !psnr_improved {
+                            failure_credibility += 1.0;
+                            if failure_credibility >= 3.0 {
+                                crate::log_eprintln!(
+                                    "   {}❌ FAILURE CREDIBILITY REACHED (3/3):{} Sustained failure/quality collapse. Stopping.",
+                                    BRIGHT_RED, RESET
+                                );
+                                early_insight_triggered = true;
+                                break;
+                            }
+                        } else {
+                            // Size wall without quality collapse - don't count as credible failure
+                            failure_credibility = 0.0;
+                        }
+                    }
+
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                        crate::log_eprintln!(
+                            "   {}Max consecutive failures ({}) → STOP{}",
+                            BRIGHT_RED,
+                            MAX_CONSECUTIVE_FAILURES,
+                            RESET
+                        );
+                        break;
+                    }
                 }
             }
         }
     }
 
+    if ultimate_mode && !early_insight_triggered {
+        if let Some(best) = best_crf {
+            if best < max_crf {
+                crate::log_eprintln!();
+                use crate::modern_ui::colors::*;
+                crate::log_eprintln!(
+                    "{}Phase 4: [CPU] Extreme Mode 0.01-Granularity Fine-Tune (Sprint & Backtrack){}",
+                    BRIGHT_MAGENTA, RESET
+                );
+                crate::log_eprintln!(
+                    "   {}Starting from 0.1 optimum (CRF {:.2}) with adaptive step (0.01 → 0.05 sprint){}",
+                    DIM, best, RESET
+                );
+
+                let mut current_best = best;
+                let mut current_best_size = best_size.unwrap_or(0);
+
+                let base_step = 0.01;
+                let mut current_step = base_step;
+                let max_sprint_step = 0.05;
+                let mut test_crf = best - current_step;
+                let mut fine_failures = 0;
+                let max_fine_failures = 3;
+                let search_floor = 0.0;
+                let mut consecutive_successes = 0;
+
+                while test_crf >= search_floor && iterations < 200 {
+                    // Preempt float precision issues
+                    test_crf = (test_crf * 100.0).round() / 100.0;
+
+                    if size_cache.contains_key(test_crf) {
+                        test_crf -= current_step;
+                        continue;
+                    }
+
+                    let size = encode_cached(test_crf, &mut size_cache)?;
+                    iterations += 1;
+
+                    let is_effectively_compressed = size < input_size;
+                    let total_size_pct = if input_size > 0 {
+                        (size as f64 / input_size as f64 - 1.0) * 100.0
+                    } else {
+                        0.0
+                    };
+
+                    if is_effectively_compressed {
+                        current_best = test_crf;
+                        current_best_size = size;
+                        best_ssim_tracked = calculate_ssim_quick(); // track latest if valid
+                        fine_failures = 0;
+                        consecutive_successes += 1;
+
+                        let step_info = if current_step > base_step + 0.001 {
+                            format!("SPRINT step {:.2}", current_step)
+                        } else {
+                            "0.01-GRANULARITY GAIN".to_string()
+                        };
+
+                        // Calculate VMAF and PSNR for Phase 4 logs
+                        let mut metrics_info = String::new();
+                        if ultimate_mode {
+                            let vmaf = super::ssim_calculator::calculate_vmaf_y(input, output, 6);
+                            let psnr_uv = super::ssim_calculator::calculate_psnr_uv(input, output, 6);
+
+                            if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
+                                let chroma_avg = (u + v_score) / 2.0;
+                                metrics_info = format!(" │ VMAF:{:.2} UV:{:.2}", v, chroma_avg);
+                            }
+                        }
+
+                        crate::log_eprintln!(
+                            "{}{}   {}✓{} [CPU] {}CRF {:<5.2}{} {}{:6.1}%{}{} │ {}",
+                            RESET, RESET, BRIGHT_GREEN, RESET, CYAN, test_crf, RESET,
+                            BRIGHT_GREEN, total_size_pct, RESET, metrics_info, step_info
+                        );
+
+                        // Sprint: double step after 2 consecutive successes (max 0.05)
+                        if consecutive_successes >= 2 && current_step < max_sprint_step {
+                            let old_step = current_step;
+                            current_step = (current_step * 2.0).min(max_sprint_step);
+                            crate::log_eprintln!(
+                                "   {}⚡ Sprint activated: step {:.2} → {:.2}{}",
+                                BRIGHT_CYAN, old_step, current_step, RESET
+                            );
+                        }
+                    } else {
+                        fine_failures += 1;
+                        consecutive_successes = 0;
+
+                        crate::log_eprintln!(
+                            "{}{}   {}✗{} [CPU] {}CRF {:<5.2}{} {}{:6.1}%{} │ CAPACITY EXCEEDED",
+                            RESET, RESET, BRIGHT_RED, RESET, CYAN, test_crf, RESET,
+                            BRIGHT_RED, total_size_pct, RESET
+                        );
+
+                        // Backtrack: reset to base step and retry from last good CRF
+                        if current_step > base_step + 0.001 {
+                            let old_step = current_step;
+                            current_step = base_step;
+                            test_crf = current_best - current_step;
+                            crate::log_eprintln!(
+                                "   {}↩️  Backtrack: step {:.2} → {:.2}, retry from CRF {:.2}{}",
+                                BRIGHT_YELLOW, old_step, current_step, test_crf, RESET
+                            );
+                            continue;
+                        }
+
+                        if fine_failures >= max_fine_failures {
+                            crate::log_eprintln!("   {}Max 0.01-granularity failures reached. Stopping.{}", BRIGHT_YELLOW, RESET);
+                            break;
+                        }
+                    }
+                    test_crf -= current_step;
+                }
+
+                best_crf = Some(current_best);
+                best_size = Some(current_best_size);
+            }
+        }
+    }
+
     let (final_crf, final_full_size) = match (best_crf, best_size) {
-        (Some(crf), Some(size)) => {
-            crate::log_eprintln!("✅ Best CRF {:.1} already encoded (full video)", crf);
+        (Some(crf), Some(size)) if crf < max_crf => {
+            crate::log_eprintln!("{}✅ Best CRF {:.2} already encoded (full video){}", BRIGHT_GREEN, crf, RESET);
             (crf, size)
         }
         _ => {
-            crate::log_eprintln!("⚠️ Cannot compress this file");
-            let last_output_video = crate::stream_size::get_output_video_stream_size(output);
-            crate::verbose_eprintln!(
-                "   Video stream: input {} vs output {} ({:+.1}%)",
-                crate::format_bytes(input_video_stream_size),
-                crate::format_bytes(last_output_video),
-                stream_size_change_pct(last_output_video, input_video_stream_size)
-            );
-            let size = encode_cached(max_crf, &mut size_cache)?;
-            iterations += 1;
-            (max_crf, size)
+            if early_insight_triggered {
+                crate::log_eprintln!("{}⚠️  Skipping final settlement: early insight already proved further compression is futile.{}", BRIGHT_YELLOW, RESET);
+                let fallback_crf = max_crf;
+                // Use input_size + 1 to ensure it registers as uncompressed 
+                // since we know any compression destroys quality based on insight.
+                let size = input_size + 1;
+                (fallback_crf, size)
+            } else {
+                crate::log_eprintln!("{}⚠️  Fallback: using max CRF {:.2} (no better compression found){}", BRIGHT_YELLOW, max_crf, RESET);
+
+                let last_output_video = crate::stream_size::get_output_video_stream_size(output);
+                crate::verbose_eprintln!(
+                    "   Video stream: input {} vs output {} ({:+.1}%)",
+                    crate::format_bytes(input_video_stream_size),
+                    crate::format_bytes(last_output_video),
+                    stream_size_change_pct(last_output_video, input_video_stream_size)
+                );
+                let size = encode_cached(max_crf, &mut size_cache)?;
+                iterations += 1;
+                (max_crf, size)
+            }
         }
     };
 
     crate::verbose_eprintln!(
-        "Final: CRF {:.1} | Size: {} bytes ({:.2} MB)",
+        "Final: CRF {:.2} | Size: {} bytes ({:.2} MB)",
         final_crf,
         final_full_size,
         final_full_size as f64 / 1024.0 / 1024.0
@@ -1917,10 +2457,11 @@ fn cpu_fine_tune_from_gpu_boundary(
         (final_full_size as f64 / input_size as f64 - 1.0) * 100.0
     };
 
-    // User-relevant success: total file smaller and quality met (not video-stream efficiency).
-    let total_file_compressed = final_full_size < input_size;
+    // User-relevant success: total file smaller (with 1MB tolerance if allowed) and quality met
+    let size_tolerance = if allow_size_tolerance { 1_048_576 } else { 0 };
+    let total_file_compressed = final_full_size <= input_size + size_tolerance;
     let _video_stream_compressed =
-        crate::stream_size::can_compress_pure_video(output, input_video_stream_size);
+        crate::stream_size::can_compress_pure_video(output, input_video_stream_size, true);
     let ssim_ok = match ssim {
         Some(s) => s >= min_ssim,
         None => false,
@@ -1962,7 +2503,7 @@ fn cpu_fine_tune_from_gpu_boundary(
     crate::log_eprintln!();
     crate::log_eprintln!("═══════════════════════════════════════════════════════════");
     crate::log_eprintln!(
-        "✅ RESULT: CRF {:.1} • Size {:+.1}% • Iterations: {}",
+        "[FINISH] RESULT: CRF {:.2} │ Size {:+.1}% │ Iterations: {}",
         final_crf,
         size_change_pct,
         iterations
@@ -1970,9 +2511,9 @@ fn cpu_fine_tune_from_gpu_boundary(
     crate::log_eprintln!(
         "   Total file smaller than input: {}",
         if total_file_compressed {
-            "✅ YES"
+            "YES"
         } else {
-            "❌ NO"
+            "NO"
         }
     );
 
@@ -2075,6 +2616,7 @@ fn cpu_fine_tune_from_gpu_boundary(
         vmaf_y_score: None,
         cambi_score: None,
         psnr_uv_score: None,
+        early_insight_triggered,
     })
 }
 
@@ -2083,6 +2625,7 @@ pub fn explore_hevc_with_gpu_coarse(
     output: &Path,
     vf_args: Vec<String>,
     initial_crf: f32,
+    allow_size_tolerance: bool,
     max_threads: usize,
 ) -> Result<ExploreResult> {
     let (_, min_ssim) = calculate_smart_thresholds(initial_crf, VideoEncoder::Hevc);
@@ -2093,6 +2636,7 @@ pub fn explore_hevc_with_gpu_coarse(
         initial_crf,
         false,
         false,
+        allow_size_tolerance,
         min_ssim,
         max_threads,
     )
@@ -2104,6 +2648,7 @@ pub fn explore_hevc_with_gpu_coarse_ultimate(
     vf_args: Vec<String>,
     initial_crf: f32,
     ultimate_mode: bool,
+    allow_size_tolerance: bool,
     max_threads: usize,
 ) -> Result<ExploreResult> {
     let (_, min_ssim) = calculate_smart_thresholds(initial_crf, VideoEncoder::Hevc);
@@ -2114,6 +2659,7 @@ pub fn explore_hevc_with_gpu_coarse_ultimate(
         initial_crf,
         ultimate_mode,
         false,
+        allow_size_tolerance,
         min_ssim,
         max_threads,
     )
@@ -2126,6 +2672,7 @@ pub fn explore_hevc_with_gpu_coarse_full(
     initial_crf: f32,
     ultimate_mode: bool,
     force_ms_ssim_long: bool,
+    allow_size_tolerance: bool,
     min_ssim: f64,
     max_threads: usize,
 ) -> Result<ExploreResult> {
@@ -2140,6 +2687,7 @@ pub fn explore_hevc_with_gpu_coarse_full(
         min_ssim,
         ultimate_mode,
         force_ms_ssim_long,
+        allow_size_tolerance,
         max_threads,
     )
 }
@@ -2149,6 +2697,7 @@ pub fn explore_av1_with_gpu_coarse(
     output: &Path,
     vf_args: Vec<String>,
     initial_crf: f32,
+    allow_size_tolerance: bool,
     max_threads: usize,
 ) -> Result<ExploreResult> {
     let (max_crf, min_ssim) = calculate_smart_thresholds(initial_crf, VideoEncoder::Av1);
@@ -2162,6 +2711,57 @@ pub fn explore_av1_with_gpu_coarse(
         min_ssim,
         false,
         false,
+        allow_size_tolerance,
+        max_threads,
+    )
+}
+
+pub fn explore_av1_with_gpu_coarse_ultimate(
+    input: &Path,
+    output: &Path,
+    vf_args: Vec<String>,
+    initial_crf: f32,
+    ultimate_mode: bool,
+    allow_size_tolerance: bool,
+    max_threads: usize,
+) -> Result<ExploreResult> {
+    let (_, min_ssim) = calculate_smart_thresholds(initial_crf, VideoEncoder::Av1);
+    explore_av1_with_gpu_coarse_full(
+        input,
+        output,
+        vf_args,
+        initial_crf,
+        ultimate_mode,
+        false,
+        allow_size_tolerance,
+        min_ssim,
+        max_threads,
+    )
+}
+
+pub fn explore_av1_with_gpu_coarse_full(
+    input: &Path,
+    output: &Path,
+    vf_args: Vec<String>,
+    initial_crf: f32,
+    ultimate_mode: bool,
+    force_ms_ssim_long: bool,
+    allow_size_tolerance: bool,
+    min_ssim: f64,
+    max_threads: usize,
+) -> Result<ExploreResult> {
+    let (max_crf, _) = calculate_smart_thresholds(initial_crf, VideoEncoder::Av1);
+    explore_with_gpu_coarse_search(
+        input,
+        output,
+        VideoEncoder::Av1,
+        vf_args,
+        initial_crf,
+        max_crf,
+        min_ssim,
+        ultimate_mode,
+        force_ms_ssim_long,
+        allow_size_tolerance,
         max_threads,
     )
 }

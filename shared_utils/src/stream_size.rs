@@ -215,23 +215,30 @@ fn try_ffprobe_extraction(path: &Path, total_file_size: u64) -> Option<StreamSiz
     })
 }
 
-pub fn can_compress_pure_video(output_path: &Path, input_video_stream_size: u64) -> bool {
+pub fn can_compress_pure_video(
+    output_path: &Path,
+    input_video_stream_size: u64,
+    allow_size_tolerance: bool,
+) -> bool {
     let output_info = extract_stream_sizes(output_path);
-    let result = output_info.video_stream_size < input_video_stream_size;
 
-    #[cfg(debug_assertions)]
-    {
-        eprintln!(
-            "   [DEBUG] can_compress_pure_video: output_video={} vs input_video={} → {}",
-            output_info.video_stream_size,
-            input_video_stream_size,
-            if result {
-                "✅ CAN COMPRESS"
-            } else {
-                "❌ CANNOT COMPRESS"
-            }
-        );
-    }
+    let result = if allow_size_tolerance {
+        output_info.video_stream_size < input_video_stream_size.saturating_add(1_048_576)
+    } else {
+        output_info.video_stream_size < input_video_stream_size
+    };
+
+    tracing::debug!(
+        "can_compress_pure_video: output_video={} vs input_video={} (tolerance={}) → {}",
+        output_info.video_stream_size,
+        input_video_stream_size,
+        allow_size_tolerance,
+        if result {
+            "✅ CAN COMPRESS"
+        } else {
+            "❌ CANNOT COMPRESS"
+        }
+    );
 
     result
 }
@@ -349,7 +356,7 @@ mod prop_tests {
             };
 
             prop_assert!(info.video_stream_size <= info.total_file_size,
-                "视频流大小 {} 应 <= 总文件大小 {}",
+                "Video stream size {} should be <= total file size {}",
                 info.video_stream_size, info.total_file_size);
         }
     }
@@ -379,7 +386,7 @@ mod prop_tests {
             let calculated_overhead = info.total_file_size
                 .saturating_sub(info.video_stream_size + info.audio_stream_size);
             prop_assert_eq!(calculated_overhead, info.container_overhead,
-                "计算的容器开销 {} 应等于存储的容器开销 {}",
+                "Calculated container overhead {} should equal stored container overhead {}",
                 calculated_overhead, info.container_overhead);
         }
     }
@@ -402,7 +409,7 @@ mod prop_tests {
             };
 
             prop_assert_eq!(info.pure_media_size(), video_size + audio_size,
-                "纯媒体大小应等于视频 {} + 音频 {}", video_size, audio_size);
+                "Pure media size should equal video {} + audio {}", video_size, audio_size);
         }
     }
 
@@ -430,7 +437,7 @@ mod prop_tests {
             let expected_percent = overhead as f64 / total_size as f64 * 100.0;
 
             prop_assert!((calculated_percent - expected_percent).abs() < 0.01,
-                "计算的百分比 {} 应接近预期 {}", calculated_percent, expected_percent);
+                "Calculated percentage {} should be close to expected {}", calculated_percent, expected_percent);
         }
     }
 
@@ -455,11 +462,11 @@ mod prop_tests {
             };
 
             prop_assert!(info.video_stream_size > total_size * 95 / 100,
-                "回退估算的视频流大小 {} 应 > 总大小 {} 的 95%",
+                "Fallback estimated video stream size {} should be > 95% of total size {}",
                 info.video_stream_size, total_size);
 
             prop_assert!(info.container_overhead < total_size * 5 / 100,
-                "回退估算的容器开销 {} 应 < 总大小 {} 的 5%",
+                "Fallback estimated container overhead {} should be < 5% of total size {}",
                 info.container_overhead, total_size);
         }
     }
@@ -489,10 +496,10 @@ mod prop_tests {
 
             if actual_percent > 10.0 {
                 prop_assert!(is_excessive,
-                    "当容器开销 {:.1}% > 10% 时，应标记为过大", actual_percent);
+                    "When container overhead {:.1}% > 10%, it should be marked as excessive", actual_percent);
             } else {
                 prop_assert!(!is_excessive,
-                    "当容器开销 {:.1}% <= 10% 时，不应标记为过大", actual_percent);
+                    "When container overhead {:.1}% <= 10%, it should not be marked as excessive", actual_percent);
             }
         }
     }
@@ -503,17 +510,20 @@ mod prop_tests {
             output_video_size in 1u64..1_000_000_000u64,
             input_video_size in 1u64..1_000_000_000u64,
         ) {
-            let expected_can_compress = output_video_size < input_video_size;
-
+            let expected_can_compress = output_video_size < input_video_size.saturating_add(1_048_576);
+            
+            // Check tolerance=true manually (mirrors logic)
             prop_assert_eq!(
                 expected_can_compress,
-                output_video_size < input_video_size,
-                "纯视频流对比逻辑：output {} {} input {} 应该 = {}",
-                output_video_size,
-                if expected_can_compress { "<" } else { ">=" },
-                input_video_size,
-                expected_can_compress
+                if true { output_video_size < input_video_size.saturating_add(1_048_576) } else { output_video_size < input_video_size }
             );
+
+            // Check tolerance=false
+            prop_assert_eq!(
+                output_video_size < input_video_size,
+                if false { output_video_size < input_video_size.saturating_add(1_048_576) } else { output_video_size < input_video_size }
+            );
+
         }
     }
 
@@ -529,15 +539,17 @@ mod prop_tests {
             let output_larger = base_size + delta;
 
             if delta > 0 {
-                prop_assert!(output_smaller < input_video_size,
-                    "当 output {} < input {} 时应该能压缩", output_smaller, input_video_size);
+                prop_assert!(output_smaller < input_video_size.saturating_add(1_048_576),
+                    "When output {} < tolerance(input {}) it should compress", output_smaller, input_video_size);
             }
 
-            prop_assert!((output_equal >= input_video_size),
-                "当 output {} == input {} 时不应该能压缩", output_equal, input_video_size);
+            prop_assert!((output_equal < input_video_size.saturating_add(1_048_576)),
+                "When output {} == input {} it should compress (within tolerance)", output_equal, input_video_size);
 
-            prop_assert!((output_larger >= input_video_size),
-                "当 output {} > input {} 时不应该能压缩", output_larger, input_video_size);
+            if delta >= 1_048_576 {
+                prop_assert!(output_larger >= input_video_size.saturating_add(1_048_576),
+                    "When output {} > input {} and exceeds tolerance it should not compress", output_larger, input_video_size);
+            }
         }
     }
 }

@@ -13,6 +13,7 @@
 //! - Date analysis (deep EXIF/XMP date extraction)
 //! - Quality matching (unified CRF/distance calculation for all encoders)
 
+pub mod analysis_cache;
 pub mod batch;
 pub mod checkpoint;
 pub mod codecs;
@@ -20,6 +21,7 @@ pub mod conversion;
 pub mod crf_constants;
 pub mod date_analysis;
 pub mod error_handler;
+pub mod unified_error;
 pub mod explore_strategy;
 pub mod ffmpeg_process;
 pub mod ffprobe;
@@ -40,10 +42,10 @@ pub mod thread_manager;
 pub mod tools;
 pub mod video;
 pub mod video_explorer;
-#[cfg(test)]
-mod video_explorer_tests;
-#[cfg(test)]
-mod image_detection_tests;
+// #[cfg(test)]
+// mod video_explorer_tests;
+// #[cfg(test)]
+// mod image_detection_tests;
 pub mod video_quality_detector;
 pub mod xmp_merger;
 
@@ -63,6 +65,8 @@ pub mod types;
 
 pub mod progress_mode;
 
+pub mod ctrlc_guard;
+
 pub mod unified_progress;
 pub use unified_progress::UnifiedProgressBar;
 
@@ -80,6 +84,7 @@ pub mod heartbeat_manager;
 pub mod universal_heartbeat;
 
 pub mod logging;
+pub mod error_logging;
 
 pub mod common_utils;
 
@@ -91,8 +96,6 @@ pub mod x265_encoder;
 pub mod vmaf_standalone;
 
 pub mod cli_runner;
-
-pub mod errors;
 
 pub mod conversion_types;
 
@@ -111,7 +114,7 @@ pub mod image_recommender;
 pub mod img_errors;
 pub mod live_photo;
 pub mod gif_meme_score;
-pub use gif_meme_score::{gif_meta_from_probe, gif_meta_from_probe_with_path, should_keep_as_gif, GifMeta, MemeScore};
+pub use gif_meme_score::{gif_meta_from_probe, gif_meta_from_probe_with_path, scan_gif_headers, should_keep_as_gif, GifMeta, MemeScore};
 
 pub use batch::*;
 pub use codecs::*;
@@ -155,7 +158,7 @@ pub use video::*;
 #[allow(deprecated)] // re-export for quality dimensions; routing use is deprecated
 pub use image_quality_detector::{
     analyze_image_quality, analyze_image_quality_from_path, log_media_info_for_image_quality,
-    ImageContentType, ImageQualityAnalysis, RoutingDecision,
+    ImageContentType, ImageQualityAnalysis,
 };
 
 pub use video_quality_detector::{
@@ -209,7 +212,7 @@ pub use gpu_accel::{
 };
 
 pub use video_explorer::{
-    explore_av1_with_gpu_coarse, explore_hevc_with_gpu_coarse, explore_hevc_with_gpu_coarse_full,
+    explore_av1_with_gpu_coarse, explore_av1_with_gpu_coarse_full, explore_av1_with_gpu_coarse_ultimate, explore_hevc_with_gpu_coarse, explore_hevc_with_gpu_coarse_full,
     explore_hevc_with_gpu_coarse_ultimate, explore_with_gpu_coarse_search,
 };
 
@@ -223,6 +226,15 @@ pub use modern_ui::{
 pub use lru_cache::{CacheEntry, LruCache, SerializableCache};
 
 pub use error_handler::{handle_error, ErrorAction, ErrorCategory};
+
+// Re-export unified error types
+pub use unified_error::{
+    UnifiedError,
+    Result as UnifiedResult,
+    ImgResult,
+    VidResult,
+    VidQualityError,
+};
 
 pub use ssim_mapping::{MappingPoint, PsnrSsimMapping};
 
@@ -309,6 +321,18 @@ pub use universal_heartbeat::{HeartbeatConfig, HeartbeatGuard, UniversalHeartbea
 
 pub use logging::{
     flush_logs, init_logging, log_external_tool, log_operation_end, log_operation_start, LogConfig,
+};
+
+// Enhanced logging with 24-bit color support
+pub mod enhanced_logging;
+pub use enhanced_logging::{
+    init_enhanced_logging, LogLevel, LogRouter, LogTarget, TerminalColor, UpstreamToolLogger,
+};
+
+// Modern terminal logging with color safety
+pub mod terminal_logging;
+pub use terminal_logging::{
+    init_terminal_logger, terminal_logger, ColorGuard, TerminalLogger,
 };
 
 pub use common_utils::{

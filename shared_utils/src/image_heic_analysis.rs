@@ -7,6 +7,8 @@ use image::DynamicImage;
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use crate::common_utils::find_box_data_recursive;
+use tracing::debug;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeicAnalysis {
@@ -20,24 +22,309 @@ pub struct HeicAnalysis {
     pub is_dolby_vision: bool,
 }
 
-pub fn analyze_heic_file(path: &Path) -> Result<(DynamicImage, HeicAnalysis)> {
+/// Detect HEIC/HEIF lossless encoding — multi-dimension analysis.
+///
+/// Dimensions checked (in priority order):
+/// 1. **hvcC profile_idc**: Main(1)/Main10(2)/MainStillPicture(3) → definitely lossy (4:2:0 only)
+/// 2. **hvcC RExt(4)/SCC(9)** → lossless capable; check chroma_format_idc
+/// 3. **hvcC chroma_format_idc**: < 3 (not 4:4:4) → lossy; == 3 → lossless
+/// 4. **hvcC general_profile_compatibility_flags**: bit 4 set → RExt compatible → lossless
+/// 5. **pixi box**: high bit depth with compatible profile → lossless indicator
+/// 6. **colr box**: Identity matrix (MC=0) → lossless
+/// 7. **SPS transquant_bypass_enabled_flag**: if 1 → mathematically lossless (100% certain)
+pub fn detect_heic_is_lossless(data: &[u8], path: &Path) -> Result<bool> {
+    // Try find_box_data_recursive first, then fallback to direct magic byte search
+    // This handles cases where boxes are inside full boxes (e.g. meta box with version/flags)
+    let hvcc_from_recursive = find_box_data_recursive(data, b"hvcC");
+    let hvcc_from_magic = find_box_payload_by_magic(data, b"hvcC");
+    
+    debug!("detect_heic_is_lossless for {}", path.display());
+    debug!("   hvcc_from_recursive: {}", if hvcc_from_recursive.is_some() { "found" } else { "not found" });
+    debug!("   hvcc_from_magic: {}", if hvcc_from_magic.is_some() { "found" } else { "not found" });
+    
+    let hvcc_data = hvcc_from_recursive
+        .or_else(|| hvcc_from_magic);
+    
+    if let Some(hvcc_data) = hvcc_data {
+        debug!("   hvcc_data.len: {}", hvcc_data.len());
+        
+        if hvcc_data.len() >= 20 {
+            let profile_idc = hvcc_data[1] & 0x1F;
+            let chroma_format_idc = hvcc_data[16] & 0x03;
+            
+            debug!("   profile_idc: {}, chroma_format_idc: {}", profile_idc, chroma_format_idc);
+
+            // Bytes 2-5: general_profile_compatibility_flags (32 bits)
+            let compat_flags = u32::from_be_bytes([hvcc_data[2], hvcc_data[3], hvcc_data[4], hvcc_data[5]]);
+
+            // HEVCDecoderConfigurationRecord fixed fields:
+            //   [16] chromaFormatIdc (low 2 bits)
+            //   [17] bitDepthLumaMinus8 (high 3 bits) + reserved (2 bits) + bitDepthChromaMinus8 (low 3 bits)
+            let chroma_format_idc = hvcc_data[16] & 0x03; // 0=mono, 1=4:2:0, 2=4:2:2, 3=4:4:4
+            let bit_depth_luma = ((hvcc_data[17] >> 5) & 0x07) + 8;
+            let bit_depth_chroma = (hvcc_data[17] & 0x07) + 8;
+
+            // Dimension 0: chromaFormatIdc — direct chroma subsampling
+            // 4:2:0 (1) or 4:2:2 (2) → definitively lossy (HEVC lossless requires 4:4:4)
+            if chroma_format_idc == 1 || chroma_format_idc == 2 {
+                return Ok(false);
+            }
+
+            // Dimension 1: Main/Main10/MainStillPicture → always 4:2:0 → always lossy
+            if profile_idc == 1 || profile_idc == 2 || profile_idc == 3 {
+                return Ok(false);
+            }
+
+            // Dimension 2: RExt (4) or SCC (9) profiles can be lossless
+            if profile_idc == 4 || profile_idc == 9 {
+                let is_444 = chroma_format_idc == 3;
+
+                // Check colr box for Identity matrix (RGB = lossless indicator for RExt)
+                let has_rgb_identity_matrix = find_box_payload_by_magic(data, b"colr")
+                    .or_else(|| find_box_data_recursive(data, b"colr"))
+                    .and_then(|colr_data| {
+                        if colr_data.len() >= 11 && &colr_data[0..4] == b"nclx" {
+                            Some(u16::from_be_bytes([colr_data[8], colr_data[9]]))
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|matrix| matrix == 0)
+                    .unwrap_or(false);
+
+                if has_rgb_identity_matrix {
+                    return Ok(true);
+                }
+
+                // Check pixi box for high bit depth
+                let has_high_bitdepth = find_box_payload_by_magic(data, b"pixi")
+                    .or_else(|| find_box_data_recursive(data, b"pixi"))
+                    .and_then(|pixi_data| {
+                        if !pixi_data.is_empty() {
+                            let num_ch = pixi_data[0] as usize;
+                            if num_ch > 0 && pixi_data.len() > num_ch {
+                                Some(pixi_data[1..=num_ch].iter().copied().max().unwrap_or(0))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|max_depth| max_depth >= 12)
+                    .unwrap_or(false);
+
+                if has_high_bitdepth {
+                    return Ok(true);
+                }
+
+                // High bit depth from hvcC itself
+                if is_444 && (bit_depth_luma >= 12 || bit_depth_chroma >= 12) {
+                    return Ok(true);
+                }
+
+                // RExt/SCC + 4:4:4 without other indicators — likely lossless
+                if is_444 {
+                    return Ok(true);
+                }
+
+                // RExt/SCC without 4:4:4 — ambiguous (RExt can also do lossy 4:2:0)
+                return Err(ImgQualityError::AnalysisError(format!(
+                    "HEIC: RExt/SCC profile ({}) without 4:4:4 chroma; cannot determine — {}",
+                    profile_idc, path.display()
+                )));
+            }
+
+            // Dimension 4: Check profile compatibility flags — bit 4 = RExt compatible
+            if (compat_flags & (1 << (31 - 4))) != 0 {
+                if chroma_format_idc == 3 {
+                    return Ok(true);
+                } else {
+                    return Err(ImgQualityError::AnalysisError(format!(
+                        "HEIC: RExt compatibility flag set but chroma {} (not 4:4:4); cannot determine — {}",
+                        chroma_format_idc, path.display()
+                    )));
+                }
+            }
+
+            // Dimension 5: Parse SPS NAL units to check transquant_bypass_enabled_flag
+            if let Some(is_lossless) = detect_heic_lossless_via_mp4parse_data(data) {
+                if is_lossless {
+                    return Ok(true);
+                }
+            }
+
+            // Unknown profile but hvcC exists — profiles 5-8, 10+ are rare
+            // Most are lossy variants; treat as lossy rather than Err (safe default)
+            if std::env::var("IMGQUALITY_VERBOSE").is_ok() {
+                eprintln!("   📊 HEIC: unknown profile {} — treating as lossy", profile_idc);
+            }
+            return Ok(false);
+        }
+    }
+
+    // No hvcC box — fallback to lossy (safe default for HEIC)
+    Ok(false)
+}
+
+fn detect_heic_lossless_via_mp4parse_data(data: &[u8]) -> Option<bool> {
+    let hvcc_data = find_box_data_recursive(data, b"hvcC")?;
+    parse_sps_for_transquant_bypass_flag(hvcc_data)
+}
+
+fn parse_sps_for_transquant_bypass_flag(hvcc_data: &[u8]) -> Option<bool> {
+    if hvcc_data.len() < 25 { return None; }
+    let num_nalu_arrays = hvcc_data[24] as usize;
+    let mut pos = 25;
+    for _ in 0..num_nalu_arrays {
+        if pos + 3 > hvcc_data.len() { return None; }
+        let nal_unit_type = hvcc_data[pos] & 0x3F;
+        let num_nalus = u16::from_be_bytes([hvcc_data[pos + 1], hvcc_data[pos + 2]]) as usize;
+        pos += 3;
+        if nal_unit_type == 33 {
+            for _ in 0..num_nalus {
+                if pos + 2 > hvcc_data.len() { return None; }
+                let nal_unit_length = u16::from_be_bytes([hvcc_data[pos], hvcc_data[pos + 1]]) as usize;
+                pos += 2;
+                if pos + nal_unit_length > hvcc_data.len() { return None; }
+                let sps_payload = &hvcc_data[pos..pos + nal_unit_length];
+                pos += nal_unit_length;
+                if sps_payload.len() < 3 { continue; }
+                return parse_sps_rbsp_for_transquant_bypass(sps_payload);
+            }
+        } else {
+            for _ in 0..num_nalus {
+                if pos + 2 > hvcc_data.len() { return None; }
+                let nal_unit_length = u16::from_be_bytes([hvcc_data[pos], hvcc_data[pos + 1]]) as usize;
+                pos += 2 + nal_unit_length;
+            }
+        }
+    }
+    None
+}
+
+fn parse_sps_rbsp_for_transquant_bypass(sps_payload: &[u8]) -> Option<bool> {
+    if sps_payload.len() < 3 { return None; }
+    let rbsp = &sps_payload[2..];
+    struct BitReader<'a> { data: &'a [u8], bit_pos: usize }
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Self { BitReader { data, bit_pos: 0 } }
+        fn read_bits(&mut self, n: usize) -> Option<u32> {
+            if self.bit_pos + n > self.data.len() * 8 { return None; }
+            let mut value = 0u32;
+            for i in 0..n {
+                let byte_pos = (self.bit_pos + i) / 8;
+                let bit_offset = 7 - ((self.bit_pos + i) % 8);
+                if byte_pos < self.data.len() {
+                    let bit = (self.data[byte_pos] >> bit_offset) & 1;
+                    value = (value << 1) | (bit as u32);
+                }
+            }
+            self.bit_pos += n;
+            Some(value)
+        }
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut leading_zeros = 0u32;
+            while self.bit_pos < self.data.len() * 8 {
+                let bit = self.read_bits(1)?;
+                if bit == 1 { break; }
+                leading_zeros += 1;
+            }
+            let info = if leading_zeros > 0 { self.read_bits(leading_zeros as usize)? } else { 0 };
+            Some((1 << leading_zeros) - 1 + info)
+        }
+    }
+    let mut reader = BitReader::new(rbsp);
+    reader.read_bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers = reader.read_bits(3)?;
+    reader.read_bits(1)?; // sps_temporal_id_nesting_flag
+    reader.read_ue()?; // sps_seq_parameter_set_id
+    let chroma_format = reader.read_ue()?;
+    if chroma_format == 3 { reader.read_bits(1)?; } // separate_colour_plane_flag
+    reader.read_ue()?; // pic_width_in_luma_samples
+    reader.read_ue()?; // pic_height_in_luma_samples
+    if reader.read_bits(1)? == 1 { // conformance_window_flag
+        for _ in 0..4 { reader.read_ue()?; }
+    }
+    reader.read_ue()?; // bit_depth_luma_minus8
+    reader.read_ue()?; // bit_depth_chroma_minus8
+    for _ in 0..=max_sub_layers { reader.read_ue()?; } // sps_max_dec_pic_buffering_minus1
+    for _ in 0..=max_sub_layers { reader.read_ue()?; } // sps_max_num_reorder_pics
+    for _ in 0..=max_sub_layers { reader.read_ue()?; } // sps_max_latency_increase_plus1
+    reader.read_ue()?; // sps_min_luma_coding_block_size_minus3
+    reader.read_ue()?; // sps_max_luma_coding_block_size_minus3
+    reader.read_ue()?; // sps_max_luma_hierarchy_depth
+    if chroma_format != 0 {
+        reader.read_ue()?; // sps_min_chroma_coding_block_size_minus3
+        reader.read_ue()?; // sps_max_chroma_coding_block_size_minus3
+        reader.read_ue()?; // sps_max_chroma_hierarchy_depth
+    }
+    reader.read_bits(1)?; // amp_enabled_flag
+    reader.read_bits(1)?; // sample_adaptive_offset_enabled_flag
+    if reader.read_bits(1)? == 1 { // pcm_enabled_flag
+        reader.read_bits(1)?; reader.read_bits(1)?; reader.read_ue()?; reader.read_ue()?; reader.read_bits(1)?;
+    }
+    let transquant_bypass = reader.read_bits(1)?;
+    Some(transquant_bypass == 1)
+}
+
+pub fn analyze_heic_file_v4(path: &Path) -> Result<(DynamicImage, HeicAnalysis)> {
+    // 🧠 Global security bypass for complex/large boxes (e.g. Weibo processed HEICs)
+    // Setting it to a large numeric value instead of "off" to avoid NoFtypBox errors.
+    std::env::set_var("LIBHEIF_SECURITY_LIMITS", "2147483647");
+
     let lib_heif = LibHeif::new();
 
-    let ctx = HeifContext::read_from_file(path.to_string_lossy().as_ref()).map_err(|e| {
+    let data = std::fs::read(path)?;
+    let ctx = HeifContext::read_from_bytes(&data).or_else(|e| {
+        let error_msg = format!("{}", e);
+        if error_msg.contains("NoFtypBox") || error_msg.contains("No 'ftyp' box") {
+            // Robust fallback 1: Scan for 'ftyp' manually.
+            if let Some(pos) = data.windows(4).position(|w| w == b"ftyp") {
+                if pos >= 4 {
+                    let sliced_data = &data[pos - 4..];
+                    if let Ok(new_ctx) = HeifContext::read_from_bytes(sliced_data) {
+                        return Ok(new_ctx);
+                    }
+                }
+            }
+            
+            // Robust fallback 2: Use file-based interface directly if memory-based fails.
+            if let Ok(file_ctx) = HeifContext::read_from_file(path.to_str().unwrap_or_default()) {
+                return Ok(file_ctx);
+            }
+        }
+        Err(e)
+    }).map_err(|e| {
         let error_msg = format!("{}", e);
         if error_msg.contains("SecurityLimitExceeded") || error_msg.contains("ipco") {
-            eprintln!(
-                "⚠️  HEIC SecurityLimitExceeded: {} - using fallback analysis",
-                path.display()
-            );
             ImgQualityError::ImageReadError(format!(
                 "HEIC security limit exceeded (ipco box limit): {}",
                 e
             ))
         } else {
-            ImgQualityError::ImageReadError(format!("Failed to read HEIC: {}", e))
+            ImgQualityError::ImageReadError(format!("[CRITICAL-HEIC-V4-FAIL] {}", e))
         }
     })?;
+
+    // 🛡️ API-level security bypass (requires v1_21+ feature)
+    // We attempt to disable limits on the context itself as a second layer of defense.
+    #[cfg(feature = "v1_21")]
+    {
+        let mut limits = ctx.security_limits();
+        
+        // Set to 6GB memory limit for large/complex HEIC files
+        limits.set_max_total_memory(6 * 1024 * 1024 * 1024);
+        
+        // Increase ipco box child limit from default 100 to 10000
+        // This fixes "Maximum number of child boxes (100) in 'ipco' box exceeded" errors
+        limits.set_max_children_per_box(10000);
+        
+        // Increase other limits for complex HEIC files
+        limits.set_max_items(100000);
+        limits.set_max_components(10000);
+        limits.set_max_iloc_extents_per_item(10000);
+    }
 
     let handle = ctx.primary_image_handle().map_err(|e| {
         ImgQualityError::ImageReadError(format!("Failed to get primary image: {}", e))
@@ -47,14 +334,34 @@ pub fn analyze_heic_file(path: &Path) -> Result<(DynamicImage, HeicAnalysis)> {
     let height = handle.height();
     let has_alpha = handle.has_alpha_channel();
     let bit_depth = handle.luma_bits_per_pixel();
-    let is_lossless = false;
 
-    let image_count = ctx.image_ids().len();
-
-    let has_auxiliary = handle.number_of_depth_images() > 0;
+    let is_lossless_result = detect_heic_is_lossless(&data, path);
+    if std::env::var("IMGQUALITY_VERBOSE").is_ok() {
+        eprintln!("   📊 HEIC detect_heic_is_lossless result: {:?}", is_lossless_result);
+    }
+    let is_lossless = is_lossless_result.unwrap_or(false);
 
     // Detect HDR and Dolby Vision
-    let (is_hdr, is_dolby_vision) = detect_heic_hdr_dv(path);
+    let mut is_hdr = false;
+    let mut is_dolby_vision = false;
+    
+    // Quick scan for HDR/DV boxes in the already read data
+    if let Some(colr_data) = find_box_data_recursive(&data, b"colr") {
+        if colr_data.len() >= 11 && &colr_data[0..4] == b"nclx" {
+            let primaries = u16::from_be_bytes([colr_data[4], colr_data[5]]);
+            let transfer = u16::from_be_bytes([colr_data[6], colr_data[7]]);
+            if primaries == 9 && (transfer == 16 || transfer == 18) {
+                is_hdr = true;
+            }
+        }
+    }
+    if find_box_data_recursive(&data, b"dvcC").is_some() || find_box_data_recursive(&data, b"dvvC").is_some() {
+        is_dolby_vision = true;
+        is_hdr = true;
+    }
+
+    let image_count = ctx.image_ids().len();
+    let has_auxiliary = handle.number_of_depth_images() > 0;
 
     let decoded_image = lib_heif
         .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgb), None)
@@ -86,13 +393,8 @@ pub fn analyze_heic_file(path: &Path) -> Result<(DynamicImage, HeicAnalysis)> {
 }
 
 pub fn is_heic_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext = ext.to_lowercase();
-        if matches!(ext.as_str(), "heic" | "heif" | "hif") {
-            return true;
-        }
-    }
-
+    // Rely strictly on magic bytes, NOT extensions, to avoid deep analysis failures (e.g. NoFtypBox)
+    // on files that just happen to have a .heic extension but contain different format data.
     if let Ok(mut file) = std::fs::File::open(path) {
         use std::io::Read;
         let mut buffer = [0u8; 12];
@@ -101,102 +403,30 @@ pub fn is_heic_file(path: &Path) -> bool {
                 let brand = &buffer[8..12];
                 if matches!(
                     brand,
-                    b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1"
+                    b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hev1" | b"mif1" | b"msf1"
                 ) {
                     return true;
                 }
             }
     }
-
     false
 }
 
-/// Detect HDR and Dolby Vision in HEIC files by reading raw file bytes
-/// Returns (is_hdr, is_dolby_vision)
-fn detect_heic_hdr_dv(path: &Path) -> (bool, bool) {
-    use std::fs::File;
-    use std::io::Read;
-
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return (false, false),
-    };
-
-    // Read first 64KB for box scanning
-    let mut buffer = vec![0u8; 65536];
-    let bytes_read = file.read(&mut buffer).unwrap_or(0);
-    if bytes_read < 12 {
-        return (false, false);
-    }
-    buffer.truncate(bytes_read);
-
-    let mut is_hdr = false;
-    let mut is_dolby_vision = false;
-
-    // Scan for HEVC configuration boxes (hvcC) and color info (colr, nclx)
-    let mut pos = 0;
-    while pos + 8 <= buffer.len() {
-        if pos + 4 > buffer.len() {
-            break;
-        }
-
-        let box_size = u32::from_be_bytes([
-            buffer[pos],
-            buffer[pos + 1],
-            buffer[pos + 2],
-            buffer[pos + 3],
-        ]) as usize;
-
-        if box_size < 8 || pos + box_size > buffer.len() {
-            pos += 1;
-            continue;
-        }
-
-        let box_type = &buffer[pos + 4..pos + 8];
-
-        // Check for hvcC (HEVC configuration)
-        if box_type == b"hvcC" && pos + 23 <= buffer.len() {
-            // Check for HDR transfer characteristics in hvcC
-            // Byte 22+ contains VPS/SPS/PPS NAL units
-            if pos + 30 < buffer.len() {
-                // Look for transfer_characteristics indicating HDR
-                // PQ (SMPTE 2084) = 16, HLG = 18
-                for &b in buffer.iter().take(std::cmp::min(pos + box_size, buffer.len() - 1)).skip(pos + 22) {
-                    if b == 16 || b == 18 {
-                        is_hdr = true;
-                        break;
-                    }
-                }
+/// Fallback: find box payload by direct magic byte search.
+/// This handles cases where boxes are inside full boxes (e.g. meta box with version/flags)
+/// that find_box_data_recursive may not handle correctly.
+fn find_box_payload_by_magic<'a>(data: &'a [u8], box_type: &[u8; 4]) -> Option<&'a [u8]> {
+    if let Some(pos) = data.windows(4).position(|w| w == box_type) {
+        if pos >= 4 {
+            let size = u32::from_be_bytes([data[pos - 4], data[pos - 3], data[pos - 2], data[pos - 1]]) as usize;
+            if size >= 8 && pos + size - 4 <= data.len() {
+                return Some(&data[pos + 4..pos - 4 + size]);
             }
         }
-
-        // Check for Dolby Vision configuration (dvcC or dvvC)
-        if (box_type == b"dvcC" || box_type == b"dvvC") && box_size >= 24 {
-            is_dolby_vision = true;
-            is_hdr = true; // Dolby Vision implies HDR
-        }
-
-        // Check for colr/nclx boxes with HDR color space
-        if box_type == b"colr" && box_size >= 18
-            && pos + 12 < buffer.len() {
-                let color_type = &buffer[pos + 8..pos + 12];
-                if color_type == b"nclx" && pos + 18 <= buffer.len() {
-                    // Check color primaries (BT.2020 = 9)
-                    let primaries = u16::from_be_bytes([buffer[pos + 12], buffer[pos + 13]]);
-                    // Check transfer characteristics (PQ = 16, HLG = 18)
-                    let transfer = u16::from_be_bytes([buffer[pos + 14], buffer[pos + 15]]);
-
-                    if primaries == 9 && (transfer == 16 || transfer == 18) {
-                        is_hdr = true;
-                    }
-                }
-            }
-
-        pos += box_size;
     }
-
-    (is_hdr, is_dolby_vision)
+    None
 }
+
 
 #[cfg(test)]
 mod tests {

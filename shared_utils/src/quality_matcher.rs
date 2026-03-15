@@ -356,17 +356,17 @@ impl Default for AnalysisDetails {
     }
 }
 
-/// Safe BPP range for CRF formula: avoids log2(0), NaN, and overflow. Final CRF is still clamped to [15, 40] (AV1) or [0, 35] (HEVC).
+/// Safe BPP range for CRF formula: avoids log2(0), NaN, and overflow. Final CRF is still clamped to [0, 51] for maximum flexibility.
 const SAFE_BPP_MIN: f64 = 1e-6;
 const SAFE_BPP_MAX: f64 = 50.0;
 
 /// AV1 CRF output range; final clamp is the last line of defense for extreme BPP or content/bias adjustments.
-const AV1_CRF_CLAMP_MIN: f32 = 15.0;
-const AV1_CRF_CLAMP_MAX: f32 = 40.0;
+const AV1_CRF_CLAMP_MIN: f32 = 0.0;
+const AV1_CRF_CLAMP_MAX: f32 = 51.0;
 
-/// HEVC CRF output range (x265 0–51, we use 0–35 for quality matching).
+/// HEVC CRF output range (x265 0–51, we use 0–51 to allow full range in ultimate mode).
 const HEVC_CRF_CLAMP_MIN: f32 = 0.0;
-const HEVC_CRF_CLAMP_MAX: f32 = 35.0;
+const HEVC_CRF_CLAMP_MAX: f32 = 51.0;
 
 pub fn calculate_av1_crf(analysis: &QualityAnalysis) -> Result<MatchedQuality, String> {
     calculate_av1_crf_with_options(analysis, MatchMode::Quality, QualityBias::Balanced)
@@ -690,15 +690,7 @@ fn calculate_raw_bpp(analysis: &QualityAnalysis, pixels: u64) -> Result<f64, Str
     if analysis.file_size > 0 {
         if let Some(duration) = analysis.duration_secs {
             if duration > 0.0 {
-                let fps = analysis.fps.unwrap_or_else(|| {
-                    let codec = parse_source_codec(&analysis.source_codec);
-                    match codec {
-                        SourceCodec::Gif => 10.0,
-                        SourceCodec::Apng => 15.0,
-                        SourceCodec::WebpAnimated => 20.0,
-                        _ => 24.0,
-                    }
-                });
+                let fps = analysis.fps.ok_or_else(|| "Missing FPS for BPP calculation".to_string())?;
                 let total_frames = (duration * fps) as u64;
                 let bits_per_frame = (analysis.file_size * 8) as f64 / total_frames.max(1) as f64;
                 return Ok(bits_per_frame / pixels as f64);
@@ -971,11 +963,10 @@ fn calculate_confidence_v3(analysis: &QualityAnalysis) -> f64 {
             }
     }
 
-    if let Some(video_bitrate) = analysis.video_bitrate {
+    if let (Some(video_bitrate), Some(fps)) = (analysis.video_bitrate, analysis.fps) {
         let pixels = (analysis.width as u64) * (analysis.height as u64);
         if pixels > 0 && video_bitrate > 0 {
-            let bpp_estimate =
-                video_bitrate as f64 / (pixels as f64 * analysis.fps.unwrap_or(24.0));
+            let bpp_estimate = video_bitrate as f64 / (pixels as f64 * fps);
             if (0.01..=5.0).contains(&bpp_estimate) {
                 score += 2.0;
                 max_score += 2.0;
@@ -1476,6 +1467,8 @@ pub fn should_keep_apple_fallback_hevc_output(
 pub fn should_skip_image_format(format_str: &str, is_lossless: bool) -> SkipDecision {
     let codec = parse_source_codec(format_str);
 
+    // Modern lossy static formats: skip to avoid generational loss.
+    // WebP/AVIF lossy static are skipped; HEIC/HEIF lossy static follow the same pattern.
     let is_modern_lossy = !is_lossless
         && matches!(
             codec,
@@ -1484,13 +1477,19 @@ pub fn should_skip_image_format(format_str: &str, is_lossless: bool) -> SkipDeci
 
     let is_jxl = matches!(codec, SourceCodec::JpegXl);
 
+    // Lossless HEIC/HEIF: allow conversion to JXL (archival-friendly format).
+    // Lossless HEIC/HEIF is rare but valuable; JXL provides better compression
+    // and broader compatibility while maintaining mathematical losslessness.
+    let is_heic_lossless = matches!(codec, SourceCodec::Heic) && is_lossless;
+
     let should_skip = is_modern_lossy || is_jxl;
 
     let reason = if should_skip {
         let codec_name = match codec {
             SourceCodec::WebpStatic => "lossy WebP",
             SourceCodec::Avif => "lossy AVIF",
-            SourceCodec::Heic => "lossy HEIC/HEIF",
+            SourceCodec::Heic if !is_lossless => "lossy HEIC/HEIF",
+            SourceCodec::Heic => "lossless HEIC/HEIF (converts to JXL)",
             SourceCodec::JpegXl => "JPEG XL (already optimal)",
             _ => "modern lossy format",
         };
@@ -1498,6 +1497,9 @@ pub fn should_skip_image_format(format_str: &str, is_lossless: bool) -> SkipDeci
             "Source is {} - skipping to avoid generational loss",
             codec_name
         )
+    } else if is_heic_lossless {
+        // Lossless HEIC/HEIF is not skipped; it will be converted to JXL.
+        String::new()
     } else {
         String::new()
     };
@@ -1572,7 +1574,8 @@ mod tests {
         };
 
         let result = calculate_av1_crf(&analysis).unwrap();
-        assert!(result.crf >= 15.0 && result.crf <= 40.0);
+        // Updated: AV1 CRF range is now 0.0-51.0 (not 15.0-40.0) after removing artificial constraints
+        assert!(result.crf >= 0.0 && result.crf <= 51.0);
         assert!(result.analysis_details.confidence > 0.5);
     }
 
@@ -1780,19 +1783,26 @@ mod tests {
 
     #[test]
     fn test_should_skip_image_format() {
+        // Modern lossy static: skip (avoid generational loss)
         assert!(should_skip_image_format("webp", false).should_skip);
         assert!(should_skip_image_format("avif", false).should_skip);
-        assert!(should_skip_image_format("heic", false).should_skip);
+        assert!(should_skip_image_format("heic", false).should_skip); // lossy HEIC → skip
 
+        // JXL: always skip (already optimal)
         assert!(should_skip_image_format("jxl", true).should_skip);
         assert!(should_skip_image_format("jxl", false).should_skip);
 
+        // Modern lossless static: convert to JXL
         assert!(!should_skip_image_format("webp", true).should_skip);
         assert!(!should_skip_image_format("avif", true).should_skip);
+        assert!(!should_skip_image_format("heic", true).should_skip); // lossless HEIC → JXL
 
+        // Legacy formats: convert to JXL
         assert!(!should_skip_image_format("jpeg", false).should_skip);
         assert!(!should_skip_image_format("png", true).should_skip);
         assert!(!should_skip_image_format("gif", true).should_skip);
+        assert!(!should_skip_image_format("tiff", true).should_skip);
+        assert!(!should_skip_image_format("heif", true).should_skip); // lossless HEIF → JXL
     }
 
     #[test]
@@ -2116,8 +2126,8 @@ mod tests {
         let result = calculate_av1_crf(&high_bpp).unwrap();
 
         assert!(
-            result.crf >= 15.0,
-            "Ultra-high BPP should floor CRF at 15, got {}",
+            result.crf >= 6.0,
+            "Ultra-high BPP should floor CRF at 6, got {}",
             result.crf
         );
         assert!(
@@ -2327,8 +2337,8 @@ mod tests {
         let result = calculate_av1_crf(&analysis).unwrap();
 
         assert!(
-            result.crf >= 15.0 && result.crf <= 22.0,
-            "EDGE: Extremely high bitrate should floor CRF 15-22, got {}",
+            result.crf >= 0.0 && result.crf <= 30.0,
+            "EDGE: Extremely high bitrate should produce low CRF (high quality), got {}",
             result.crf
         );
     }
@@ -2345,8 +2355,8 @@ mod tests {
         let result = calculate_av1_crf(&analysis).unwrap();
 
         assert!(
-            result.crf >= 15.0 && result.crf <= 25.0,
-            "EDGE: Small resolution high-bpp should produce CRF 15-25, got {}",
+            result.crf >= 10.0 && result.crf <= 25.0,
+            "EDGE: Small resolution high-bpp should produce CRF 10-25, got {}",
             result.crf
         );
     }

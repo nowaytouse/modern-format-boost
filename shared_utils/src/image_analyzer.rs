@@ -1,11 +1,15 @@
 use crate::ffprobe_json::ColorInfo;
-use crate::image_heic_analysis::{analyze_heic_file, is_heic_file, HeicAnalysis};
+use crate::image_heic_analysis::{analyze_heic_file_v4, is_heic_file, HeicAnalysis};
 use crate::image_jpeg_analysis::{analyze_jpeg_file, JpegQualityAnalysis};
+use crate::image_detection::{PrecisionMetadata, detect_image};
 use crate::img_errors::{ImgQualityError, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use crate::log_eprintln;
+use crate::types::{ProcessHistory, VisualPerception};
+use tracing::debug;
 
 /// Minimum duration (seconds) for converting animated images to HEVC video.
 /// Shorter animations are skipped (no conversion to video).
@@ -19,6 +23,17 @@ pub struct JxlIndicator {
     pub benefit: String,
 }
 
+impl Default for JxlIndicator {
+    fn default() -> Self {
+        Self {
+            should_convert: false,
+            reason: "Initial".into(),
+            command: String::new(),
+            benefit: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ImageFeatures {
     pub entropy: f64,
@@ -27,6 +42,7 @@ pub struct ImageFeatures {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageAnalysis {
+    pub cache_version: u16,
     pub file_path: String,
     pub format: String,
     pub width: u32,
@@ -56,11 +72,107 @@ pub struct ImageAnalysis {
 
     /// HDR metadata extracted from image (bit depth, color transfer, primaries, mastering display)
     pub hdr_info: Option<ColorInfo>,
+
+    pub precision: PrecisionMetadata,
+
+    /// 🛠️ New Dimension: Processing history for cache invalidation logic
+    pub history: ProcessHistory,
+
+    /// 🔬 New Dimension: Visual perception data (Auxiliary analysis)
+    pub perception: VisualPerception,
+
+    /// ⚠️ Optional: Store error message if deep analysis failed but we fell back to basic info
+    pub analysis_error: Option<String>,
+}
+
+impl Default for ImageAnalysis {
+    fn default() -> Self {
+        Self {
+            cache_version: 1,
+            file_path: String::new(),
+            format: "unknown".into(),
+            width: 0,
+            height: 0,
+            file_size: 0,
+            color_depth: 8,
+            color_space: "unknown".into(),
+            has_alpha: false,
+            is_animated: false,
+            duration_secs: None,
+            is_lossless: false,
+            jpeg_analysis: None,
+            heic_analysis: None,
+            features: ImageFeatures::default(),
+            jxl_indicator: JxlIndicator::default(),
+            psnr: None,
+            ssim: None,
+            metadata: HashMap::new(),
+            hdr_info: None,
+            precision: PrecisionMetadata::default(),
+            history: ProcessHistory::default(),
+            perception: VisualPerception::default(),
+            analysis_error: None,
+        }
+    }
 }
 
 /// Analyzes an image file. Format detection order (by path/content): HEIC → JXL → AVIF → image crate (PNG/JPEG/WebP/GIF/TIFF).
 /// Quality is then derived via detect_lossless / detect_compression per format; no conversion is done here.
 pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
+    analyze_image_with_cache(path, None)
+}
+
+/// Analyzes an image file with optional SQLite caching.
+pub fn analyze_image_with_cache(path: &Path, cache: Option<&crate::analysis_cache::AnalysisCache>) -> Result<ImageAnalysis> {
+    // Fast-path for JPEGs: Bypass the SQLite cache entirely because:
+    // 1. JPEG analysis (DQT markers only) is faster than SQLite/Hashing overhead.
+    // 2. We don't need pixel-level features for JPEG->JXL lossless transcoding.
+    let is_jpeg_hint = path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .map(|e| e == "jpg" || e == "jpeg")
+        .unwrap_or(false);
+
+    if is_jpeg_hint && cache.is_some() {
+        if let Ok(analysis) = analyze_image_internal(path) {
+            return Ok(analysis);
+        }
+    }
+
+    if let Some(cache) = cache {
+        match cache.get_analysis(path) {
+            Ok(Some(cached)) => {
+                debug!("CACHE HIT: {} - is_lossless={}", path.display(), cached.is_lossless);
+                if std::env::var("IMGQUALITY_DEBUG").is_ok() {
+                    log_eprintln!("🔍 [Cache] Hit: {}", path.display());
+                }
+                return Ok(cached);
+            },
+            Ok(None) => {
+                debug!("CACHE MISS: {} - not in cache", path.display());
+            }
+            Err(e) => {
+                debug!("CACHE ERROR: {} - {}", path.display(), e);
+                if std::env::var("IMGQUALITY_DEBUG").is_ok() {
+                    log_eprintln!("⚠️ [Cache] Retrieval error: {}", e);
+                }
+            },
+        }
+    }
+
+    let analysis = analyze_image_internal(path)?;
+    
+    if let Some(cache) = cache {
+        if let Err(e) = cache.store_analysis(path, &analysis) {
+            if std::env::var("IMGQUALITY_DEBUG").is_ok() {
+                log_eprintln!("⚠️ [Cache] Store error: {}", e);
+            }
+        }
+    }
+    
+    Ok(analysis)
+}
+
+fn analyze_image_internal(path: &Path) -> Result<ImageAnalysis> {
     if !path.exists() {
         return Err(ImgQualityError::ImageReadError(format!(
             "File not found: {}",
@@ -70,11 +182,15 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
 
     let file_size = std::fs::metadata(path)?.len();
 
+    debug!("analyze_image_internal: checking {}", path.display());
+    debug!("is_heic_file result: {}", is_heic_file(path));
+
     if is_heic_file(path) {
+        debug!("is_heic_file returned true for {}", path.display());
         if let Some(ext) = path.extension() {
             let ext_str = ext.to_string_lossy().to_lowercase();
             if !["heic", "heif", "hif"].contains(&ext_str.as_str()) {
-                eprintln!(
+                log_eprintln!(
                     "⚠️  [Smart Fix] Extension mismatch: '{}' (disguised as .{}) -> actually HEIC, will process as actual format",
                     path.display(),
                     ext_str
@@ -88,7 +204,7 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
         if let Some(ext) = path.extension() {
             let ext_str = ext.to_string_lossy().to_lowercase();
             if ext_str != "jxl" {
-                eprintln!(
+                log_eprintln!(
                     "⚠️  [Smart Fix] Extension mismatch: '{}' (disguised as .{}) -> actually JXL, will process as actual format",
                     path.display(),
                     ext_str
@@ -99,18 +215,36 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
     }
 
     // AVIF: image crate fails on some variants (e.g. tachimanga output); fall back to ffprobe
-    if path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase() == "avif")
-        .unwrap_or(false)
-    {
+    let is_avif = if let Ok(format) = crate::image_detection::detect_format_from_bytes(path) {
+        format == crate::image_detection::DetectedFormat::AVIF
+    } else {
+        false
+    };
+
+    if is_avif {
+        if let Some(ext) = path.extension() {
+            let ext_str = ext.to_string_lossy().to_lowercase();
+            if ext_str != "avif" {
+                log_eprintln!(
+                    "⚠️  [Smart Fix] Extension mismatch: '{}' (disguised as .{}) -> actually AVIF, will process as actual format",
+                    path.display(),
+                    ext_str
+                );
+            }
+        }
         return analyze_avif_image(path, file_size);
     }
 
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .map_err(|e| ImgQualityError::ImageReadError(format!("Failed to open file: {}", e)))?
         .with_guessed_format()
         .map_err(|e| ImgQualityError::ImageReadError(format!("Failed to guess format: {}", e)))?;
+    {
+        use image::Limits;
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(2 * 1024 * 1024 * 1024);
+        reader.limits(limits);
+    }
 
     let format = reader.format().ok_or_else(|| {
         ImgQualityError::UnsupportedFormat(format!(
@@ -126,6 +260,12 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
 
     if let Some(ext) = path.extension() {
         let ext_str = ext.to_string_lossy().to_lowercase();
+        
+        // Fast-path: If it's a JPEG, skip decode() entirely.
+        if format == ImageFormat::Jpeg {
+            return analyze_jpeg_fast_path(path, file_size);
+        }
+
         let (is_valid, suggested) = match format {
             ImageFormat::Jpeg => (["jpg", "jpeg", "jpe"].contains(&ext_str.as_str()), "jpg"),
             ImageFormat::Png => (ext_str == "png", "png"),
@@ -140,7 +280,7 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
             extension_mismatch = true;
             real_extension_suggestion = suggested.to_string();
 
-            eprintln!(
+            log_eprintln!(
                  "⚠️  [Smart Fix] Extension mismatch: '{}' (disguised as .{}) -> actually {}, will process as actual format",
                  path.display(),
                  ext_str,
@@ -212,7 +352,14 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
     // Extract HDR metadata using ffprobe
     let hdr_info = extract_hdr_info(path);
 
+    let precision = if let Ok(detection) = detect_image(path) {
+        detection.precision
+    } else {
+        PrecisionMetadata::default()
+    };
+
     Ok(ImageAnalysis {
+        cache_version: 1,
         file_path: path.display().to_string(),
         format: format_str,
         width,
@@ -232,13 +379,38 @@ pub fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
         ssim,
         metadata,
         hdr_info,
+        precision,
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
+        analysis_error: None,
     })
 }
 
+impl ImageAnalysis {
+    /// Returns a human-readable quality summary label (e.g. "Q=95 Excellence", "Lossless").
+    pub fn quality_summary(&self) -> String {
+        if let Some(ref jpeg) = self.jpeg_analysis {
+            format!("Q={} {}", jpeg.estimated_quality, jpeg.quality_description)
+        } else if let Some(ref heic) = self.heic_analysis {
+            if heic.is_lossless {
+                "Lossless".to_string()
+            } else {
+                format!("{} {}", heic.codec, if heic.bit_depth > 8 { "HDR" } else { "SD" })
+            }
+        } else if self.is_lossless {
+            "Lossless".to_string()
+        } else {
+            "Lossy".to_string()
+        }
+    }
+}
+
 fn analyze_heic_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
-    let (width, height, has_alpha, color_depth, is_lossless, codec, features, heic_analysis_opt) =
-        match analyze_heic_file(path) {
+    debug!("analyze_heic_image called for {}", path.display());
+    let (width, height, has_alpha, color_depth, is_lossless, codec, features, heic_analysis_opt, analysis_error) =
+        match analyze_heic_file_v4(path) {
             Ok((img, heic_analysis)) => {
+                debug!("analyze_heic_file_v4 OK, is_lossless={}", heic_analysis.is_lossless);
                 // Skip HEIC files with HDR or Dolby Vision
                 if heic_analysis.is_hdr || heic_analysis.is_dolby_vision {
                     let reason = if heic_analysis.is_dolby_vision {
@@ -251,12 +423,11 @@ fn analyze_heic_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
 
                 let (w, h) = img.dimensions();
                 let feats = calculate_image_features(&img, file_size);
-                let is_lossless = crate::image_detection::detect_compression(
-                    &crate::image_detection::DetectedFormat::HEIC,
-                    path,
-                )
-                .map(|c| c == crate::image_detection::CompressionType::Lossless)
-                .unwrap_or_else(|_| pixel_fallback_lossless(path));
+                
+                // Deep analysis succeeded — use its is_lossless result (most thorough analysis)
+                // This is the "most in-depth analysis measure" when there's no ambiguity
+                let is_lossless = heic_analysis.is_lossless;
+                
                 (
                     w,
                     h,
@@ -266,22 +437,34 @@ fn analyze_heic_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
                     heic_analysis.codec.clone(),
                     feats,
                     Some(heic_analysis),
+                    None,
                 )
             }
             Err(e) => {
-                eprintln!(
-                    "⚠️ Deep HEIC analysis failed (skipping to basic info): {}",
-                    e
+                let error_msg = format!("{}", e);
+                log_eprintln!(
+                    "⚠️ Deep HEIC analysis failed (falling back to detect_compression): {}",
+                    error_msg
                 );
+                
+                // Deep analysis failed — fallback to detect_compression (less thorough but still useful)
+                let is_lossless_fallback = crate::image_detection::detect_compression(
+                    &crate::image_detection::DetectedFormat::HEIC,
+                    path,
+                )
+                .map(|c| c == crate::image_detection::CompressionType::Lossless)
+                .unwrap_or_else(|_| pixel_fallback_lossless(path));
+                
                 (
                     0,
                     0,
                     false,
                     8,
-                    false,
+                    is_lossless_fallback,
                     "unknown".to_string(),
                     ImageFeatures::default(),
                     None,
+                    Some(error_msg),
                 )
             }
         };
@@ -309,6 +492,7 @@ fn analyze_heic_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
     };
 
     Ok(ImageAnalysis {
+        cache_version: 1,
         file_path: path.display().to_string(),
         format: "HEIC".to_string(),
         width,
@@ -328,6 +512,73 @@ fn analyze_heic_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
         ssim: None,
         metadata,
         hdr_info,
+        precision: if let Ok(d) = detect_image(path) { d.precision } else { PrecisionMetadata::default() },
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
+        analysis_error,
+    })
+}
+
+/// Specialized fast path for JPEG files to avoid expensive pixel decoding.
+/// JPEG->JXL transcoding only needs quantization tables, not raw pixels.
+fn analyze_jpeg_fast_path(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
+    let jpeg_analysis = analyze_jpeg_file(path).ok();
+    
+    // Use fast metadata parsing to get dimensions without decoding pixels
+    let (width, height) = if let Ok(reader) = image::ImageReader::open(path) {
+        if let Ok(dim) = reader.into_dimensions() {
+            dim
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let metadata = extract_metadata(path).unwrap_or_default();
+    let jxl_indicator = generate_jxl_indicator(&ImageFormat::Jpeg, false, &jpeg_analysis, path);
+
+    let (psnr, ssim) = if let Some(ref jpeg) = jpeg_analysis {
+        (
+            Some(estimate_psnr_from_quality(jpeg.estimated_quality)),
+            Some(estimate_ssim_from_quality(jpeg.estimated_quality))
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(ImageAnalysis {
+        cache_version: 1,
+        file_path: path.display().to_string(),
+        format: "JPEG".to_string(),
+        width,
+        height,
+        file_size,
+        color_depth: 8,
+        color_space: "sRGB".to_string(),
+        has_alpha: false,
+        is_animated: false,
+        duration_secs: None,
+        is_lossless: false,
+        jpeg_analysis,
+        heic_analysis: None,
+        features: ImageFeatures {
+            entropy: 0.0, // Skipped for performance
+            compression_ratio: 0.0,
+        },
+        jxl_indicator,
+        psnr,
+        ssim,
+        metadata,
+        hdr_info: extract_hdr_info(path),
+        precision: PrecisionMetadata {
+            bit_depth: Some(8),
+            is_lossless_deterministic: false,
+            ..Default::default()
+        },
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
+        analysis_error: None,
     })
 }
 
@@ -390,12 +641,26 @@ fn generate_jxl_indicator(
                 }
             }
         }
-        ImageFormat::Avif => JxlIndicator {
-            should_convert: false,
-            reason: "AVIF is already a modern efficient format; no conversion needed".to_string(),
-            command: String::new(),
-            benefit: String::new(),
-        },
+        ImageFormat::Avif => {
+            if is_lossless {
+                JxlIndicator {
+                    should_convert: true,
+                    reason: "Lossless AVIF; recommend converting to JXL".to_string(),
+                    command: format!(
+                        "cjxl '{}' '{}' -d 0.0 --modular=1 -e 9",
+                        file_path, output_path
+                    ),
+                    benefit: "JXL modular mode is typically more efficient than AVIF lossless".to_string(),
+                }
+            } else {
+                JxlIndicator {
+                    should_convert: false,
+                    reason: "AVIF is already a modern efficient format; no conversion needed".to_string(),
+                    command: String::new(),
+                    benefit: String::new(),
+                }
+            }
+        }
         _ => JxlIndicator {
             should_convert: false,
             reason: "Unsupported format or no conversion needed".to_string(),
@@ -500,7 +765,6 @@ fn format_to_string(format: &ImageFormat) -> String {
         ImageFormat::Hdr => "HDR".to_string(),
         ImageFormat::Farbfeld => "Farbfeld".to_string(),
         ImageFormat::OpenExr => "OpenEXR".to_string(),
-        ImageFormat::Dds => "DDS".to_string(),
         ImageFormat::Qoi => "QOI".to_string(),
         _ => format!("{:?}", format),
     }
@@ -545,20 +809,155 @@ fn is_animated_format(path: &Path, format: &ImageFormat) -> Result<bool> {
     match format {
         ImageFormat::Gif => Ok(check_gif_animation(path)?),
         ImageFormat::WebP => Ok(check_webp_animation(path)?),
+        ImageFormat::Png => Ok(check_png_animation(path)?),
         _ => Ok(false),
     }
+}
+
+fn check_png_animation(path: &Path) -> Result<bool> {
+    let bytes = std::fs::read(path)?;
+    
+    // Stage 1: Structural Walk (Official Spec)
+    let (structural_is_animated, structural_count) = crate::image_detection::parse_apng_frames(&bytes);
+    if structural_is_animated && structural_count > 1 {
+        return Ok(true);
+    }
+
+    // Stage 2: Feature Scan (Loose Bitstream Search)
+    // Scan for acTL [61 63 54 4C] or fcTL [66 63 54 4C] markers
+    let has_actl = bytes.windows(4).any(|w| w == b"acTL");
+    let has_fctl = bytes.windows(4).any(|w| w == b"fcTL");
+
+    if (has_actl || has_fctl) && !structural_is_animated {
+        // [Disagreement] Deep Internal Validation
+        if deep_research_png_animation(&bytes) {
+             log_eprintln!("🎞️  [Deep Research: APNG] Structural walk failed but internal byte-research confirmed fcTL markers: {}", path.display());
+             return Ok(true);
+        }
+
+        // Final tie-breaker for ambiguous cases
+        if let Some(duration) = get_animation_duration(path) {
+            if duration > 0.0 {
+                 log_eprintln!("🎞️  [Joint Audit: APNG] Structural walk failed but bitstream hints and duration confirm animation: {}", path.display());
+                 return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn check_gif_animation(path: &Path) -> Result<bool> {
     crate::common_utils::validate_file_size_limit(path, 512 * 1024 * 1024)
         .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
     let bytes = std::fs::read(path)?;
-    Ok(crate::image_formats::gif::is_animated_from_bytes(&bytes))
+    
+    // Stage 1: Structural Count (spec-compliant chunk walking)
+    let structural_count = crate::image_formats::gif::count_frames_from_bytes(&bytes);
+    if structural_count > 1 {
+        return Ok(true);
+    }
+
+    // Stage 2: Feature Scan (Signal B)
+    // Look for GCE markers [0x21, 0xF9, 0x04] globally
+    let gce_marker = &[0x21, 0xF9, 0x04];
+    let gce_hints = bytes.windows(3).filter(|w| *w == gce_marker).count() as u32;
+
+    if gce_hints > structural_count {
+        // [Disagreement] Internal Deep Research
+        if deep_research_gif_animation(&bytes, gce_hints) {
+             log_eprintln!("🎞️  [Deep Research: GIF] Structural scan saw {} frames, but internal byte-research confirmed {} valid GCE markers: {}", structural_count, gce_hints, path.display());
+             return Ok(true);
+        }
+
+        // Final Tie-breaker: if byte-scan and structural-scan disagree on frame count,
+        // check external duration to settle the dispute.
+        if let Some(duration) = try_ffprobe_json(path) {
+            if duration > 0.0 {
+                log_eprintln!("🎞️  [Joint Audit: GIF] Structural scan missed animation ({} frames), but GCE hints ({}) and duration confirm it: {}", structural_count, gce_hints, path.display());
+                return Ok(true);
+            }
+        }
+    }
+    
+    Ok(structural_count > 1)
 }
 
 fn check_webp_animation(path: &Path) -> Result<bool> {
     let bytes = std::fs::read(path)?;
-    Ok(crate::image_formats::webp::is_animated_from_bytes(&bytes))
+    
+    // Stage 1: RIFF-structural frame counting
+    let structural_count = crate::image_formats::webp::count_frames_from_bytes(&bytes);
+    if structural_count > 1 {
+        return Ok(true);
+    }
+
+    // Stage 2: Feature Scanning
+    // Look for global 'ANIM' or 'ANMF' chunks that might have been skipped in structural walk
+    let has_anim = bytes.windows(4).any(|w| w == b"ANIM");
+    let has_anmf = bytes.windows(4).any(|w| w == b"ANMF");
+
+    if (has_anim || has_anmf) && structural_count <= 1 {
+        // [Disagreement] Internal Deep Research
+        // Count consistent animation frame chunks (ANMF for WebP Extended)
+        let mut confirmed_frames = 0;
+        let mut p = 0;
+        while p + 8 < bytes.len() {
+            if &bytes[p..p+4] == b"ANMF" {
+                confirmed_frames += 1;
+            }
+            p += 1;
+        }
+
+        if confirmed_frames > 1 {
+             log_eprintln!("🎞️  [Deep Research: WebP] Structural scan missed frames, but internal byte-research confirmed {} ANMF chunks: {}", confirmed_frames, path.display());
+             return Ok(true);
+        }
+
+        // Final fallback tie-breaker
+        if let Some(duration) = get_animation_duration(path) {
+            if duration > 0.01 {
+                log_eprintln!("🎞️  [Joint Audit: WebP] Byte markers found but structural walk failed; duration confirmed animation: {}", path.display());
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(structural_count > 1)
+}
+
+/// Internal Deep Research: GIF
+/// Validates if GCE markers are consistent with GIF block structure.
+fn deep_research_gif_animation(bytes: &[u8], gce_hints: u32) -> bool {
+    if gce_hints <= 1 { return false; }
+    
+    // Look for GCE patterns and verify if they are followed by valid block terminators
+    // GCE = [21 F9 04 ... 00]
+    let mut confirmed = 0;
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if bytes[i..i+3] == [0x21, 0xF9, 0x04] && bytes[i+7] == 0x00 {
+            confirmed += 1;
+        }
+        i += 1;
+    }
+    
+    confirmed > 1
+}
+
+/// Internal Deep Research: APNG
+/// Validates if fcTL/acTL markers are consistent.
+fn deep_research_png_animation(bytes: &[u8]) -> bool {
+    // APNG uses fcTL (Frame Control Chunk)
+    let mut confirmed_fctl = 0;
+    let mut i = 8; // skip signature
+    while i + 8 < bytes.len() {
+        if &bytes[i+4..i+8] == b"fcTL" {
+            confirmed_fctl += 1;
+        }
+        i += 1;
+    }
+    confirmed_fctl > 0 // Even 1 fcTL usually means it's an APNG (the first frame might have it)
 }
 
 /// Public entry for retrying animation duration (e.g. from main when analysis.duration_secs is None).
@@ -610,15 +1009,8 @@ fn get_animation_duration(path: &Path) -> Option<f32> {
         if ext.to_str().unwrap_or("").to_lowercase() == "gif" {
             if let Some(frame_count) = try_get_frame_count(path) {
                 if frame_count <= 1 {
-                    eprintln!("🔍 Detected static GIF (1 frame): {}", path.display());
+                    log_eprintln!("🔍 Detected static GIF (1 frame): {}", path.display());
                     return Some(0.0);
-                } else {
-                    let estimated_duration = frame_count as f32 / 10.0;
-                    eprintln!(
-                        "📊 Estimated duration from frame count: {:.2}s ({} frames)",
-                        estimated_duration, frame_count
-                    );
-                    return Some(estimated_duration);
                 }
             }
         }
@@ -632,7 +1024,7 @@ fn try_jxl_via_apng(path: &Path) -> Option<f32> {
     
     // Check if djxl is available
     if which::which("djxl").is_err() {
-        eprintln!("⚠️  djxl not found; cannot process animated JXL");
+        log_eprintln!("⚠️  djxl not found; cannot process animated JXL");
         return None;
     }
     
@@ -651,11 +1043,11 @@ fn try_jxl_via_apng(path: &Path) -> Option<f32> {
         .ok()?;
     
     if !djxl_result.status.success() || !temp_apng_path.exists() {
-        eprintln!("⚠️  djxl conversion failed for JXL");
+        log_eprintln!("⚠️  djxl conversion failed for JXL");
         return None;
     }
     
-    eprintln!("🔧 JXL detected, converted to temporary APNG for duration detection");
+    log_eprintln!("🔧 JXL detected, converted to temporary APNG for duration detection");
     
     // APNG doesn't have duration in format metadata, we need to calculate from frames and fps
     // Use ffprobe with -count_frames to get nb_read_frames
@@ -686,17 +1078,15 @@ fn try_jxl_via_apng(path: &Path) -> Option<f32> {
                     .unwrap_or("0/1");
                 
                 // Parse frame rate (format: "num/den")
-                let fps = if let Some((num, den)) = r_frame_rate.split_once('/') {
-                    let num: f32 = num.parse().unwrap_or(0.0);
-                    let den: f32 = den.parse().unwrap_or(1.0);
-                    if den > 0.0 { num / den } else { 0.0 }
+                let fps = if let Ok(rate) = crate::ffprobe::parse_frame_rate(r_frame_rate) {
+                    rate as f32
                 } else {
                     0.0
                 };
                 
                 if nb_frames > 0 && fps > 0.0 {
                     let duration = nb_frames as f32 / fps;
-                    eprintln!("📊 JXL animation: {} frames @ {:.2} fps = {:.2}s", 
+                    log_eprintln!("📊 JXL animation: {} frames @ {:.2} fps = {:.2}s", 
                         nb_frames, fps, duration);
                     return Some(duration);
                 }
@@ -766,9 +1156,14 @@ fn try_ffprobe_default(path: &Path) -> Option<f32> {
 
 /// Returns (duration_secs, frame_count) from ImageMagick `identify -format "%T"`.
 /// Works for any format ImageMagick can read and that has per-frame delay (e.g. GIF, WebP, AVIF, JXL, APNG).
-/// Use as fallback when ffprobe has no stream/format duration. Does not log.
+/// Use as fallback when ffprobe has no stream/format duration. Emits a warning log when used.
 pub fn get_animation_duration_and_frames_imagemagick(path: &Path) -> Option<(f64, u64)> {
     use std::process::Command;
+
+    log_eprintln!(
+        "⚠️  [Duration Fallback] Using ImageMagick identify for animation duration: {}",
+        path.display()
+    );
 
     let safe_path = crate::safe_path_arg(path);
     let output = Command::new("magick")
@@ -781,9 +1176,26 @@ pub fn get_animation_duration_and_frames_imagemagick(path: &Path) -> Option<(f64
                 .arg(safe_path.as_ref())
                 .output()
         })
-        .ok()?;
+        .ok();
+
+    let output = match output {
+        Some(output) => output,
+        None => {
+            log_eprintln!(
+                "⚠️  [Duration Fallback] Failed to spawn ImageMagick identify for {}",
+                path.display()
+            );
+            return None;
+        }
+    };
 
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log_eprintln!(
+            "⚠️  [Duration Fallback] ImageMagick identify failed for {}: {}",
+            path.display(),
+            stderr.trim()
+        );
         return None;
     }
 
@@ -799,10 +1211,20 @@ pub fn get_animation_duration_and_frames_imagemagick(path: &Path) -> Option<(f64
     }
 
     if frame_count == 0 {
+        log_eprintln!(
+            "⚠️  [Duration Fallback] ImageMagick identify returned 0 frames for {}",
+            path.display()
+        );
         return None;
     }
 
     let duration_secs = total_cs as f64 / 100.0;
+    log_eprintln!(
+        "📊  [Duration Fallback] ImageMagick animation detected: {} frames, {:.2}s ({})",
+        frame_count,
+        duration_secs,
+        path.display()
+    );
     Some((duration_secs, frame_count as u64))
 }
 
@@ -860,10 +1282,9 @@ fn detect_lossless(format: &ImageFormat, path: &Path) -> Result<bool> {
             let compression = detect_compression(&detected_format, path)?;
             Ok(compression == CompressionType::Lossless)
         }
-        // GIF uses palette quantization — inherently lossy like pngquant.
-        // Returning false routes static GIF to the lossy JXL path (d=1.0) in main.rs.
-        // Animated GIF still goes through the is_animated branch regardless of this value.
-        ImageFormat::Gif => Ok(false),
+        // GIF uses palette quantization — inherently lossless for its own 256-color space.
+        // Returning true preserves the palette exactly in JXL/AVIF lossless modes.
+        ImageFormat::Gif => Ok(true),
         ImageFormat::Tiff => {
             let compression = detect_compression(&DetectedFormat::TIFF, path)?;
             Ok(compression == CompressionType::Lossless)
@@ -883,7 +1304,6 @@ fn detect_lossless(format: &ImageFormat, path: &Path) -> Result<bool> {
         | ImageFormat::Hdr
         | ImageFormat::Farbfeld
         | ImageFormat::OpenExr
-        | ImageFormat::Dds
         | ImageFormat::Qoi => Ok(true),
         // Any unknown future format: be conservative — don't assume lossless.
         _ => Ok(false),
@@ -896,22 +1316,38 @@ fn check_webp_lossless(path: &Path) -> Result<bool> {
 }
 
 /// Pixel-level fallback for is_lossless when format-level detection returns Err or is unavailable.
-/// Decodes the image and uses image_quality_detector routing heuristic (compression_potential, content_type).
-/// Returns false if decode fails (e.g. HEIC/AVIF/JXL without in-process decoder).
-#[allow(deprecated)]
+/// Decodes the image and logs classification metrics as a diagnostic warning.
+/// Does **not** attempt routing decisions anymore; returns false conservatively when used.
 fn pixel_fallback_lossless(path: &Path) -> bool {
-    crate::image_quality_detector::analyze_image_quality_from_path(path)
-        .map(|a| a.routing_decision.use_lossless)
-        .unwrap_or(false)
+    log_eprintln!(
+        "⚠️  [Lossless Fallback] Format-level detection failed; using pixel-level heuristic for {}",
+        path.display()
+    );
+
+    match crate::image_quality_detector::analyze_image_quality_from_path(path) {
+        Some(analysis) => {
+            log_eprintln!(
+                "   📊 Fallback analysis: content_type={} complexity={:.3} edge_density={:.3} color_diversity={:.3}",
+                analysis.content_type.name,
+                analysis.complexity,
+                analysis.edge_density,
+                analysis.color_diversity,
+            );
+            // 保守策略：不再根据旧 RoutingDecision 决定是否视为无损，统一视为有损
+            false
+        }
+        None => {
+            log_eprintln!(
+                "⚠️  [Lossless Fallback] Pixel-level analysis failed for {}; treating as lossy",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 fn is_jxl_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension() {
-        if ext.to_str().unwrap_or("").to_lowercase() == "jxl" {
-            return true;
-        }
-    }
-
+    // Rely strictly on magic bytes to avoid extension mismatch false positives
     if let Ok(bytes) = std::fs::read(path) {
         if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
             return true;
@@ -946,8 +1382,8 @@ fn analyze_jxl_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
         if let Ok(probe) = crate::probe_video(path) {
             (probe.width, probe.height, false, 8)
         } else {
-            eprintln!("⚠️  Cannot get JXL file dimensions: both jxlinfo and ffprobe unavailable");
-            eprintln!("   💡 Suggestion: install jxlinfo: brew install jpeg-xl");
+            log_eprintln!("⚠️  Cannot get JXL file dimensions: both jxlinfo and ffprobe unavailable");
+            log_eprintln!("   💡 Suggestion: install jxlinfo: brew install jpeg-xl");
             (0, 0, false, 8)
         }
     };
@@ -974,6 +1410,7 @@ fn analyze_jxl_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
     };
 
     Ok(ImageAnalysis {
+        cache_version: 1,
         file_path: path.display().to_string(),
         format: "JXL".to_string(),
         width,
@@ -1001,6 +1438,10 @@ fn analyze_jxl_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
         ssim: None,
         metadata,
         hdr_info,
+        precision: if let Ok(d) = detect_image(path) { d.precision } else { PrecisionMetadata::default() },
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
+        analysis_error: None,
     })
 }
 
@@ -1022,7 +1463,7 @@ fn analyze_avif_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
             8
         };
         (probe.width, probe.height, alpha, depth)
-    } else if let Ok(img) = image::open(path) {
+    } else if let Ok(img) = crate::image_detection::open_image_with_limits(path) {
         let (w, h) = img.dimensions();
         (w, h, has_alpha_channel(&img), detect_color_depth(&img))
     } else {
@@ -1048,6 +1489,7 @@ fn analyze_avif_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
 
     let metadata = extract_metadata(path).unwrap_or_default();
     Ok(ImageAnalysis {
+        cache_version: 1,
         file_path: path.display().to_string(),
         format: "AVIF".to_string(),
         width,
@@ -1075,6 +1517,10 @@ fn analyze_avif_image(path: &Path, file_size: u64) -> Result<ImageAnalysis> {
         ssim: None,
         metadata,
         hdr_info,
+        precision: if let Ok(d) = detect_image(path) { d.precision } else { PrecisionMetadata::default() },
+        history: crate::common_utils::get_current_history(),
+        perception: Default::default(),
+        analysis_error: None,
     })
 }
 
@@ -1143,7 +1589,7 @@ fn extract_hdr_info(path: &Path) -> Option<ColorInfo> {
     // Only return HDR info if it's actually HDR or has meaningful metadata
     if color_info.is_hdr()
         || color_info.bit_depth.is_some_and(|d| d > 8)
-        || color_info.color_primaries.as_deref() == Some("bt2020")
+        || matches!(color_info.color_primaries.as_deref(), Some("bt2020"))
     {
         Some(color_info)
     } else {

@@ -17,9 +17,9 @@
 //! All size checks use `>=` for this; do not change to `>`.
 //!
 //! ## allow_size_tolerance (default true)
-//! When true: "oversized" threshold is `output size increase < 1MB` (accept). Video path may treat
+//! When true: "oversized" threshold is `output size increase < 1_048_576 bytes` (accept). Video path may treat
 //! `video_compression_ratio < 1.01` as acceptable when require_compression is checked.
-//! Does **not** mean "accept up to 1MB larger as success" for compress goal — compress still requires output < input.
+//! Does **not** mean "accept up to 1_048_576 bytes larger as success" for compress goal — compress still requires output < input.
 
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
@@ -28,7 +28,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use crate::modern_ui::{colors, symbols};
 use std::sync::{LazyLock, Mutex};
+use rand::RngExt;
 
 static PROCESSED_FILES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -136,6 +138,10 @@ pub struct ConversionResult {
 }
 
 impl ConversionResult {
+    pub fn is_jpeg_transcode(&self) -> bool {
+        self.message.contains("JPEG transcoding") || self.message.contains("JPEG lossless")
+    }
+
     pub fn skipped_duplicate(input: &Path) -> Self {
         Self {
             success: true,
@@ -180,11 +186,8 @@ impl ConversionResult {
     }
 
     pub fn skipped_size_increase(input: &Path, input_size: u64, output_size: u64) -> Self {
-        let increase_pct = if input_size == 0 {
-            0.0
-        } else {
-            (output_size as f64 / input_size as f64 - 1.0) * 100.0
-        };
+        let diff_bytes = output_size as i64 - input_size as i64;
+        let size_diff = crate::modern_ui::format_size_diff(diff_bytes);
         Self {
             success: true,
             input_path: input.display().to_string(),
@@ -192,7 +195,7 @@ impl ConversionResult {
             input_size,
             output_size: None,
             size_reduction: None,
-            message: format!("Skipped: Output would be larger (+{:.1}%)", increase_pct),
+            message: format!("Skipped: Output would be larger ({})", size_diff),
             skipped: true,
             skip_reason: Some("size_increase".to_string()),
         }
@@ -223,6 +226,7 @@ impl ConversionResult {
         output_size: u64,
         format_name: &str,
         extra_info: Option<&str>,
+        quality_label: Option<&str>,
     ) -> Self {
         let reduction = if input_size == 0 {
             0.0
@@ -231,29 +235,32 @@ impl ConversionResult {
         };
         let reduction_pct = reduction * 100.0;
 
-        let message = if reduction >= 0.0 {
-            match extra_info {
-                Some(info) => format!(
-                    "{} ({}): size reduced {:.1}%",
-                    format_name, info, reduction_pct
-                ),
-                None => format!(
-                    "{} conversion successful: size reduced {:.1}%",
-                    format_name, reduction_pct
-                ),
+        // Build size-change suffix: "-14.5%" (saved) or "+2.1MB" (grew) with ANSI colors
+        let size_tag = if reduction >= 0.0 {
+            format!("\x1b[1;32m-{:.1}%\x1b[0m", reduction_pct)
+        } else {
+            let diff_bytes = output_size as i64 - input_size as i64;
+            let size_diff = crate::modern_ui::format_size_diff(diff_bytes);
+            format!("\x1b[1;33m{}\x1b[0m", size_diff)
+        };
+
+        // Message body (no \u2705 here — caller (log_eprintln!) already emits it).
+        // Format: "「Quality」 ✅ <FormatName> transcoding: -14.5%"
+        let core_msg = match extra_info {
+            Some(info) => format!("{} transcoding ({}): {}", format_name, info, size_tag),
+            None       => format!("{} transcoding: {}",          format_name,          size_tag),
+        };
+        
+        let message = if let Some(q) = quality_label {
+            if q.is_empty() {
+                format!("✅ {}", core_msg)
+            } else {
+                format!("✅ {} | {}", q, core_msg)
             }
         } else {
-            match extra_info {
-                Some(info) => format!(
-                    "{} ({}): size increased {:.1}%",
-                    format_name, info, -reduction_pct
-                ),
-                None => format!(
-                    "{} conversion successful: size increased {:.1}%",
-                    format_name, -reduction_pct
-                ),
-            }
+            format!("✅ {}", core_msg)
         };
+        
 
         Self {
             success: true,
@@ -286,6 +293,7 @@ pub struct ConvertOptions {
     pub verbose: bool,
     pub child_threads: usize,
     pub input_format: Option<String>,
+    pub quality_label: Option<String>,
 }
 
 impl Default for ConvertOptions {
@@ -306,6 +314,7 @@ impl Default for ConvertOptions {
             verbose: false,
             child_threads: 0,
             input_format: None,
+            quality_label: None,
         }
     }
 }
@@ -430,7 +439,9 @@ pub fn format_size_change(input_size: u64, output_size: u64) -> String {
     if reduction >= 0.0 {
         format!("size reduced {:.1}%", reduction_pct)
     } else {
-        format!("size increased {:.1}%", -reduction_pct)
+        let diff_bytes = output_size as i64 - input_size as i64;
+        let size_diff = crate::modern_ui::format_size_diff(diff_bytes);
+        format!("size increased {}", size_diff)
     }
 }
 
@@ -494,6 +505,7 @@ pub fn finalize_conversion(
         output_size,
         format_name,
         extra_info,
+        options.quality_label.as_deref(),
     ))
 }
 
@@ -549,7 +561,20 @@ pub fn temp_path_for_output(output: &Path) -> PathBuf {
         .map(|e| e.to_string_lossy())
         .unwrap_or_default();
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!("{}.tmp.{}", stem, ext))
+    
+    // Add unique random string for security (prevents collision with user files)
+    let random_id: String = (0..8)
+        .map(|_| {
+            let idx = rand::rng().random_range(0..62);
+            match idx {
+                0..=25 => (b'a' + idx) as char,
+                26..=51 => (b'A' + (idx - 26)) as char,
+                _ => (b'0' + (idx - 52)) as char,
+            }
+        })
+        .collect();
+
+    parent.join(format!("{}.tmp.{}.{}", stem, random_id, ext))
 }
 
 /// Commits a temp file to the final output path. Reduces TOCTOU window to the instant before rename.
@@ -642,15 +667,14 @@ pub fn get_input_dimensions(input: &Path) -> Result<(u32, u32), String> {
 /// Check if output exceeds size tolerance and clean up if so.
 ///
 /// **Two independent but coordinated flags:**
-/// - `allow_size_tolerance` (KB-level): when true, allows size increase < 1MB; when false, requires `output <= input`.
-///   This KB-level tolerance (< 1MB increase = acceptable) is fairer to all file sizes than percentage-based.
-///   Examples: 10KB→1000KB ✅ acceptable, 10KB→1025KB ❌ rejected, 10MB→11MB ❌ rejected
+/// - `allow_size_tolerance`: when true, allows size increase < 1_048_576 bytes; when false, requires `output <= input`.
+///   This absolute byte tolerance is fairer to all file sizes than percentage-based.
 /// - `compress`: when true, **goal is to make output smaller than input**.
-///   **BUT: respects `allow_size_tolerance` when enabled** - if increase < 1MB, still accepts.
-///   Only when increase ≥ 1MB (or tolerance disabled), compress mode rejects the output.
+///   **BUT: respects `allow_size_tolerance` when enabled** - if increase < 1_048_576 bytes, still accepts.
+///   Only when increase ≥ 1_048_576 bytes (or tolerance disabled), compress mode rejects the output.
 ///
 /// **Logic flow:**
-/// 1. Check oversized threshold (tolerance-based): if increase ≥ 1MB → reject
+/// 1. Check oversized threshold (tolerance-based): if increase ≥ 1_048_576 bytes → reject
 /// 2. Check compress goal: if compress=true AND increase ≥ tolerance → reject
 /// 3. Otherwise: accept
 ///
@@ -664,11 +688,12 @@ pub fn check_size_tolerance(
     options: &ConvertOptions,
     format_label: &str,
 ) -> Option<ConversionResult> {
-    // KB-level tolerance: allow size increase < 1MB (1024KB)
-    const TOLERANCE_BYTES: u64 = 1024 * 1024; // 1MB
+    // Tolerance: allow size increase < 1_048_576 bytes (1MB)
+    const TOLERANCE_BYTES: u64 = 1_048_576; // 1MB absolute value
     
     let max_allowed_size = if options.allow_size_tolerance {
-        input_size.saturating_add(TOLERANCE_BYTES - 1) // < 1MB means up to 1MB-1 byte
+        input_size.saturating_add(TOLERANCE_BYTES - 1) // up to 1_048_576 - 1 bytes
+
     } else {
         input_size
     };
@@ -686,34 +711,48 @@ pub fn check_size_tolerance(
         
         // Always log deletion (not just in verbose mode)
         let mode = if options.allow_size_tolerance {
-            "tolerance: KB-level (< 1MB increase)".to_string()
+            "tolerance: absolute (< 1_048_576 bytes increase)".to_string()
         } else {
             "strict mode: no tolerance".to_string()
         };
         
         // Display in KB or MB depending on size
         if size_increase_mb >= 1.0 {
-            eprintln!(
-                "   🗑️  {} output deleted: larger than input by {:.2}MB / {:.1}% ({})",
-                format_label, size_increase_mb, size_increase_pct, mode
+            crate::log_eprintln!(
+                "   {} {} output discarded │ {}ratio: {:.1}%{} │ {}increase: +{:.2}MB{} │ {}",
+                symbols::CROSS,
+                format_label,
+                colors::BOLD, 100.0 + size_increase_pct, colors::RESET,
+                colors::MFB_ORANGE, size_increase_mb, colors::RESET,
+                mode
             );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes (+{:.2}MB)",
-                input_size, output_size, size_increase_mb
+            crate::log_eprintln!(
+                "   {} Size: {} → {} (Δ +{:.2}MB)",
+                symbols::CHART,
+                format!("{}{}{} bytes", colors::DIM, input_size, colors::RESET),
+                format!("{}{}{} bytes", colors::MFB_RED, output_size, colors::RESET),
+                size_increase_mb
             );
         } else {
-            eprintln!(
-                "   🗑️  {} output deleted: larger than input by {:.1}KB / {:.1}% ({})",
-                format_label, size_increase_kb, size_increase_pct, mode
+            crate::log_eprintln!(
+                "   {} {} output discarded │ {}ratio: {:.1}%{} │ {}increase: +{:.1}KB{} │ {}",
+                symbols::CROSS,
+                format_label,
+                colors::BOLD, 100.0 + size_increase_pct, colors::RESET,
+                colors::MFB_ORANGE, size_increase_kb, colors::RESET,
+                mode
             );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes (+{:.1}KB)",
-                input_size, output_size, size_increase_kb
+            crate::log_eprintln!(
+                "   {} Size: {} → {} (Δ +{:.1}KB)",
+                symbols::CHART,
+                format!("{}{}{} bytes", colors::DIM, input_size, colors::RESET),
+                format!("{}{}{} bytes", colors::MFB_RED, output_size, colors::RESET),
+                size_increase_kb
             );
         }
         
         if let Err(e) = fs::remove_file(output) {
-            eprintln!("   ⚠️  Failed to remove oversized output: {}", e);
+            crate::log_eprintln!("   {} Cleanup failed: {}", symbols::WARNING, e);
         }
         
         // Copy original to output directory
@@ -724,7 +763,7 @@ pub fn check_size_tolerance(
             false,
         ) {
             Ok(Some(dest)) => {
-                eprintln!("   📋 Original copied to: {}", dest.display());
+                crate::log_eprintln!("   {} Original preserved: {}", symbols::SHIELD, format!("{}{}{}", colors::DIM, dest.display(), colors::RESET));
             }
             Ok(None) => {
                 // No output_dir specified, nothing to copy
@@ -747,7 +786,7 @@ pub fn check_size_tolerance(
     if options.compress && output_size >= input_size {
         let size_increase_bytes = output_size.saturating_sub(input_size);
         
-        // If tolerance is enabled and increase is within tolerance (< 1MB), accept it
+        // If tolerance is enabled and increase is within tolerance (< 1_048_576 bytes), accept it
         if options.allow_size_tolerance && size_increase_bytes < TOLERANCE_BYTES {
             // Within tolerance, accept the output
             return None;
@@ -763,38 +802,52 @@ pub fn check_size_tolerance(
         };
         
         if change_pct.abs() < 0.01 {
-            eprintln!(
-                "   🗑️  {} output deleted: size unchanged (compression goal not achieved)",
-                format_label
+            crate::log_eprintln!(
+                "   🗑️  {} output deleted: {}",
+                format_label,
+                "\x1b[1;33msize unchanged (compression goal not achieved)\x1b[0m"
             );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes",
-                input_size, output_size
+            crate::log_eprintln!(
+                "   📊 Size: {} → {} bytes",
+                format!("\x1b[2m{}\x1b[0m", input_size),
+                format!("\x1b[2m{}\x1b[0m", output_size)
             );
         } else if size_change_mb >= 1.0 {
-            eprintln!(
-                "   🗑️  {} output deleted: size increased by {:.2}MB / {:.1}% (compression goal not achieved)",
-                format_label, size_change_mb, change_pct
+            crate::log_eprintln!(
+                "   {} {} output discarded │ {}ratio: {:.1}%{} │ {}increase: +{:.2}MB{}",
+                symbols::CROSS,
+                format_label,
+                colors::BOLD, change_pct + 100.0, colors::RESET,
+                colors::MFB_ORANGE, size_change_mb, colors::RESET
             );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes (+{:.2}MB)",
-                input_size, output_size, size_change_mb
+            crate::log_eprintln!(
+                "   {} Size: {} → {} (Δ +{:.2}MB)",
+                symbols::CHART,
+                format!("{}{}{} bytes", colors::DIM, input_size, colors::RESET),
+                format!("{}{}{} bytes", colors::MFB_RED, output_size, colors::RESET),
+                size_change_mb
             );
         } else {
-            eprintln!(
-                "   🗑️  {} output deleted: size increased by {:.1}KB / {:.1}% (compression goal not achieved)",
-                format_label, size_change_kb, change_pct
+            crate::log_eprintln!(
+                "   {} {} output discarded │ {}ratio: {:.1}%{} │ {}increase: +{:.1}KB{}",
+                symbols::CROSS,
+                format_label,
+                colors::BOLD, change_pct + 100.0, colors::RESET,
+                colors::MFB_ORANGE, size_change_kb, colors::RESET
             );
-            eprintln!(
-                "   📊 Size comparison: {} → {} bytes (+{:.1}KB)",
-                input_size, output_size, size_change_kb
+            crate::log_eprintln!(
+                "   {} Size: {} → {} (Δ +{:.1}KB)",
+                symbols::CHART,
+                format!("{}{}{} bytes", colors::DIM, input_size, colors::RESET),
+                format!("{}{}{} bytes", colors::MFB_RED, output_size, colors::RESET),
+                size_change_kb
             );
         }
-        
+
         if let Err(e) = fs::remove_file(output) {
-            eprintln!("   ⚠️  Failed to remove output: {}", e);
+            crate::log_upstream_error!("File cleanup", "Failed to remove output file: {}", e);
         }
-        
+
         // Copy original to output directory
         match crate::copy_on_skip_or_fail(
             input,
@@ -803,13 +856,13 @@ pub fn check_size_tolerance(
             false,
         ) {
             Ok(Some(dest)) => {
-                eprintln!("   📋 Original copied to: {}", dest.display());
+                crate::log_eprintln!("   📋 Original copied to: {}", format!("\x1b[2m{}\x1b[0m", dest.display()));
             }
             Ok(None) => {
                 // No output_dir specified, nothing to copy
             }
             Err(e) => {
-                eprintln!("   ⚠️  Failed to copy original: {}", e);
+                crate::log_upstream_error!("File copy", "Failed to copy original to output dir: {}", e);
             }
         }
         
@@ -1002,22 +1055,21 @@ mod tests {
     #[test]
     fn test_temp_path_for_output_keeps_extension() {
         // Temp path must end with same extension as output so FFmpeg/muxers see correct format.
-        assert_eq!(
-            temp_path_for_output(Path::new("/dir/file.mov")).to_string_lossy(),
-            "/dir/file.tmp.mov"
-        );
-        assert_eq!(
-            temp_path_for_output(Path::new("out.mp4")).to_string_lossy(),
-            "out.tmp.mp4"
-        );
-        assert_eq!(
-            temp_path_for_output(Path::new("a/b/c.mkv")).to_string_lossy(),
-            "a/b/c.tmp.mkv"
-        );
-        assert_eq!(
-            temp_path_for_output(Path::new("name.with.dots.mov")).to_string_lossy(),
-            "name.with.dots.tmp.mov"
-        );
+        let path1 = temp_path_for_output(Path::new("/dir/file.mov")).to_string_lossy().to_string();
+        assert!(path1.starts_with("/dir/file.tmp."));
+        assert!(path1.ends_with(".mov"));
+
+        let path2 = temp_path_for_output(Path::new("out.mp4")).to_string_lossy().to_string();
+        assert!(path2.starts_with("out.tmp."));
+        assert!(path2.ends_with(".mp4"));
+
+        let path3 = temp_path_for_output(Path::new("a/b/c.mkv")).to_string_lossy().to_string();
+        assert!(path3.starts_with("a/b/c.tmp."));
+        assert!(path3.ends_with(".mkv"));
+
+        let path4 = temp_path_for_output(Path::new("name.with.dots.mov")).to_string_lossy().to_string();
+        assert!(path4.starts_with("name.with.dots.tmp."));
+        assert!(path4.ends_with(".mov"));
     }
 
     #[test]
@@ -1071,14 +1123,15 @@ mod tests {
         let input = Path::new("/test/input.png");
         let output = Path::new("/test/output.avif");
 
-        let result = ConversionResult::success(input, output, 1000, 500, "AVIF", None);
+        let result = ConversionResult::success(input, output, 1000, 500, "AVIF", None, None);
 
         assert!(result.success);
         assert!(!result.skipped);
         assert_eq!(result.input_size, 1000);
         assert_eq!(result.output_size, Some(500));
         assert!((result.size_reduction.unwrap() - 50.0).abs() < 0.1);
-        assert!(result.message.contains("reduced"));
+        assert!(result.message.contains("transcoding"), "expected 'transcoding' in: {}", result.message);
+        assert!(result.message.contains("-50.0%"), "expected '-50.0%' in: {}", result.message);
     }
 
     #[test]

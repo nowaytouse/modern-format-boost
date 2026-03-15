@@ -17,7 +17,9 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info};
+use crate::types::ProcessHistory;
 
 #[inline]
 pub fn get_extension_lowercase(path: &Path) -> String {
@@ -25,6 +27,17 @@ pub fn get_extension_lowercase(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .unwrap_or_default()
+}
+
+/// Returns the current processing history (version and timestamp)
+pub fn get_current_history() -> ProcessHistory {
+    ProcessHistory {
+        software_version: env!("CARGO_PKG_VERSION").to_string(),
+        analysis_timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    }
 }
 
 #[inline]
@@ -228,6 +241,124 @@ pub fn execute_command_with_logging(cmd: &mut Command) -> Result<Output> {
     }
 
     Ok(output)
+}
+
+/// Recursively find a box by type and return its payload (excluding size + type).
+/// Used by ISO BMFF formats (AVIF, HEIC, JXL container).
+/// 
+/// This version correctly handles:
+/// - Standard boxes (size + type + payload)
+/// - Extended size boxes (size=1, followed by 64-bit size)
+/// - Full boxes (with version + flags after type)
+pub fn find_box_data_recursive<'a>(data: &'a [u8], box_type: &[u8; 4]) -> Option<&'a [u8]> {
+    find_box_data_recursive_impl(data, box_type, 0, 32)
+}
+
+fn find_box_data_recursive_impl<'a>(data: &'a [u8], box_type: &[u8; 4], depth: u32, max_depth: u32) -> Option<&'a [u8]> {
+    if depth >= max_depth {
+        return None;
+    }
+    
+    let mut pos = 0;
+    while pos + 8 <= data.len() {
+        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let current_type = &data[pos + 4..pos + 8];
+        
+        let (payload_start, next_pos) = if size == 0 {
+            // Size 0 means "to end of file"
+            (pos + 8, data.len())
+        } else if size == 1 {
+            // Extended size (64-bit)
+            if pos + 16 > data.len() {
+                pos += 8;
+                continue;
+            }
+            let ext = u64::from_be_bytes([
+                data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11],
+                data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15],
+            ]) as usize;
+            if ext < 16 || pos + ext > data.len() {
+                pos += 16;
+                continue;
+            }
+            (pos + 16, pos + ext)
+        } else if size < 8 {
+            // Invalid size
+            pos += 8;
+            continue;
+        } else {
+            // Standard size
+            if pos + size > data.len() {
+                break;
+            }
+            (pos + 8, pos + size)
+        };
+        
+        if current_type == box_type {
+            if next_pos <= data.len() && payload_start < next_pos {
+                return Some(&data[payload_start..next_pos]);
+            }
+            return None;
+        }
+        
+        // Recursively search in container boxes
+        // Common container boxes in HEIC: moov, trak, mdia, minf, stbl, meta, iprp, ipco
+        if matches!(current_type, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"meta" | b"iprp" | b"ipco" | b"moof" | b"traf") {
+            if next_pos > payload_start {
+                // For 'meta' box, skip version/flags (4 bytes) if present
+                let sub_start = if current_type == b"meta" && payload_start + 4 <= next_pos {
+                    payload_start + 4
+                } else {
+                    payload_start
+                };
+                
+                if sub_start < next_pos {
+                    let sub = &data[sub_start..next_pos];
+                    if let Some(payload) = find_box_data_recursive_impl(sub, box_type, depth + 1, max_depth) {
+                        return Some(payload);
+                    }
+                }
+            }
+        }
+        
+        pos = next_pos;
+    }
+    None
+}
+
+/// Recursively search for a box type in ISO BMFF data (e.g. "jbrd" inside "JXL " container).
+pub fn find_any_box_recursive(data: &[u8], box_type: &[u8; 4]) -> bool {
+    let mut pos = 0;
+    while pos + 8 <= data.len() {
+        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let current_type = &data[pos + 4..pos + 8];
+        if current_type == box_type {
+            return true;
+        }
+        let (payload_start, next_pos) = if size == 0 {
+            break;
+        } else if size == 1 {
+            if pos + 16 > data.len() {
+                pos += 8;
+                continue;
+            }
+            let ext = u64::from_be_bytes([
+                data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11],
+                data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15],
+            ]) as usize;
+            (pos + 16, (pos + ext).min(data.len()))
+        } else if size < 8 {
+            pos += 8;
+            continue;
+        } else {
+            (pos + 8, (pos + size).min(data.len()))
+        };
+        if next_pos > payload_start && find_any_box_recursive(&data[payload_start..next_pos], box_type) {
+            return true;
+        }
+        pos = next_pos;
+    }
+    false
 }
 
 pub fn is_command_available(command_name: &str) -> bool {

@@ -154,21 +154,23 @@ where
                     batch_result.skip();
                 } else if result.is_success() {
                     info!(
-                        "✅ {} → {} ({})",
+                        "{} → {} ({}) ✅",
                         fixed.file_name().unwrap_or_default().to_string_lossy(),
                         result.output_path().unwrap_or("?"),
                         result.message()
                     );
                     batch_result.success();
+                    crate::progress_mode::video_processed_success();
                     total_input_bytes += result.input_size();
                     total_output_bytes += result.output_size().unwrap_or(result.input_size());
                 } else {
                     info!(
-                        "❌ {} → FAILED ({})",
+                        "{} → FAILED ({}) ❌",
                         fixed.file_name().unwrap_or_default().to_string_lossy(),
                         result.message()
                     );
                     batch_result.fail(fixed.clone(), result.message().to_string());
+                    crate::progress_mode::video_processed_failure();
                 }
             }
             Err(e) => {
@@ -193,6 +195,7 @@ where
                     } else {
                         info!("📋 Copied original (conversion failed): {}", fixed.display());
                     }
+                    crate::progress_mode::video_processed_failure();
                 }
             }
         }

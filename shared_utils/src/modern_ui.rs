@@ -15,6 +15,7 @@ pub mod colors {
     pub const BOLD: &str = "\x1b[1m";
     pub const DIM: &str = "\x1b[2m";
     pub const ITALIC: &str = "\x1b[3m";
+    pub const UNDERLINE: &str = "\x1b[4m";
 
     pub const RED: &str = "\x1b[31m";
     pub const GREEN: &str = "\x1b[32m";
@@ -30,6 +31,45 @@ pub mod colors {
     pub const BRIGHT_BLUE: &str = "\x1b[94m";
     pub const BRIGHT_MAGENTA: &str = "\x1b[95m";
     pub const BRIGHT_CYAN: &str = "\x1b[96m";
+    pub const BRIGHT_WHITE: &str = "\x1b[97m";
+
+    pub const BG_BLACK: &str = "\x1b[40m";
+    pub const BG_RED: &str = "\x1b[41m";
+    pub const BG_GREEN: &str = "\x1b[42m";
+    pub const BG_YELLOW: &str = "\x1b[43m";
+    pub const BG_BLUE: &str = "\x1b[44m";
+    pub const BG_MAGENTA: &str = "\x1b[45m";
+    pub const BG_CYAN: &str = "\x1b[46m";
+    pub const BG_WHITE: &str = "\x1b[47m";
+
+    // 24-bit True Colors (RGB) - Premium Palette
+    pub const MFB_BLUE: &str = "\x1b[38;2;67;160;255m";      // Electric Blue
+    pub const MFB_PURPLE: &str = "\x1b[38;2;187;134;252m";    // Soft Lilac (Premium)
+    pub const MFB_PINK: &str = "\x1b[38;2;255;121;198m";      // Hot Pink
+    pub const MFB_GREEN: &str = "\x1b[38;2;80;250;123m";      // Spring Green
+    pub const MFB_YELLOW: &str = "\x1b[38;2;241;250;140m";     // Pale Gold
+    pub const MFB_CYAN: &str = "\x1b[38;2;139;233;253m";       // Sky Cyan
+    pub const MFB_ORANGE: &str = "\x1b[38;2;255;184;108m";     // Burnt Orange
+    pub const MFB_RED: &str = "\x1b[38;2;255;85;85m";         // Vivid Red
+    
+    // UI Interaction Colors
+    pub const ACCENT: &str = "\x1b[38;2;0;198;255m";
+    pub const SUCCESS_GRADIENT: &str = "\x1b[38;2;0;255;135m";
+    pub const WARNING_GRADIENT: &str = "\x1b[38;2;255;220;0m";
+    pub const ERROR_GRADIENT: &str = "\x1b[38;2;255;75;43m";
+    pub const MUTE: &str = "\x1b[38;2;100;100;100m";
+}
+
+pub mod gradients {
+    use super::colors::*;
+    
+    pub fn blue_to_cyan(text: &str) -> String {
+        format!("{}{}{}", MFB_BLUE, text, RESET) // Simplified for now, real gradient logic would iterate chars
+    }
+    
+    pub fn purple_to_pink(text: &str) -> String {
+        format!("{}{}{}", MFB_PURPLE, text, RESET)
+    }
 }
 
 pub mod symbols {
@@ -57,6 +97,10 @@ pub mod symbols {
     pub const ERROR: &str = "❌";
     pub const SUCCESS: &str = "✅";
     pub const INFO: &str = "ℹ️";
+    pub const DIAMOND: &str = "💠";
+    pub const MEDAL: &str = "🥇";
+    pub const SHIELD: &str = "🛡️";
+    pub const LINK: &str = "🔗";
 }
 
 pub mod progress_style {
@@ -71,13 +115,13 @@ pub mod progress_style {
 
     pub const BATCH_TEMPLATE: &str = "{spinner:.green} {prefix:.cyan.bold} ▕{bar:35.green/black}▏ {percent:>3}% • {pos}/{len} • ⏱️ {elapsed_precise} (ETA: {eta}) • {msg}";
 
-    pub const EXPLORE_TEMPLATE: &str = "{spinner:.green} {prefix:.cyan.bold} ▕{bar:35.green/black}▏ {percent:>3}% • ⏱️ {elapsed_precise} • {msg}";
+    pub const EXPLORE_TEMPLATE: &str = "{spinner:.green} {prefix:.cyan.bold} ▕{bar:35.green/black}▏ {percent:>3}% • ⏱️ {elapsed} • {msg}";
 
     pub const COMPACT_TEMPLATE: &str =
         "{prefix:.cyan} ▕{bar:30.green/black}▏ {percent:>3}% ({pos}/{len}) {msg:.dim}";
 
     pub const SPINNER_TEMPLATE: &str =
-        "{spinner:.green} {prefix:.cyan.bold} • ⏱️ {elapsed_precise} • {msg}";
+        "{spinner:.green} {prefix:.cyan.bold} • ⏱️ {elapsed} • {msg}";
 }
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -206,6 +250,9 @@ impl ExploreProgressState {
         use colors::*;
         use symbols::*;
 
+        // Pause output if the Ctrl+C confirmation prompt is currently waiting for input
+        crate::ctrlc_guard::wait_if_prompt_active();
+
         let elapsed = self.start_time.elapsed().as_secs_f64();
 
         let (_size_icon, size_color) = if self.size_pct < 0.0 {
@@ -297,39 +344,52 @@ pub fn print_result_box(title: &str, lines: &[&str]) {
         .max(strip_ansi(title).len())
         .max(40);
 
-    let box_width = max_width + 4;
+    let box_width = max_width + 6;
+    let theme_color = MFB_BLUE;
 
-    eprintln!("{}╭{}╮{}", CYAN, "─".repeat(box_width), RESET);
+    eprintln!("{}╔{}╗{}", theme_color, "═".repeat(box_width), RESET);
 
-    let title_padding = box_width - strip_ansi(title).len() - 2;
+    let title_stripped = strip_ansi(title);
+    let title_padding_total = box_width - title_stripped.len() - 2;
+    let title_padding_left = title_padding_total / 2;
+    let title_padding_right = title_padding_total - title_padding_left;
+
     eprintln!(
-        "{}│{} {}{}{} {}{}│{}",
-        CYAN,
-        RESET,
+        "{}║{} {}{}{}{} {}{}║{}",
+        theme_color,
+        " ".repeat(title_padding_left),
         BOLD,
+        BRIGHT_WHITE,
         title,
         RESET,
-        " ".repeat(title_padding),
-        CYAN,
+        " ".repeat(title_padding_right),
+        theme_color,
         RESET
     );
 
-    eprintln!("{}├{}┤{}", CYAN, "─".repeat(box_width), RESET);
+    eprintln!("{}╠{}╣{}", theme_color, "═".repeat(box_width), RESET);
 
     for line in lines {
-        let padding = box_width - strip_ansi(line).len() - 2;
+        let line_stripped = strip_ansi(line);
+        let padding = box_width - line_stripped.len() - 2;
         eprintln!(
-            "{}│{} {}{} {}│{}",
-            CYAN,
+            "{}║{} {}{} {}║{}",
+            theme_color,
             RESET,
             line,
             " ".repeat(padding),
-            CYAN,
+            theme_color,
             RESET
         );
     }
 
-    eprintln!("{}╰{}╯{}", CYAN, "─".repeat(box_width), RESET);
+    eprintln!("{}╚{}╝{}", theme_color, "═".repeat(box_width), RESET);
+}
+
+pub fn print_success_banner(msg: &str) {
+    use colors::*;
+    use symbols::*;
+    eprintln!("\n   {}{}{} {}  {}{}{}", BOLD, MFB_GREEN, SPARKLE, msg, SPARKLE, RESET, RESET);
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -353,13 +413,13 @@ fn strip_ansi(s: &str) -> String {
 
 pub fn print_stage(_icon: &str, title: &str) {
     use colors::*;
-    eprintln!("{}📍{} {}{}{}", DIM, RESET, BOLD, title, RESET);
+    eprintln!("{} {} {}{}{}", MFB_BLUE, symbols::DIAMOND, BOLD, title, RESET);
     let _ = io::stderr().flush();
 }
 
 pub fn print_substage(title: &str) {
     use colors::*;
-    eprintln!("   {}{}•{} {}", DIM, colors::CYAN, RESET, title);
+    eprintln!("   {} {} {}{}", colors::DIM, symbols::BULLET, RESET, title);
 }
 
 pub fn print_success(msg: &str) {

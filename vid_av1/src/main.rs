@@ -2,7 +2,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::info;
 
-use vid_av1::{auto_convert, detect_video, determine_strategy, ConversionConfig};
+use vid_av1::{auto_convert_with_cache, detect_video, determine_strategy, ConversionConfig, VidQualityError};
+use shared_utils::analysis_cache::AnalysisCache;
 
 #[derive(Parser)]
 #[command(name = "vid-av1")]
@@ -37,9 +38,6 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         explore: bool,
 
-        #[arg(long)]
-        lossless: bool,
-
         #[arg(long, default_value_t = true)]
         match_quality: bool,
 
@@ -58,9 +56,6 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force_ms_ssim_long: bool,
 
-        #[arg(long, default_value_t = false)]
-        cpu: bool,
-
         #[arg(long)]
         base_dir: Option<PathBuf>,
 
@@ -72,17 +67,6 @@ enum Commands {
 
         #[arg(short, long)]
         verbose: bool,
-    },
-
-    Simple {
-        #[arg(value_name = "INPUT")]
-        input: PathBuf,
-
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        #[arg(long)]
-        lossless: bool,
     },
 
     Strategy {
@@ -106,14 +90,12 @@ fn main() -> anyhow::Result<()> {
             delete_original,
             in_place,
             explore,
-            lossless,
             match_quality,
             compress,
             apple_compat,
             no_apple_compat,
             ultimate,
             force_ms_ssim_long,
-            cpu,
             base_dir,
             allow_size_tolerance,
             no_allow_size_tolerance,
@@ -145,13 +127,13 @@ fn main() -> anyhow::Result<()> {
                 force,
                 delete_original,
                 explore_smaller: explore,
-                use_lossless: lossless,
+                use_lossless: false,
                 match_quality,
                 in_place,
                 min_ssim: 0.95,
                 require_compression: compress,
                 apple_compat,
-                use_gpu: !cpu,
+                use_gpu: true,
                 force_ms_ssim_long,
                 ultimate_mode: ultimate,
                 child_threads: thread_config.child_threads,
@@ -159,14 +141,16 @@ fn main() -> anyhow::Result<()> {
             };
 
             shared_utils::progress_mode::set_verbose_mode(verbose);
+            // Run 时自动创建并写入 ./logs/vid_av1_run_<timestamp>.log
+            if let Err(e) = shared_utils::progress_mode::set_default_run_log_file("vid_av1") {
+                shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not open run log file\x1b[0m", e);
+            }
             info!("🎬 Run Mode Conversion (AV1)");
             info!("   Lossless sources → AV1 Lossless");
-            info!("   Lossy sources → AV1 MP4 (CRF auto-matched to input quality)");
             if match_quality {
-                info!("   🎯 Match Quality: ENABLED");
-            }
-            if lossless {
-                info!("   ⚠️  Mathematical lossless AV1: ENABLED (VERY SLOW!)");
+                info!("   Lossy sources → AV1 MP4 (CRF auto-matched to input quality)");
+            } else {
+                info!("   Lossy sources → AV1 MP4 (CRF 20)");
             }
             if explore {
                 info!("   📊 Size exploration: ENABLED");
@@ -182,14 +166,16 @@ fn main() -> anyhow::Result<()> {
                 std::env::set_var("MODERN_FORMAT_BOOST_APPLE_COMPAT", "1");
             }
             if ultimate {
-                info!("   🔥 Ultimate Explore: ENABLED (search until SSIM saturates)");
-            }
-            if cpu {
-                info!("   🖥️  CPU Encoding: ENABLED (libaom for maximum SSIM)");
+                info!("   🔍 Ultimate Explore: ENABLED (search until SSIM saturates)");
             }
             if force_ms_ssim_long {
                 info!("   ⚠️  Force MS-SSIM for long videos: ENABLED");
             }
+            let cache = AnalysisCache::default_local().ok();
+            if cache.is_some() {
+                info!("   💽 Persistent Cache: ENABLED");
+            }
+
             info!("");
 
             shared_utils::cli_runner::run_auto_command(
@@ -204,27 +190,10 @@ fn main() -> anyhow::Result<()> {
                         None
                     },
                 },
-                |file| auto_convert(file, &config).map_err(|e| e.into()),
+                |file| auto_convert_with_cache(file, &config, cache.as_ref()).map_err(|e: VidQualityError| anyhow::anyhow!(e)),
             )?;
             shared_utils::progress_mode::xmp_merge_finalize();
-        }
-
-        Commands::Simple {
-            input,
-            output,
-            lossless: _,
-        } => {
-            info!("🎬 Simple Mode Conversion (AV1)");
-            info!("   ⚠️  ALL videos → AV1 MP4 (MATHEMATICAL LOSSLESS - VERY SLOW!)");
-            info!("   (Note: Simple mode now enforces lossless conversion by default)");
-            info!("");
-
-            let result = vid_av1::simple_convert(&input, output.as_deref())?;
-
-            info!("");
-            info!("✅ Complete!");
-            info!("   Output: {}", result.output_path);
-            info!("   Size: {:.1}% of original", result.size_ratio * 100.0);
+            shared_utils::progress_mode::flush_log_file();
         }
 
         Commands::Strategy { input } => {

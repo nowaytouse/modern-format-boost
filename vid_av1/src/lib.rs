@@ -14,12 +14,13 @@
 //! simple_convert(input, output_dir)?;
 //! ```
 
+pub mod animated_image;
 pub mod codecs;
 pub mod conversion_api;
 pub mod detection_api;
 pub mod ffprobe;
 
-pub use conversion_api::{auto_convert, determine_strategy, simple_convert};
+pub use conversion_api::{auto_convert, auto_convert_with_cache, determine_strategy, determine_strategy_with_apple_compat, simple_convert};
 pub use detection_api::{
     detect_video, ColorSpace, CompressionType, DetectedCodec, VideoDetectionResult,
 };
@@ -28,4 +29,5 @@ pub use shared_utils::conversion_types::{
     ConversionConfig, ConversionOutput, ConversionStrategy, TargetVideoFormat,
 };
 
-pub use shared_utils::errors::{Result, VidQualityError};
+#[allow(deprecated)]
+pub use shared_utils::unified_error::{Result, VidQualityError};
