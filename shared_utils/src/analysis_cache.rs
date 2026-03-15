@@ -80,7 +80,9 @@ const CACHE_SCHEMA_VERSION: i32 = 2;
 /// - v10062: Dependency unification (GitHub nightly sources)
 /// - v10063: HEIC security limits increased (6GB, 10k ipco children)
 /// - v10064: Git history cleanup (AI tool configs removed for privacy)
-const ANALYSIS_ALGORITHM_VERSION: i32 = 10064;
+/// - v10065: HEIC security limits fix (apply before reading, 7GB memory)
+/// - v10066: HEIC security limits increased to 15GB + feature flag fix
+const ANALYSIS_ALGORITHM_VERSION: i32 = 10066;
 
 /// 🏷️ File Signature for robust change detection
 #[derive(Debug, Clone, PartialEq)]
@@ -758,6 +760,22 @@ impl AnalysisCache {
         Ok(())
     }
 }
+
+fn calculate_blake3(path: &Path) -> Result<blake3::Hash> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Hasher::new();
+    
+    // Efficiency: Use chunked reading for hash
+    let mut buffer = [0u8; 65536]; // 64KB
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 { break; }
+        hasher.update(&buffer[..bytes_read]);
+    }
+    
+    Ok(hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,19 +838,4 @@ mod tests {
         
         Ok(())
     }
-}
-
-fn calculate_blake3(path: &Path) -> Result<blake3::Hash> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Hasher::new();
-    
-    // Efficiency: Use chunked reading for hash
-    let mut buffer = [0u8; 65536]; // 64KB
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 { break; }
-        hasher.update(&buffer[..bytes_read]);
-    }
-    
-    Ok(hasher.finalize())
 }

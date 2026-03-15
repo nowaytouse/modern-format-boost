@@ -43,7 +43,7 @@ pub fn detect_heic_is_lossless(data: &[u8], path: &Path) -> Result<bool> {
     debug!("   hvcc_from_magic: {}", if hvcc_from_magic.is_some() { "found" } else { "not found" });
     
     let hvcc_data = hvcc_from_recursive
-        .or_else(|| hvcc_from_magic);
+        .or(hvcc_from_magic);
     
     if let Some(hvcc_data) = hvcc_data {
         debug!("   hvcc_data.len: {}", hvcc_data.len());
@@ -269,62 +269,88 @@ fn parse_sps_rbsp_for_transquant_bypass(sps_payload: &[u8]) -> Option<bool> {
 }
 
 pub fn analyze_heic_file_v4(path: &Path) -> Result<(DynamicImage, HeicAnalysis)> {
-    // 🧠 Global security bypass for complex/large boxes (e.g. Weibo processed HEICs)
-    // Setting it to a large numeric value instead of "off" to avoid NoFtypBox errors.
-    std::env::set_var("LIBHEIF_SECURITY_LIMITS", "2147483647");
-
     let lib_heif = LibHeif::new();
 
+    // 🛡️ Create security limits BEFORE reading the file
+    #[cfg(feature = "v1_21")]
+    let mut limits = libheif_rs::SecurityLimits::default();
+    
+    #[cfg(feature = "v1_21")]
+    {
+        // Set to 15GB memory limit for large/complex HEIC files (e.g., from Weibo)
+        limits.set_max_total_memory(15 * 1024 * 1024 * 1024);
+        
+        // Increase ipco box child limit from default 100 to 50000
+        // This fixes "Maximum number of child boxes (100) in 'ipco' box exceeded" errors
+        limits.set_max_children_per_box(50000);
+        
+        // Increase other limits for complex HEIC files
+        limits.set_max_items(500000);
+        limits.set_max_components(50000);
+        limits.set_max_iloc_extents_per_item(50000);
+    }
+
     let data = std::fs::read(path)?;
-    let ctx = HeifContext::read_from_bytes(&data).or_else(|e| {
-        let error_msg = format!("{}", e);
-        if error_msg.contains("NoFtypBox") || error_msg.contains("No 'ftyp' box") {
-            // Robust fallback 1: Scan for 'ftyp' manually.
-            if let Some(pos) = data.windows(4).position(|w| w == b"ftyp") {
-                if pos >= 4 {
-                    let sliced_data = &data[pos - 4..];
-                    if let Ok(new_ctx) = HeifContext::read_from_bytes(sliced_data) {
-                        return Ok(new_ctx);
+    
+    // Create empty context first
+    let mut ctx = HeifContext::new()
+        .map_err(|e| ImgQualityError::ImageReadError(format!("Failed to create HEIC context: {}", e)))?;
+    
+    // Set security limits BEFORE reading data
+    #[cfg(feature = "v1_21")]
+    {
+        ctx.set_security_limits(&limits)
+            .map_err(|e| ImgQualityError::ImageReadError(format!("Failed to set security limits: {}", e)))?;
+    }
+    
+    // Now read the data with security limits applied
+    ctx.read_bytes(&data)
+        .or_else(|e| {
+            let error_msg = format!("{}", e);
+            // Fallback: Scan for 'ftyp' manually if NoFtypBox error
+            if error_msg.contains("NoFtypBox") || error_msg.contains("No 'ftyp' box") {
+                // Fallback 1: Try to find ftyp box manually
+                if let Some(pos) = data.windows(4).position(|w| w == b"ftyp") {
+                    if pos >= 4 {
+                        let sliced_data = &data[pos - 4..];
+                        if let Ok(()) = ctx.read_bytes(sliced_data) {
+                            return Ok(());
+                        }
+                    }
+                }
+                
+                // Fallback 2: Try file-based reading (doesn't require holding data reference)
+                if let Some(path_str) = path.to_str() {
+                    // Create a new context for file-based reading
+                    if let Ok(mut file_ctx) = HeifContext::new() {
+                        // Set security limits on the new context
+                        #[cfg(feature = "v1_21")]
+                        {
+                            let _ = file_ctx.set_security_limits(&limits);
+                        }
+                        
+                        // Try to read from file path
+                        if let Ok(()) = file_ctx.read_file(path_str) {
+                            // Replace ctx with the successfully loaded file_ctx
+                            ctx = file_ctx;
+                            return Ok(());
+                        }
                     }
                 }
             }
-            
-            // Robust fallback 2: Use file-based interface directly if memory-based fails.
-            if let Ok(file_ctx) = HeifContext::read_from_file(path.to_str().unwrap_or_default()) {
-                return Ok(file_ctx);
+            Err(e)
+        })
+        .map_err(|e| {
+            let error_msg = format!("{}", e);
+            if error_msg.contains("SecurityLimitExceeded") || error_msg.contains("ipco") {
+                ImgQualityError::ImageReadError(format!(
+                    "HEIC security limit exceeded (ipco box limit): {}",
+                    e
+                ))
+            } else {
+                ImgQualityError::ImageReadError(format!("[CRITICAL-HEIC-V4-FAIL] {}", e))
             }
-        }
-        Err(e)
-    }).map_err(|e| {
-        let error_msg = format!("{}", e);
-        if error_msg.contains("SecurityLimitExceeded") || error_msg.contains("ipco") {
-            ImgQualityError::ImageReadError(format!(
-                "HEIC security limit exceeded (ipco box limit): {}",
-                e
-            ))
-        } else {
-            ImgQualityError::ImageReadError(format!("[CRITICAL-HEIC-V4-FAIL] {}", e))
-        }
-    })?;
-
-    // 🛡️ API-level security bypass (requires v1_21+ feature)
-    // We attempt to disable limits on the context itself as a second layer of defense.
-    #[cfg(feature = "v1_21")]
-    {
-        let mut limits = ctx.security_limits();
-        
-        // Set to 6GB memory limit for large/complex HEIC files
-        limits.set_max_total_memory(6 * 1024 * 1024 * 1024);
-        
-        // Increase ipco box child limit from default 100 to 10000
-        // This fixes "Maximum number of child boxes (100) in 'ipco' box exceeded" errors
-        limits.set_max_children_per_box(10000);
-        
-        // Increase other limits for complex HEIC files
-        limits.set_max_items(100000);
-        limits.set_max_components(10000);
-        limits.set_max_iloc_extents_per_item(10000);
-    }
+        })?;
 
     let handle = ctx.primary_image_handle().map_err(|e| {
         ImgQualityError::ImageReadError(format!("Failed to get primary image: {}", e))
