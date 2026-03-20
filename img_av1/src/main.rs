@@ -251,28 +251,7 @@ fn main() -> anyhow::Result<()> {
             if input.is_file() {
                 auto_convert_single_file(&input, &config)?;
             } else if input.is_dir() {
-                let progress_path = output.as_ref().unwrap_or(&input).join(".mfb_processed");
-                if resume {
-                    if let Err(e) = shared_utils::load_processed_list(&progress_path) {
-                        if config.verbose {
-                            shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not load progress file\x1b[0m", e);
-                        }
-                    } else if config.verbose && progress_path.exists() {
-                        println!("📂 Resume: loading progress from {}", progress_path.display());
-                    }
-                } else {
-                    shared_utils::clear_processed_list();
-                    let _ = std::fs::remove_file(&progress_path);
-                    if config.verbose {
-                        println!("📂 Fresh run: previous progress cleared");
-                    }
-                }
-                auto_convert_directory(&input, &config)?;
-                if let Err(e) = shared_utils::save_processed_list(&progress_path) {
-                    if config.verbose {
-                        shared_utils::log_eprintln!("⚠️  {}: {}", "\x1b[33mCould not save progress file\x1b[0m", e);
-                    }
-                }
+                auto_convert_directory(&input, &config, resume)?;
             } else {
                 shared_utils::log_eprintln!("❌ {}: {}", "\x1b[1;31mError: Input path does not exist\x1b[0m", input.display());
                 std::process::exit(1);
@@ -436,130 +415,6 @@ fn load_image_safe(path: &Path) -> anyhow::Result<image::DynamicImage> {
         Ok(img)
     } else {
         Ok(shared_utils::image_detection::open_image_with_limits(path)?)
-    }
-}
-
-#[allow(dead_code)]
-fn print_analysis_human(analysis: &img_av1::ImageAnalysis) {
-    println!("\n📊 Image Quality Analysis Report");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("📁 File: {}", analysis.file_path);
-    println!(
-        "📷 Format: {} {}",
-        analysis.format,
-        if analysis.is_lossless {
-            "(Lossless)"
-        } else {
-            "(Lossy)"
-        }
-    );
-    println!("📐 Dimensions: {}x{}", analysis.width, analysis.height);
-    println!(
-        "💾 Size: {} bytes ({:.2} KB)",
-        analysis.file_size,
-        analysis.file_size as f64 / 1024.0
-    );
-    println!(
-        "🎨 Bit depth: {}-bit {}",
-        analysis.color_depth, analysis.color_space
-    );
-    if analysis.has_alpha {
-        println!("🔍 Alpha channel: Yes");
-    }
-    if analysis.is_animated {
-        println!("🎬 Animated: Yes");
-    }
-
-    println!("\n📈 Quality Analysis");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!(
-        "🔒 Compression: {}",
-        if analysis.is_lossless {
-            "Lossless ✓"
-        } else {
-            "Lossy"
-        }
-    );
-    println!(
-        "📊 Entropy:   {:.2} ({})",
-        analysis.features.entropy,
-        if analysis.features.entropy > 7.0 {
-            "High complexity"
-        } else if analysis.features.entropy > 5.0 {
-            "Medium complexity"
-        } else {
-            "Low complexity"
-        }
-    );
-    println!(
-        "📦 Compression ratio:   {:.1}%",
-        analysis.features.compression_ratio * 100.0
-    );
-
-    if let Some(ref jpeg) = analysis.jpeg_analysis {
-        println!("\n🎯 JPEGQuality Analysis (accuracy: ±1)");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        println!(
-            "📊 Estimated quality: Q={} ({})",
-            jpeg.estimated_quality, jpeg.quality_description
-        );
-        println!("🎯 Confidence:   {:.1}%", jpeg.confidence * 100.0);
-        println!(
-            "📋 Quantization table:   {}",
-            if jpeg.is_standard_table {
-                "IJG Standard ✓"
-            } else {
-                "Custom"
-            }
-        );
-
-        if let Some(chroma_q) = jpeg.chrominance_quality {
-            println!(
-                "🔬 Luma quality: Q={} (SSE: {:.1})",
-                jpeg.luminance_quality, jpeg.luminance_sse
-            );
-            if let Some(chroma_sse) = jpeg.chrominance_sse {
-                println!("🔬 Chroma quality: Q={} (SSE: {:.1})", chroma_q, chroma_sse);
-            }
-        } else {
-            println!("🔬 Luma SSE:  {:.1}", jpeg.luminance_sse);
-        }
-
-        if let Some(ref encoder) = jpeg.encoder_hint {
-            println!("🏭 Encoder:   {}", encoder);
-        }
-
-        if jpeg.is_high_quality_original {
-            println!("✨ Assessment: High quality original");
-        }
-    }
-
-    if let Some(psnr) = analysis.psnr {
-        println!("\n📐 Estimated metrics");
-        println!("   PSNR: {:.2} dB", psnr);
-        if let Some(ssim) = analysis.ssim {
-            println!("   SSIM: {:.4}", ssim);
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn print_recommendation_human(rec: &img_av1::UpgradeRecommendation) {
-    println!("\n💡 JXL Format Recommendation");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
-    if rec.recommended_format == rec.current_format {
-        println!("ℹ️  {}", rec.reason);
-    } else {
-        println!("✅ {} → {}", rec.current_format, rec.recommended_format);
-        println!("📝 Reason: {}", rec.reason);
-        println!("🎯 Quality: {}", rec.quality_preservation);
-        if rec.expected_size_reduction > 0.0 {
-            println!("💾 Expected reduction: {:.1}%", rec.expected_size_reduction);
-        }
-        if !rec.command.is_empty() {
-            println!("⚙️  Command: {}", rec.command);
-        }
     }
 }
 
@@ -893,7 +748,7 @@ fn auto_convert_single_file(
     Ok(output)
 }
 
-fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::Result<()> {
+fn auto_convert_directory(input: &Path, config: &AutoConvertConfig, resume: bool) -> anyhow::Result<()> {
     // Check for Apple Photos library before any processing
     if let Err(e) = shared_utils::check_apple_photos_library(input) {
         eprintln!("{}", e);
@@ -947,9 +802,30 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
         println!("📂 Found {} files to process", total);
     }
 
-    // Pre-flight disk space check: require at least the total input size free on the output volume.
-    // This catches "No space left on device" before encoding starts rather than mid-encode.
-    // Skip if MFB_SKIP_DISK_PRECHECK=1 (script has already done the check).
+    // Initialize checkpoint manager for resume/progress tracking
+    let checkpoint = if resume {
+        match shared_utils::checkpoint::CheckpointManager::new(input) {
+            Ok(cp) => {
+                if cp.is_resume_mode() {
+                    if config.verbose {
+                        println!("📂 Resume: skipping {} already completed images", cp.completed_count());
+                    }
+                    cp.sync_to_processed_list();
+                }
+                Some(cp)
+            }
+            Err(e) => {
+                if config.verbose {
+                    println!("⚠️ [checkpoint] Failed to initialize: {}", e);
+                }
+                None
+            }
+        }
+    } else {
+        shared_utils::clear_processed_list();
+        None
+    };
+
     if std::env::var("MFB_SKIP_DISK_PRECHECK").as_deref() != Ok("1") {
         let total_input_size: u64 = files.iter()
             .filter_map(|f| std::fs::metadata(f).ok())
@@ -1030,6 +906,21 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
 
     pool.install(|| {
         files.par_iter().for_each(|path| {
+            // Check if already completed (thread-safe)
+            if let Some(cp) = checkpoint.as_ref() {
+                if cp.is_completed(path) {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                    shared_utils::progress_mode::write_progress_line_to_run_log(
+                        start_time.elapsed().as_secs(),
+                        current as u64,
+                        total as u64,
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                    );
+                    return;
+                }
+            }
+
             match auto_convert_single_file(path, config) {
                 Ok(result) => {
                     if result.skipped {
@@ -1040,6 +931,10 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
                         actual_input_bytes.fetch_add(result.original_size, Ordering::Relaxed);
                         if let Some(out_size) = result.output_size {
                             actual_output_bytes.fetch_add(out_size, Ordering::Relaxed);
+                        }
+                        // Mark as completed in checkpoint manager on success (thread-safe)
+                        if let Some(cp) = checkpoint.as_ref() {
+                            let _ = cp.mark_completed(path);
                         }
                     }
                 }
@@ -1114,6 +1009,15 @@ fn auto_convert_directory(input: &Path, config: &AutoConvertConfig) -> anyhow::R
         }
         shared_utils::restore_directory_timestamps(saved);
         shared_utils::log_eprintln!("✅ Directory timestamps restored");
+    }
+
+    // Finalize checkpoint only on 100% success
+    if let Some(cp) = checkpoint {
+        if failed_count == 0 {
+            let _ = cp.cleanup();
+        } else {
+            let _ = cp.release_lock();
+        }
     }
 
     Ok(())

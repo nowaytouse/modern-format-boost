@@ -99,11 +99,28 @@ pub fn load_processed_list(list_path: &Path) -> Result<(), Box<dyn std::error::E
     #[cfg(unix)]
     let _flock_guard = ProcessedListLockGuard(std::os::unix::io::AsRawFd::as_raw_fd(&file));
     let reader = BufReader::new(&file);
-    let mut processed = PROCESSED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut loaded = HashSet::new();
 
-    for path in reader.lines().map_while(Result::ok) {
-        processed.insert(path);
+    let mut read_error = None;
+    for line in reader.lines() {
+        match line {
+            Ok(path) => {
+                loaded.insert(path);
+            }
+            Err(err) => {
+                if read_error.is_none() {
+                    read_error = Some(err);
+                }
+            }
+        }
     }
+
+    if let Some(err) = read_error {
+        return Err(Box::new(err));
+    }
+
+    let mut processed = PROCESSED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    processed.extend(loaded);
 
     Ok(())
 }
@@ -349,12 +366,13 @@ pub fn determine_output_path(
         .and_then(|s| s.to_str())
         .unwrap_or("output");
 
+    let up_ext = extension.to_uppercase();
     let output = match output_dir {
         Some(dir) => {
             let _ = fs::create_dir_all(dir);
-            dir.join(format!("{}.{}", stem, extension))
+            dir.join(format!("{}.{}", stem, up_ext))
         }
-        None => input.with_extension(extension),
+        None => input.with_extension(up_ext),
     };
 
     let input_canonical = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
@@ -390,6 +408,7 @@ pub fn determine_output_path_with_base(
         .and_then(|s| s.to_str())
         .unwrap_or("output");
 
+    let up_ext = extension.to_uppercase();
     let output = match output_dir {
         Some(dir) => {
             let rel_path = input
@@ -401,9 +420,9 @@ pub fn determine_output_path_with_base(
             let out_subdir = dir.join(rel_path);
             let _ = fs::create_dir_all(&out_subdir);
 
-            out_subdir.join(format!("{}.{}", stem, extension))
+            out_subdir.join(format!("{}.{}", stem, up_ext))
         }
-        None => input.with_extension(extension),
+        None => input.with_extension(up_ext),
     };
 
     let input_canonical = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
@@ -441,7 +460,7 @@ pub fn format_size_change(input_size: u64, output_size: u64) -> String {
     } else {
         let diff_bytes = output_size as i64 - input_size as i64;
         let size_diff = crate::modern_ui::format_size_diff(diff_bytes);
-        format!("size increased {}", size_diff)
+        format!("size increased {:.1}% ({})", -reduction_pct, size_diff)
     }
 }
 
@@ -583,10 +602,10 @@ pub fn temp_path_for_output(output: &Path) -> PathBuf {
 /// which violated the program's core requirement of comprehensive metadata preservation.
 #[deprecated(since = "0.10.71", note = "Removed. Use commit_temp_to_output_with_metadata instead.")]
 pub fn commit_temp_to_output(_temp: &Path, _output: &Path, _force: bool) -> std::io::Result<bool> {
-    panic!(
-        "commit_temp_to_output has been removed. Use commit_temp_to_output_with_metadata instead.\n\
-         All conversions MUST preserve metadata from the original file."
-    );
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "commit_temp_to_output has been removed; use commit_temp_to_output_with_metadata instead",
+    ))
 }
 
 /// Commits a temp file with complete metadata preservation from the original file.
@@ -1011,6 +1030,7 @@ pub fn handle_aae_file(input: &Path, output: &Path, apple_compat: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn test_strict_size_reduction_formula() {
@@ -1103,6 +1123,45 @@ mod tests {
     }
 
     #[test]
+    fn test_removed_commit_temp_to_output_returns_error() {
+        #[expect(deprecated, reason = "regression test for removed compatibility shim")]
+        let err = commit_temp_to_output(Path::new("temp.tmp"), Path::new("out.mp4"), false)
+            .expect_err("removed API should return an error instead of panicking");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            err.to_string().contains("commit_temp_to_output has been removed"),
+            "unexpected error message: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_load_processed_list_is_atomic_on_invalid_utf8() {
+        clear_processed_list();
+
+        let tracked = std::env::temp_dir().join("mfb-processed-track.mp4");
+        let tracked_canonical = tracked.display().to_string();
+        let mut list = NamedTempFile::new().expect("failed to create processed list");
+        list.write_all(tracked_canonical.as_bytes())
+            .expect("failed to write valid entry");
+        list.write_all(b"\n\xff\n")
+            .expect("failed to write invalid utf8");
+
+        let err = load_processed_list(list.path())
+            .expect_err("invalid utf8 should fail instead of partially loading state");
+        assert!(
+            !is_already_processed(&tracked),
+            "processed list should not be partially updated on read failure"
+        );
+        assert!(
+            err.to_string().contains("stream did not contain valid UTF-8"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
     fn test_format_size_change_increase() {
         let msg = format_size_change(500, 1000);
         assert!(
@@ -1126,7 +1185,7 @@ mod tests {
     fn test_determine_output_path() {
         let input = Path::new("/path/to/image.png");
         let output = determine_output_path(input, "jxl", &None).unwrap();
-        assert_eq!(output, Path::new("/path/to/image.jxl"));
+        assert_eq!(output, Path::new("/path/to/image.JXL"));
     }
 
     #[test]
@@ -1134,7 +1193,7 @@ mod tests {
         let input = Path::new("/path/to/image.png");
         let output_dir = Some(PathBuf::from("/output"));
         let output = determine_output_path(input, "avif", &output_dir).unwrap();
-        assert_eq!(output, Path::new("/output/image.avif"));
+        assert_eq!(output, Path::new("/output/image.AVIF"));
     }
 
     #[test]
@@ -1142,10 +1201,10 @@ mod tests {
         let input = Path::new("/path/to/video.mp4");
 
         let webm = determine_output_path(input, "webm", &None).unwrap();
-        assert_eq!(webm, Path::new("/path/to/video.webm"));
+        assert_eq!(webm, Path::new("/path/to/video.WEBM"));
 
         let mkv = determine_output_path(input, "mkv", &None).unwrap();
-        assert_eq!(mkv, Path::new("/path/to/video.mkv"));
+        assert_eq!(mkv, Path::new("/path/to/video.MKV"));
     }
 
     #[test]

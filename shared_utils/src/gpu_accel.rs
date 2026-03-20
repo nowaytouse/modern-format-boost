@@ -62,12 +62,20 @@ impl StderrCapture {
 
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut buf) = lines.lock() {
-                    if buf.len() >= max {
-                        buf.pop_front();
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if let Ok(mut buf) = lines.lock() {
+                            if buf.len() >= max {
+                                buf.pop_front();
+                            }
+                            buf.push_back(line);
+                        }
                     }
-                    buf.push_back(line);
+                    Err(err) => {
+                        tracing::warn!("Failed to read GPU encoder stderr: {}", err);
+                        break;
+                    }
                 }
             }
         })
@@ -255,7 +263,7 @@ fn vaapi_device_path() -> &'static str {
 }
 
 fn temp_extension_for(output: &std::path::Path, suffix: &str) -> String {
-    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("MP4");
     format!("{}.{}", suffix, ext)
 }
 
