@@ -19,22 +19,101 @@ mod windows;
 
 pub use exif::preserve_internal_metadata;
 
-fn apply_file_timestamps(src: &Path, dst: &Path) {
+pub fn apply_file_timestamps(src: &Path, dst: &Path) {
+    use tracing::debug;
+    
+    debug!("apply_file_timestamps: {} → {}", src.display(), dst.display());
     let Ok(m) = std::fs::metadata(src) else {
+        debug!("Failed to read source metadata");
         return;
     };
+    
+    // Platform-specific creation time preservation FIRST (before atime/mtime)
+    // This is critical because filetime::set_file_times may reset creation time on some systems
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(created) = m.created() {
+            debug!("Original creation time: {:?}", created);
+            if let Err(e) = macos::set_creation_time(dst, created) {
+                eprintln!("⚠️ [metadata] Failed to set creation time: {}", e);
+                debug!("Creation time error details: {:?}", e);
+            } else {
+                debug!("Set creation time successfully");
+            }
+        } else {
+            debug!("Failed to read original creation time");
+        }
+        if let Ok(added) = macos::get_added_time(src) {
+            if let Err(e) = macos::set_added_time(dst, added) {
+                debug!("Failed to set added time: {}", e);
+            } else {
+                debug!("Set added time successfully");
+            }
+        }
+    }
+    
+    #[cfg(target_os = "windows")]
+    {
+        // Windows: Use filetime crate's set_file_times which preserves creation time
+        if let Ok(created) = m.created() {
+            let ctime = filetime::FileTime::from_system_time(created);
+            let atime = filetime::FileTime::from_last_access_time(&m);
+            // On Windows, filetime::set_file_times also sets creation time
+            let _ = filetime::set_file_times(dst, atime, ctime);
+        }
+    }
+    
+    #[cfg(target_os = "linux")]
+    {
+        // Linux: Try to preserve birth time if available (requires statx on newer kernels)
+        // Note: Most Linux filesystems don't support setting birth time, so this is best-effort
+        if let Ok(created) = m.created() {
+            // Linux typically doesn't allow setting birth time, but we try anyway
+            // This will silently fail on most systems, which is acceptable
+            let _ = linux::try_set_birth_time(dst, created);
+        }
+    }
+    
+    // Set atime/mtime AFTER creation time
     let atime = filetime::FileTime::from_last_access_time(&m);
     let mtime = filetime::FileTime::from_last_modification_time(&m);
     if let Err(e) = filetime::set_file_times(dst, atime, mtime) {
         eprintln!("⚠️ [metadata] Failed to set file times: {}", e);
+    } else {
+        debug!("Set atime/mtime successfully");
     }
+    
+    // RE-APPLY creation time on macOS after setting atime/mtime
+    // This is necessary because filetime::set_file_times may reset creation time
     #[cfg(target_os = "macos")]
     {
         if let Ok(created) = m.created() {
-            let _ = macos::set_creation_time(dst, created);
+            debug!("Re-applying creation time after atime/mtime: {:?}", created);
+            if let Err(e) = macos::set_creation_time(dst, created) {
+                eprintln!("⚠️ [metadata] Failed to re-set creation time: {}", e);
+            }
         }
-        if let Ok(added) = macos::get_added_time(src) {
-            let _ = macos::set_added_time(dst, added);
+    }
+    
+    // Verify creation time was preserved (macOS only)
+    #[cfg(target_os = "macos")]
+    {
+        if let (Ok(expected_created), Ok(dst_meta)) = (m.created(), std::fs::metadata(dst)) {
+            if let Ok(actual_created) = dst_meta.created() {
+                debug!("Verified creation time: {:?}", actual_created);
+                // Check if it matches (allow 1 second tolerance for filesystem precision)
+                let diff = if actual_created > expected_created {
+                    actual_created.duration_since(expected_created).unwrap_or_default()
+                } else {
+                    expected_created.duration_since(actual_created).unwrap_or_default()
+                };
+                if diff.as_secs() > 1 {
+                    eprintln!("⚠️ [metadata] Creation time mismatch after setting!");
+                    eprintln!("   Expected: {:?}", expected_created);
+                    eprintln!("   Got:      {:?}", actual_created);
+                    eprintln!("   Diff:     {:?}", diff);
+                }
+            }
         }
     }
 }
@@ -42,36 +121,52 @@ fn apply_file_timestamps(src: &Path, dst: &Path) {
 pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
+        // copyfile: copies ACL + STAT + xattr in one syscall
         if let Err(e) = macos::copy_native_metadata(src, dst) {
             eprintln!("⚠️ [metadata] macOS native copy failed: {}", e);
+            // Fallback: manual xattr copy if copyfile failed
+            copy_xattrs_manual(src, dst);
         }
+        // ExifTool: EXIF/IPTC/XMP internal tags
         if let Err(e) = exif::preserve_internal_metadata(src, dst) {
             eprintln!("⚠️ [metadata] Internal metadata failed: {}", e);
         }
-        let _ = network::verify_network_metadata(src, dst);
+        // Network xattrs (WhereFroms, UserTags) — copy + verify
+        let _ = network::preserve_network_metadata(src, dst);
+        // Unix permission bits (copyfile covers STAT but be explicit)
+        if let Ok(meta) = std::fs::metadata(src) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode));
+        }
+        // Timestamps last (ExifTool rewrites file, so must come after)
         apply_file_timestamps(src, dst);
         Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
     {
+        // ExifTool: EXIF/IPTC/XMP internal tags
         if let Err(e) = exif::preserve_internal_metadata(src, dst) {
             eprintln!("⚠️ [metadata] Internal metadata failed: {}", e);
         }
-        let _ = network::verify_network_metadata(src, dst);
+        // Network xattrs — copy + verify
+        let _ = network::preserve_network_metadata(src, dst);
+        // Platform-specific attributes
         #[cfg(target_os = "linux")]
         let _ = linux::preserve_linux_attributes(src, dst);
         #[cfg(target_os = "windows")]
         let _ = windows::preserve_windows_attributes(src, dst);
+        // Generic xattr copy (covers any remaining xattrs not handled above)
         copy_xattrs_manual(src, dst);
-        if let Ok(metadata) = std::fs::metadata(src) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = metadata.permissions().mode();
-                let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode));
-            }
+        // Unix permission bits
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(src) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode));
         }
+        // Timestamps last
         apply_file_timestamps(src, dst);
         Ok(())
     }
@@ -137,6 +232,14 @@ pub fn preserve_directory_metadata(src_dir: &Path, dst_dir: &Path) -> io::Result
             }
         }
 
+        // macOS: set creation time BEFORE atime/mtime (will re-apply after)
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(created) = metadata.created() {
+                let _ = macos::set_creation_time(&dst_path, created);
+            }
+        }
+
         let atime = filetime::FileTime::from_last_access_time(metadata);
         let mtime = filetime::FileTime::from_last_modification_time(metadata);
         if let Err(e) = filetime::set_file_times(&dst_path, atime, mtime) {
@@ -147,6 +250,7 @@ pub fn preserve_directory_metadata(src_dir: &Path, dst_dir: &Path) -> io::Result
             );
         }
 
+        // macOS: re-apply creation time AFTER atime/mtime (filetime may reset it)
         #[cfg(target_os = "macos")]
         {
             if let Ok(created) = metadata.created() {
@@ -157,6 +261,10 @@ pub fn preserve_directory_metadata(src_dir: &Path, dst_dir: &Path) -> io::Result
                         e
                     );
                 }
+            }
+            // Also preserve added time for directories
+            if let Ok(added) = macos::get_added_time(src_path) {
+                let _ = macos::set_added_time(&dst_path, added);
             }
         }
 
@@ -485,7 +593,6 @@ fn find_xmp_sidecar(src: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
 fn copy_xattrs_manual(src: &Path, dst: &Path) {
     if let Ok(iter) = xattr::list(src) {
         for name in iter {

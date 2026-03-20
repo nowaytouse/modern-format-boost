@@ -483,10 +483,8 @@ pub fn finalize_conversion(
 ) -> std::io::Result<ConversionResult> {
     let output_size = std::fs::metadata(output)?.len();
 
-    if let Err(e) = crate::preserve_metadata(input, output) {
-        eprintln!("\u{26a0}\u{fe0f} Failed to preserve metadata: {}", e);
-    }
-    crate::metadata::merge_xmp_sidecar_into_dest(input, output);
+    // Metadata already preserved by commit_temp_to_output_with_metadata
+    // (includes EXIF, XMP, xattrs, permissions, and timestamps)
 
     mark_as_processed(input);
 
@@ -577,11 +575,28 @@ pub fn temp_path_for_output(output: &Path) -> PathBuf {
     parent.join(format!("{}.tmp.{}.{}", stem, random_id, ext))
 }
 
-/// Commits a temp file to the final output path. Reduces TOCTOU window to the instant before rename.
-/// - Rejects empty output: if `temp` exists and has size 0, returns `Err` (caller must not commit or delete original).
-/// - If `!force` and `output` already exists: removes `temp` and returns `Ok(false)` (caller should treat as skip).
-/// - Otherwise: renames `temp` → `output` (overwriting if `force` and target exists on Unix) and returns `Ok(true)`.
-pub fn commit_temp_to_output(temp: &Path, output: &Path, force: bool) -> std::io::Result<bool> {
+/// **DEPRECATED AND REMOVED**: This function has been removed.
+/// 
+/// All conversions MUST preserve metadata. Use `commit_temp_to_output_with_metadata` instead.
+/// 
+/// This function previously did NOT preserve metadata (timestamps, EXIF, XMP, xattrs, permissions),
+/// which violated the program's core requirement of comprehensive metadata preservation.
+#[deprecated(since = "0.10.71", note = "Removed. Use commit_temp_to_output_with_metadata instead.")]
+pub fn commit_temp_to_output(_temp: &Path, _output: &Path, _force: bool) -> std::io::Result<bool> {
+    panic!(
+        "commit_temp_to_output has been removed. Use commit_temp_to_output_with_metadata instead.\n\
+         All conversions MUST preserve metadata from the original file."
+    );
+}
+
+/// Commits a temp file with complete metadata preservation from the original file.
+/// Preserves: timestamps (atime, mtime, btime), xattrs, permissions, EXIF data, XMP sidecars.
+pub fn commit_temp_to_output_with_metadata(
+    temp: &Path,
+    output: &Path,
+    force: bool,
+    original: Option<&Path>,
+) -> std::io::Result<bool> {
     if temp.exists() {
         let size = fs::metadata(temp)?.len();
         if size == 0 {
@@ -598,7 +613,6 @@ pub fn commit_temp_to_output(temp: &Path, output: &Path, force: bool) -> std::io
     #[cfg(unix)]
     {
         fs::rename(temp, output)?;
-        Ok(true)
     }
     #[cfg(not(unix))]
     {
@@ -606,8 +620,24 @@ pub fn commit_temp_to_output(temp: &Path, output: &Path, force: bool) -> std::io
             fs::remove_file(output)?;
         }
         fs::rename(temp, output)?;
-        Ok(true)
     }
+    
+    // Preserve complete metadata from original file if provided
+    if let Some(src) = original {
+        // Step 1: Preserve metadata (EXIF, XMP, xattrs, permissions)
+        // This may modify the file (e.g., ExifTool writes EXIF/XMP), which changes timestamps
+        if let Err(e) = crate::metadata::preserve_metadata(src, output) {
+            eprintln!("⚠️ Failed to preserve metadata: {}", e);
+        }
+        crate::metadata::merge_xmp_sidecar_into_dest(src, output);
+        
+        // Step 2: Apply timestamps AFTER all file modifications
+        // This is critical because ExifTool and other tools reset creation time to current time
+        // We must reapply timestamps as the final step to preserve original creation time
+        crate::metadata::apply_file_timestamps(src, output);
+    }
+    
+    Ok(true)
 }
 
 /// Get image/video dimensions using ffprobe → image crate → ImageMagick fallback chain.

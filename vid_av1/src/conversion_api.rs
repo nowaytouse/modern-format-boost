@@ -5,7 +5,7 @@
 //! - Simple Mode: Always AV1 MP4
 //! - Size Exploration: Tries higher CRF if output is larger than input
 
-use crate::detection_api::{detect_video, CompressionType, VideoDetectionResult};
+use crate::detection_api::{CompressionType, VideoDetectionResult};
 use crate::{Result, VidQualityError};
 
 use shared_utils::analysis_cache::AnalysisCache;
@@ -177,7 +177,11 @@ pub fn determine_strategy_with_apple_compat(
 }
 
 pub fn simple_convert(input: &Path, output_dir: Option<&Path>) -> Result<ConversionOutput> {
-    let detection = detect_video(input)?;
+    if let Err(e) = shared_utils::conversion::validate_input_file(input) {
+        return Err(VidQualityError::ConversionError(e));
+    }
+
+    let detection = crate::detection_api::detect_video_with_cache(input, None)?;
 
     let output_dir = output_dir
         .map(|p| p.to_path_buf())
@@ -206,7 +210,7 @@ pub fn simple_convert(input: &Path, output_dir: Option<&Path>) -> Result<Convers
     let _temp_guard = shared_utils::conversion::TempOutputGuard::new(temp_path.clone());
     let output_size = execute_av1_lossless(&detection, &temp_path, thread_config.child_threads)?;
 
-    if !shared_utils::conversion::commit_temp_to_output(&temp_path, &output_path, true)
+    if !shared_utils::conversion::commit_temp_to_output_with_metadata(&temp_path, &output_path, true, Some(input))
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
         return Err(VidQualityError::ConversionError("Failed to commit temporary file to output".to_string()));
@@ -287,7 +291,11 @@ pub fn auto_convert_with_cache(
         });
     }
 
-    let detection = detect_video(input)?;
+    if let Err(e) = shared_utils::conversion::validate_input_file(input) {
+        return Err(VidQualityError::ConversionError(e));
+    }
+
+    let detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
     // Warn about dynamic HDR metadata that will be stripped during re-encode
     if detection.is_dolby_vision {
@@ -615,10 +623,11 @@ pub fn auto_convert_with_cache(
                             explore_result.optimal_crf,
                             explore_result.iterations
                         );
-                        shared_utils::conversion::commit_temp_to_output(
+                        shared_utils::conversion::commit_temp_to_output_with_metadata(
                             &temp_path,
                             &output_path,
                             config.force,
+                            Some(input),
                         )
                         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
                         return Ok(ConversionOutput {
@@ -794,7 +803,7 @@ pub fn auto_convert_with_cache(
         }
     }
 
-    if !shared_utils::conversion::commit_temp_to_output(&temp_path, &output_path, config.force)
+    if !shared_utils::conversion::commit_temp_to_output_with_metadata(&temp_path, &output_path, config.force, Some(input))
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
         info!("⏭️ Output was created concurrently, skipping overwrite");

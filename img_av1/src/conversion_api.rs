@@ -239,7 +239,7 @@ pub fn execute_conversion(
         return Err(ImgQualityError::ConversionError(e.to_string()));
     }
 
-    if !shared_utils::conversion::commit_temp_to_output(&temp_path, &output_path, config.force)
+    if !shared_utils::conversion::commit_temp_to_output_with_metadata(&temp_path, &output_path, config.force, Some(input_path))
         .map_err(|e: std::io::Error| ImgQualityError::ConversionError(e.to_string()))?
     {
         return Ok(ConversionOutput {
@@ -569,8 +569,8 @@ pub fn simple_convert(path: &Path, output_dir: Option<&Path>) -> Result<Conversi
         base_dir: None,
         force: false,
         delete_original: false,
-        preserve_timestamps: false,
-        preserve_metadata: false,
+        preserve_timestamps: true,  // Changed: Always preserve timestamps by default
+        preserve_metadata: true,     // Changed: Always preserve metadata by default
         compress: false,
         apple_compat: false,
     };
