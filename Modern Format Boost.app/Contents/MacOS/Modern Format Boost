@@ -29,10 +29,20 @@ escape_applescript_string() {
     printf '%s' "$value"
 }
 
+show_alert() {
+    local title="$1"
+    local message="$2"
+    if ! osascript -e "display alert \"$(escape_applescript_string "$title")\" message \"$(escape_applescript_string "$message")\" as critical" >/dev/null 2>&1; then
+        printf '⚠️ [MFB App] %s: %s\n' "$title" "$message" >&2
+    fi
+}
+
 launch_in_terminal() {
     local target_path="$1"
     local keep_open="${2:-false}"
-    local cmd="cd $(shell_quote "$PROJECT_ROOT") && export FROM_APP=1 && $(shell_quote "$PROCESSOR_SCRIPT")"
+    local launch_home="${HOME:-/Users/$(id -un)}"
+    local launch_path="${launch_home}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    local cmd="cd $(shell_quote "$PROJECT_ROOT") && export HOME=$(shell_quote "$launch_home") && export CARGO_HOME=$(shell_quote "${launch_home}/.cargo") && export RUSTUP_HOME=$(shell_quote "${launch_home}/.rustup") && export PATH=$(shell_quote "$launch_path") && export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=1 CLICOLOR_FORCE=1 FROM_APP=1 MFB_GUI_LAUNCH=1 MFB_FORCE_WIDE_TTY=1 && $(shell_quote "$PROCESSOR_SCRIPT")"
 
     if [[ -n "$target_path" ]]; then
         if contains_control_chars "$target_path"; then
@@ -49,17 +59,24 @@ launch_in_terminal() {
     local escaped_cmd
     escaped_cmd=$(escape_applescript_string "$cmd")
 
-    osascript <<EOF
+    if ! osascript <<EOF
 tell application "Terminal"
     do script "$escaped_cmd"
+    try
+        set bounds of front window to {80, 60, 1720, 980}
+    end try
     activate
 end tell
 EOF
+    then
+        show_alert "Launch Failed" "Failed to open Terminal and start Modern Format Boost."
+        return 1
+    fi
 }
 
 # Check if processor script exists
 if [[ ! -f "$PROCESSOR_SCRIPT" ]]; then
-    osascript -e 'display alert "Error" message "Processor script not found. Please ensure Modern Format Boost is fully installed." as critical'
+    show_alert "Error" "Processor script not found. Please ensure Modern Format Boost is fully installed."
     exit 1
 fi
 

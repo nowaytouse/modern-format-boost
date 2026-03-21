@@ -24,6 +24,7 @@
 //! ```
 
 use chrono::{DateTime, FixedOffset, Utc};
+use std::any::Any;
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,16 @@ fn beijing_time_now() -> String {
     now.with_timezone(&beijing)
         .format("%Y-%m-%d %H:%M:%S (UTC+8)")
         .to_string()
+}
+
+fn describe_thread_panic(payload: Box<dyn Any + Send + 'static>) -> String {
+    match payload.downcast::<String>() {
+        Ok(msg) => *msg,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(msg) => (*msg).to_string(),
+            Err(_) => "non-string panic payload".to_string(),
+        },
+    }
 }
 
 struct StderrCapture {
@@ -65,12 +76,16 @@ impl StderrCapture {
             for line in reader.lines() {
                 match line {
                     Ok(line) => {
-                        if let Ok(mut buf) = lines.lock() {
-                            if buf.len() >= max {
-                                buf.pop_front();
-                            }
-                            buf.push_back(line);
+                        let mut buf = lines.lock().unwrap_or_else(|err| {
+                            tracing::warn!(
+                                "GPU stderr capture buffer mutex was poisoned; recovering buffered stderr state"
+                            );
+                            err.into_inner()
+                        });
+                        if buf.len() >= max {
+                            buf.pop_front();
                         }
+                        buf.push_back(line);
                     }
                     Err(err) => {
                         tracing::warn!("Failed to read GPU encoder stderr: {}", err);
@@ -175,14 +190,38 @@ impl HeartbeatMonitor {
                     #[cfg(unix)]
                     // SAFETY: child_pid is the PID of the child process we spawned; we own it and may signal it.
                     unsafe {
-                        libc::kill(self.child_pid as i32, libc::SIGKILL);
+                        if libc::kill(self.child_pid as i32, libc::SIGKILL) != 0 {
+                            crate::log_eprintln!(
+                                "⚠️  Failed to terminate ffmpeg PID {} via SIGKILL: {}",
+                                self.child_pid,
+                                std::io::Error::last_os_error()
+                            );
+                        }
                     }
 
                     #[cfg(windows)]
                     {
-                        let _ = std::process::Command::new("taskkill")
+                        match std::process::Command::new("taskkill")
                             .args(&["/PID", &self.child_pid.to_string(), "/F"])
-                            .output();
+                            .output()
+                        {
+                            Ok(output) if !output.status.success() => {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                crate::log_eprintln!(
+                                    "⚠️  taskkill failed for ffmpeg PID {}: {}",
+                                    self.child_pid,
+                                    stderr.trim()
+                                );
+                            }
+                            Err(err) => {
+                                crate::log_eprintln!(
+                                    "⚠️  Failed to invoke taskkill for ffmpeg PID {}: {}",
+                                    self.child_pid,
+                                    err
+                                );
+                            }
+                            Ok(_) => {}
+                        }
                     }
 
                     break;
@@ -255,11 +294,13 @@ impl Drop for GpuSlotGuard {
 #[cfg(target_os = "linux")]
 fn vaapi_device_path() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        std::env::var("MODERN_FORMAT_BOOST_VAAPI_DEVICE")
-            .or_else(|_| std::env::var("VAAPI_DEVICE"))
-            .unwrap_or_else(|_| "/dev/dri/renderD128".to_string())
-    }).as_str()
+    CACHE
+        .get_or_init(|| {
+            std::env::var("MODERN_FORMAT_BOOST_VAAPI_DEVICE")
+                .or_else(|_| std::env::var("VAAPI_DEVICE"))
+                .unwrap_or_else(|_| "/dev/dri/renderD128".to_string())
+        })
+        .as_str()
 }
 
 fn temp_extension_for(output: &std::path::Path, suffix: &str) -> String {
@@ -1201,7 +1242,10 @@ fn calculate_psnr_fast(input: &str, output: &str) -> Result<f64, String> {
 
     if !psnr_output.status.success() {
         let stderr = String::from_utf8_lossy(&psnr_output.stderr);
-        return Err(format!("ffmpeg psnr failed: {}", stderr.lines().last().unwrap_or("unknown error")));
+        return Err(format!(
+            "ffmpeg psnr failed: {}",
+            stderr.lines().last().unwrap_or("unknown error")
+        ));
     }
 
     let stderr = String::from_utf8_lossy(&psnr_output.stderr);
@@ -1236,8 +1280,10 @@ fn calculate_psnr_fast(input: &str, output: &str) -> Result<f64, String> {
         }
     }
 
-    Err(format!("Failed to parse PSNR from ffmpeg output. Last line: {}",
-        stderr.lines().last().unwrap_or("(empty)")))
+    Err(format!(
+        "Failed to parse PSNR from ffmpeg output. Last line: {}",
+        stderr.lines().last().unwrap_or("(empty)")
+    ))
 }
 
 #[derive(Debug)]
@@ -1425,10 +1471,24 @@ pub fn gpu_coarse_search_with_log(
     log_cb: Option<&dyn Fn(&str)>,
 ) -> anyhow::Result<GpuCoarseResult> {
     let result = gpu_coarse_search_with_log_impl(
-        input, output, encoder, input_size, config, progress_cb, log_cb,
+        input,
+        output,
+        encoder,
+        input_size,
+        config,
+        progress_cb,
+        log_cb,
     );
     // Ensure temp output is always deleted, regardless of success/failure
-    let _ = std::fs::remove_file(output);
+    if let Err(err) = std::fs::remove_file(output) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            crate::progress_mode::emit_stderr(&format!(
+                "⚠️ Failed to remove GPU coarse-search temp output {}: {}",
+                output.display(),
+                err
+            ));
+        }
+    }
     result
 }
 
@@ -1522,7 +1582,11 @@ fn gpu_coarse_search_with_log_impl(
         }
     };
 
-    let skip_gpu_size_threshold: u64 = if config.ultimate_mode { 100 * 1024 } else { 500 * 1024 };
+    let skip_gpu_size_threshold: u64 = if config.ultimate_mode {
+        100 * 1024
+    } else {
+        500 * 1024
+    };
     let skip_gpu_duration_threshold: f32 = if config.ultimate_mode { 1.0 } else { 3.0 };
 
     const LARGE_FILE_THRESHOLD: u64 = 500 * 1024 * 1024;
@@ -1561,7 +1625,10 @@ fn gpu_coarse_search_with_log_impl(
                 skip_gpu_size_threshold / 1024
             )
         } else {
-            format!("duration too short ({:.1}s < {:.1}s)", quick_duration, skip_gpu_duration_threshold)
+            format!(
+                "duration too short ({:.1}s < {:.1}s)",
+                quick_duration, skip_gpu_duration_threshold
+            )
         };
         log_msg!("   ⚡ Skip GPU: {} → CPU-only mode", reason);
         return Ok(GpuCoarseResult {
@@ -1586,14 +1653,22 @@ fn gpu_coarse_search_with_log_impl(
     let is_very_long_video = quick_duration >= VERY_LONG_DURATION_THRESHOLD;
 
     let (sample_duration_limit, skip_parallel) = if is_very_large_file || is_very_long_video {
-        let limit = if config.ultimate_mode { 50.0_f32 } else { 30.0_f32 };
+        let limit = if config.ultimate_mode {
+            50.0_f32
+        } else {
+            30.0_f32
+        };
         log_msg!(
             "   ⚠️ Very large file detected → Conservative mode ({}s sample)",
             limit as u32
         );
         (limit, true)
     } else if is_large_file || is_long_video {
-        let limit = if config.ultimate_mode { 70.0_f32 } else { 45.0_f32 };
+        let limit = if config.ultimate_mode {
+            70.0_f32
+        } else {
+            45.0_f32
+        };
         log_msg!(
             "   📊 Large file detected → Sequential mode ({}s sample)",
             limit as u32
@@ -1679,7 +1754,15 @@ fn gpu_coarse_search_with_log_impl(
         } else {
             0
         };
-        let _ = std::fs::remove_file(&warmup_output);
+        if let Err(err) = std::fs::remove_file(&warmup_output) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                crate::progress_mode::emit_stderr(&format!(
+                    "⚠️ Failed to remove GPU warmup output {}: {}",
+                    warmup_output.display(),
+                    err
+                ));
+            }
+        }
         Ok(size)
     };
 
@@ -1833,63 +1916,76 @@ fn gpu_coarse_search_with_log_impl(
                     first_output.store(true, Ordering::Relaxed);
                 }
 
-                if let Ok(mut guard) = last_activity.lock() {
-                    *guard = Instant::now();
-                }
+                let mut guard = last_activity.lock().unwrap_or_else(|err| {
+                    crate::log_eprintln!(
+                        "⚠️  GPU heartbeat activity mutex was poisoned; recovering activity tracking state"
+                    );
+                    err.into_inner()
+                });
+                *guard = Instant::now();
 
-                if let Ok(line) = line {
-                    if let Some(val) = line.strip_prefix("out_time_us=") {
-                        if let Ok(time_us) = val.parse::<u64>() {
-                            if last_progress_time.elapsed().as_secs_f64() >= 1.0 {
-                                let current_secs = time_us as f64 / 1_000_000.0;
-                                let pct = (current_secs / actual_sample_duration as f64 * 100.0)
-                                    .min(100.0);
-                                let elapsed_secs = start_time.elapsed().as_secs_f64();
-                                let eta = if pct > 0.1 && current_secs > 0.0 && elapsed_secs > 0.0 {
-                                    let speed = current_secs / elapsed_secs;
-                                    if speed > 0.0 {
-                                        ((actual_sample_duration as f64 - current_secs) / speed)
-                                            .max(0.0) as u64
+                match line {
+                    Ok(line) => {
+                        if let Some(val) = line.strip_prefix("out_time_us=") {
+                            if let Ok(time_us) = val.parse::<u64>() {
+                                if last_progress_time.elapsed().as_secs_f64() >= 1.0 {
+                                    let current_secs = time_us as f64 / 1_000_000.0;
+                                    let pct = (current_secs / actual_sample_duration as f64 * 100.0)
+                                        .min(100.0);
+                                    let elapsed_secs = start_time.elapsed().as_secs_f64();
+                                    let eta = if pct > 0.1 && current_secs > 0.0 && elapsed_secs > 0.0 {
+                                        let speed = current_secs / elapsed_secs;
+                                        if speed > 0.0 {
+                                            ((actual_sample_duration as f64 - current_secs) / speed)
+                                                .max(0.0) as u64
+                                        } else {
+                                            0
+                                        }
                                     } else {
                                         0
-                                    }
-                                } else {
-                                    0
-                                };
-                                let speed = if current_secs > 0.0 {
-                                    start_time.elapsed().as_secs_f64() / current_secs
-                                } else {
-                                    0.0
-                                };
+                                    };
+                                    let speed = if current_secs > 0.0 {
+                                        start_time.elapsed().as_secs_f64() / current_secs
+                                    } else {
+                                        0.0
+                                    };
 
-                                let estimated_final_size = match std::fs::metadata(output) {
-                                    Ok(metadata) => {
-                                        let current_size = metadata.len();
-                                        fallback_logged = false;
-                                        (current_size as f64 / pct.max(1.0) * 100.0) as u64
-                                    }
-                                    Err(_) => {
-                                        if !fallback_logged {
-                                            crate::log_eprintln!(
-                                                "Using linear estimation (metadata unavailable)"
-                                            );
-                                            fallback_logged = true;
+                                    let estimated_final_size = match std::fs::metadata(output) {
+                                        Ok(metadata) => {
+                                            let current_size = metadata.len();
+                                            fallback_logged = false;
+                                            (current_size as f64 / pct.max(1.0) * 100.0) as u64
                                         }
-                                        (sample_input_size as f64 * (1.0 / pct.max(0.1)))
-                                            .min(sample_input_size as f64 * 10.0)
-                                            as u64
+                                        Err(_) => {
+                                            if !fallback_logged {
+                                                crate::log_eprintln!(
+                                                    "Using linear estimation (metadata unavailable)"
+                                                );
+                                                fallback_logged = true;
+                                            }
+                                            (sample_input_size as f64 * (1.0 / pct.max(0.1)))
+                                                .min(sample_input_size as f64 * 10.0)
+                                                as u64
+                                        }
+                                    };
+
+                                    crate::log_eprintln!("⏳ Progress: {:.1}% ({:.1}s / {:.1}s) - ETA: {}s - Speed: {:.2}x",
+                                        pct, current_secs, actual_sample_duration, eta, speed);
+
+                                    if let Some(cb) = progress_cb {
+                                        cb(crf, estimated_final_size);
                                     }
-                                };
-
-                                crate::log_eprintln!("⏳ Progress: {:.1}% ({:.1}s / {:.1}s) - ETA: {}s - Speed: {:.2}x",
-                                    pct, current_secs, actual_sample_duration, eta, speed);
-
-                                if let Some(cb) = progress_cb {
-                                    cb(crf, estimated_final_size);
+                                    last_progress_time = Instant::now();
                                 }
-                                last_progress_time = Instant::now();
                             }
                         }
+                    }
+                    Err(err) => {
+                        crate::log_eprintln!(
+                            "⚠️  Failed to read GPU encoder stdout progress stream: {}",
+                            err
+                        );
+                        break;
                     }
                 }
             }
@@ -1898,9 +1994,19 @@ fn gpu_coarse_search_with_log_impl(
         let status = child.wait().context("Failed to wait for ffmpeg")?;
 
         stop_signal.store(true, Ordering::Relaxed);
-        let _ = heartbeat_handle.join();
+        if let Err(payload) = heartbeat_handle.join() {
+            crate::log_eprintln!(
+                "⚠️  GPU heartbeat monitor thread panicked: {}",
+                describe_thread_panic(payload)
+            );
+        }
         if let Some(handle) = stderr_handle {
-            let _ = handle.join();
+            if let Err(payload) = handle.join() {
+                crate::log_eprintln!(
+                    "⚠️  GPU stderr capture thread panicked: {}",
+                    describe_thread_panic(payload)
+                );
+            }
         }
 
         if !status.success() {
@@ -1976,7 +2082,15 @@ fn gpu_coarse_search_with_log_impl(
                         Err(e) => Err(anyhow::anyhow!("{}", e)),
                     };
 
-                    let _ = std::fs::remove_file(&output_path);
+                    if let Err(err) = std::fs::remove_file(&output_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            crate::progress_mode::emit_stderr(&format!(
+                                "⚠️ Failed to remove GPU probe output {}: {}",
+                                output_path.display(),
+                                err
+                            ));
+                        }
+                    }
 
                     (crf, size)
                 })
@@ -2427,7 +2541,10 @@ fn gpu_coarse_search_with_log_impl(
             );
         } else {
             let stage3_step = if config.ultimate_mode { 0.1 } else { 0.5 };
-            log_msg!("   📍 Stage 3: Fine-tune with {:.1} step (quality ceiling detection)", stage3_step);
+            log_msg!(
+                "   📍 Stage 3: Fine-tune with {:.1} step (quality ceiling detection)",
+                stage3_step
+            );
 
             let mut offset = stage3_step;
             let mut consecutive_small_improvements = 0;
@@ -2707,7 +2824,15 @@ fn gpu_coarse_search_with_log_impl(
         if fine_tuned { "yes" } else { "no" }
     );
 
-    let _ = std::fs::remove_file(output);
+    if let Err(err) = std::fs::remove_file(output) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            crate::progress_mode::emit_stderr(&format!(
+                "⚠️ Failed to remove final GPU coarse-search temp output {}: {}",
+                output.display(),
+                err
+            ));
+        }
+    }
 
     Ok(GpuCoarseResult {
         gpu_boundary_crf,

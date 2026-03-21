@@ -88,14 +88,21 @@ start_elapsed_spinner() {
         done
     ) 2>/dev/null &
     SPINNER_PID=$!
-    disown "$SPINNER_PID" 2>/dev/null || true
+    if ! disown "$SPINNER_PID" 2>/dev/null; then
+        warn_shell_once "SPINNER_DISOWN" "elapsed-time spinner could not be detached cleanly; continuing."
+    fi
     
     # Ensure spinner is killed when bash exits (including on Ctrl+C)
     trap 'stop_elapsed_spinner' EXIT
 }
 stop_elapsed_spinner() {
     if [[ -n "$SPINNER_PID" ]]; then
-        ( kill "$SPINNER_PID" 2>/dev/null; wait "$SPINNER_PID" 2>/dev/null ) 2>/dev/null || true
+        if ! kill "$SPINNER_PID" 2>/dev/null; then
+            if kill -0 "$SPINNER_PID" 2>/dev/null; then
+                warn_shell_once "SPINNER_KILL" "failed to stop elapsed-time spinner cleanly."
+            fi
+        fi
+        wait "$SPINNER_PID" 2>/dev/null || true
         SPINNER_PID=""
     fi
     [[ "$ELAPSED_START" -eq 0 ]] && return
@@ -434,6 +441,8 @@ check_disk_space() {
 process_images() {
     [[ $IMG_COUNT -eq 0 ]] && return 0
     draw_separator "Processing Images ($IMG_COUNT)"
+    refresh_terminal_dimensions
+    ensure_wide_terminal_layout 120 140 42
     local args=(run --recursive --allow-size-tolerance)
     [[ "$ULTIMATE_MODE" == true ]] && args+=(--ultimate)
     [[ "$VERBOSE_MODE" == true ]] && args+=(--verbose)
@@ -472,6 +481,8 @@ process_images() {
 process_videos() {
     [[ $VID_COUNT -eq 0 ]] && return 0
     draw_separator "Processing Videos ($VID_COUNT)"
+    refresh_terminal_dimensions
+    ensure_wide_terminal_layout 120 140 42
     local args=(run --recursive --allow-size-tolerance)
     [[ "$ULTIMATE_MODE" == true ]] && args+=(--ultimate)
     [[ "$VERBOSE_MODE" == true ]] && args+=(--verbose)
@@ -565,6 +576,9 @@ show_summary() {
 }
 
 _main() {
+    normalize_cli_environment
+    ensure_wide_terminal_layout 120 140 42
+
     for arg in "$@"; do
         if [[ "$arg" == "--ultimate" ]]; then
             ULTIMATE_MODE=true
@@ -667,7 +681,11 @@ if [[ "$1" == "--internal-worker" ]]; then
 fi
 
 main() {
+    normalize_cli_environment
+    ensure_wide_terminal_layout 120 140 42
     export FORCE_COLOR=1
+    export CLICOLOR_FORCE=1
+    export MFB_GUI_LAUNCH="${MFB_GUI_LAUNCH:-1}"
     init_log
     export LOG_FILE
     export VERBOSE_LOG_FILE

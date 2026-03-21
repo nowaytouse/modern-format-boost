@@ -61,10 +61,8 @@ fn build_hdr_ffmpeg_args(detection: &VideoDetectionResult) -> Vec<String> {
     // -colorspace (matrix coefficients)
     let cs_str = match &detection.color_space {
         crate::detection_api::ColorSpace::BT2020 => Some("bt2020nc"),
-        crate::detection_api::ColorSpace::BT709  => Some("bt709"),
-        crate::detection_api::ColorSpace::Unknown(s) if !s.is_empty() && s != "unknown" => {
-            None
-        }
+        crate::detection_api::ColorSpace::BT709 => Some("bt709"),
+        crate::detection_api::ColorSpace::Unknown(s) if !s.is_empty() && s != "unknown" => None,
         _ => None,
     };
     if let Some(cs) = cs_str {
@@ -225,10 +223,17 @@ pub fn simple_convert(input: &Path, output_dir: Option<&Path>) -> Result<Convers
     let _temp_guard = shared_utils::conversion::TempOutputGuard::new(temp_path.clone());
     let output_size = execute_av1_lossless(&detection, &temp_path, thread_config.child_threads)?;
 
-    if !shared_utils::conversion::commit_temp_to_output_with_metadata(&temp_path, &output_path, true, Some(input))
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    if !shared_utils::conversion::commit_temp_to_output_with_metadata(
+        &temp_path,
+        &output_path,
+        true,
+        Some(input),
+    )
+    .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
-        return Err(VidQualityError::ConversionError("Failed to commit temporary file to output".to_string()));
+        return Err(VidQualityError::ConversionError(
+            "Failed to commit temporary file to output".to_string(),
+        ));
     }
 
     shared_utils::copy_metadata(input, &output_path);
@@ -408,8 +413,7 @@ pub fn auto_convert_with_cache(
 
     let (output_size, final_crf, attempts) = match strategy.target {
         TargetVideoFormat::Ffv1Mkv => {
-            let size =
-                execute_ffv1_conversion(&detection, &temp_path, config.child_threads)?;
+            let size = execute_ffv1_conversion(&detection, &temp_path, config.child_threads)?;
             (size, 0.0, 0)
         }
         TargetVideoFormat::Av1Mp4 => {
@@ -419,8 +423,7 @@ pub fn auto_convert_with_cache(
                 } else {
                     info!("   🚀 Using AV1 Mathematical Lossless Mode");
                 }
-                let size =
-                    execute_av1_lossless(&detection, &temp_path, config.child_threads)?;
+                let size = execute_av1_lossless(&detection, &temp_path, config.child_threads)?;
                 (size, 0.0, 0)
             } else {
                 let vf_args = shared_utils::get_ffmpeg_dimension_args(
@@ -451,39 +454,51 @@ pub fn auto_convert_with_cache(
                 }
 
                 let ultimate = flag_mode.is_ultimate();
-                
-                // 🚀 CRF Hint Logic: Use cached best CRF if available for "warm start"
-                let initial_crf = if let Some(hint) = detection.precision.last_best_crf {
-                    info!("   💡 Using cached CRF hint: {:.1} (warm start)", hint);
-                    hint
-                } else if let Some(hint) = shared_utils::crf_constants::get_global_last_hit_crf_av1() {
-                    info!("   💡 Using global last hit CRF: {:.1} (warm start)", hint);
-                    hint
+
+                let predicted_crf = calculate_matched_crf(&detection)? as f32;
+                let warm_start_crf = if let Some(hint) = detection.precision.last_best_crf {
+                    info!("   💡 Using cached CRF hint: {:.1} (warm start only)", hint);
+                    Some(hint)
+                } else if let Some(hint) = detection.precision.last_best_effort_crf {
+                    info!(
+                        "   💡 Using cached best-effort CRF hint: {:.1} (warm start only)",
+                        hint
+                    );
+                    Some(hint)
+                } else if let Some(hint) =
+                    shared_utils::crf_constants::get_global_last_hit_crf_av1()
+                {
+                    info!("   💡 Using global last hit CRF: {:.1} (warm start only)", hint);
+                    Some(hint)
                 } else {
-                    calculate_matched_crf(&detection)? as f32
+                    None
                 };
+                let search_crf = warm_start_crf.unwrap_or(predicted_crf);
                 info!(
-                    "   {} {}: CRF {:.1}",
+                    "   {} {}: base CRF {:.1} → search anchor {:.1}",
                     if ultimate { "🔥" } else { "🔬" },
                     flag_mode.description_en(),
-                    initial_crf
+                    predicted_crf,
+                    search_crf
                 );
                 let explore_result = if ultimate {
-                    shared_utils::explore_av1_with_gpu_coarse_ultimate(
+                    shared_utils::explore_av1_with_gpu_coarse_ultimate_warm_start(
                         input_path,
                         &temp_path,
                         vf_args,
-                        initial_crf as f32,
+                        predicted_crf,
+                        warm_start_crf,
                         ultimate,
                         config.allow_size_tolerance,
                         config.child_threads,
                     )
                 } else {
-                    shared_utils::explore_av1_with_gpu_coarse_full(
+                    shared_utils::explore_av1_with_gpu_coarse_full_warm_start(
                         input_path,
                         &temp_path,
                         vf_args,
-                        initial_crf as f32,
+                        predicted_crf,
+                        warm_start_crf,
                         ultimate,
                         config.force_ms_ssim_long,
                         config.allow_size_tolerance,
@@ -508,15 +523,17 @@ pub fn auto_convert_with_cache(
                         None => {
                             warn!("   ⚠️  SSIM not measured, cannot verify quality");
                             return Err(VidQualityError::GeneralError(
-                                "Quality verification failed: SSIM not measured".to_string()
+                                "Quality verification failed: SSIM not measured".to_string(),
                             ));
                         }
                     };
                     let threshold = explore_result.actual_min_ssim;
                     let video_stream_compressed = explore_result.output_video_stream_size
-                        < explore_result.input_video_stream_size ||
-                        (config.allow_size_tolerance && 
-                         (explore_result.output_video_stream_size as i64 - explore_result.input_video_stream_size as i64) < 1024 * 1024);
+                        < explore_result.input_video_stream_size
+                        || (config.allow_size_tolerance
+                            && (explore_result.output_video_stream_size as i64
+                                - explore_result.input_video_stream_size as i64)
+                                < 1024 * 1024);
                     let total_file_compressed = explore_result.output_size < detection.file_size;
                     let _total_size_ratio = if detection.file_size > 0 {
                         explore_result.output_size as f64 / detection.file_size as f64
@@ -540,9 +557,9 @@ pub fn auto_convert_with_cache(
                             } else {
                                 0.0
                             };
-                            
+
                             use shared_utils::modern_ui::colors::*;
-                            
+
                             // Use KB + 1 decimal for streams < 1 MB so displayed sizes match the percentage (0.07→0.08 MB rounded looked like +14%).
                             let base_msg = if input_b < 1024.0 * 1024.0 {
                                 format!(
@@ -563,15 +580,21 @@ pub fn auto_convert_with_cache(
                                 stream_change_pct
                             )
                             };
-                            
+
                             // Create beautiful single-line format with visual separators
                             let additional_info = if total_file_compressed {
-                                format!("{}│{} Total file smaller but video stream larger", DIM, RESET)
+                                format!(
+                                    "{}│{} Total file smaller but video stream larger",
+                                    DIM, RESET
+                                )
                             } else {
                                 format!("{}│{} Total file and video stream both larger", DIM, RESET)
                             };
-                            
-                            let final_msg = format!("{} {} {}│{} File may already be highly optimized", base_msg, additional_info, DIM, RESET);
+
+                            let final_msg = format!(
+                                "{} {} {}│{} File may already be highly optimized",
+                                base_msg, additional_info, DIM, RESET
+                            );
                             warn!("   {}", final_msg);
                             (
                                 format!(
@@ -623,7 +646,10 @@ pub fn auto_convert_with_cache(
                                 "Output discarded (quality/size check failed)".to_string(),
                             )
                         };
-                    warn!("   ⚠️  {} │ 🛡️  {} │ 🗑️  {}", fail_message, protect_msg, delete_msg);
+                    warn!(
+                        "   ⚠️  {} │ 🛡️  {} │ 🗑️  {}",
+                        fail_message, protect_msg, delete_msg
+                    );
 
                     // Keep/discard by total file size only (video stream is internal metric).
                     if shared_utils::should_keep_apple_fallback_hevc_output(
@@ -673,7 +699,11 @@ pub fn auto_convert_with_cache(
                     }
 
                     if let Err(e) = std::fs::remove_file(&temp_path) {
-                        warn!("Failed to clean up temp file {}: {}", temp_path.display(), e);
+                        warn!(
+                            "Failed to clean up temp file {}: {}",
+                            temp_path.display(),
+                            e
+                        );
                     }
                     info!("   🗑️  {}", delete_msg);
 
@@ -712,7 +742,7 @@ pub fn auto_convert_with_cache(
                         None => {
                             warn!("   ⚠️  MS-SSIM marked as failed but score not available");
                             return Err(VidQualityError::GeneralError(
-                                "MS-SSIM verification failed: score not measured".to_string()
+                                "MS-SSIM verification failed: score not measured".to_string(),
                             ));
                         }
                     };
@@ -723,7 +753,9 @@ pub fn auto_convert_with_cache(
                         && !source_is_gif
                         && shared_utils::is_apple_incompatible_video_codec(detection.codec.as_str())
                     {
-                        warn!("   ⚠️  APPLE COMPAT FALLBACK (not full success): quality below target");
+                        warn!(
+                            "   ⚠️  APPLE COMPAT FALLBACK (not full success): quality below target"
+                        );
                         warn!(
                             "   Keeping best-effort output: last attempt CRF {:.1} ({} iterations), file is AV1 and importable",
                             explore_result.optimal_crf,
@@ -783,7 +815,10 @@ pub fn auto_convert_with_cache(
                         output_size: detection.file_size,
                         size_ratio: 1.0,
                         success: false,
-                        message: format!("Skipped: MS-SSIM {:.4} below target {:.2}", ms_ssim_score, explore_result.actual_min_ssim),
+                        message: format!(
+                            "Skipped: MS-SSIM {:.4} below target {:.2}",
+                            ms_ssim_score, explore_result.actual_min_ssim
+                        ),
                         final_crf: explore_result.optimal_crf,
                         exploration_attempts: explore_result.iterations as u8,
                     });
@@ -800,28 +835,49 @@ pub fn auto_convert_with_cache(
         _ => unreachable!("AV1 tool should not return HEVC target"),
     };
 
-    // In AV1 conversion logic, the explore_result wasn't explicitly captured in a way that's shared across all branches in current code, 
+    // In AV1 conversion logic, the explore_result wasn't explicitly captured in a way that's shared across all branches in current code,
     // but the final_crf and output_size were. For caching we want the full result if possible.
     // ... (This might need a bit more refactor if we want the full ExploreResult here)
     // For now, if we have final_crf and output_size, we can still update.
-    
-    // 💾 Update cache with the new best CRF
-    if success_status_for_cache(strategy.target, &explore_result_opt) && final_crf > 0.0 {
+
+    let cache_exact_hint = success_status_for_cache(strategy.target, &explore_result_opt);
+    let cache_best_effort_hint =
+        best_effort_status_for_cache(strategy.target, &explore_result_opt, final_crf);
+
+    if cache_exact_hint && final_crf > 0.0 {
         shared_utils::crf_constants::update_global_last_hit_crf_av1(final_crf);
     }
     if let Some(cache) = cache {
-        if success_status_for_cache(strategy.target, &explore_result_opt) && final_crf > 0.0 {
-            detection.precision.last_best_crf = Some(final_crf);
-            if let Err(e) = cache.store_video_analysis(input, &detection) {
-                tracing::debug!("Failed to update video cache: {}", e);
+        if cache_exact_hint || cache_best_effort_hint {
+            if cache_exact_hint {
+                detection.precision.last_best_crf = Some(final_crf);
+                detection.precision.last_best_effort_crf = None;
             } else {
-                tracing::debug!("Updated video cache with best CRF: {:.1}", final_crf);
+                detection.precision.last_best_effort_crf = Some(final_crf);
+            }
+            if let Err(e) = cache.store_video_analysis(input, &detection) {
+                tracing::warn!("Failed to update video cache hint: {}", e);
+            } else {
+                tracing::debug!(
+                    "Updated video cache with {} CRF hint: {:.1}",
+                    if cache_exact_hint {
+                        "exact"
+                    } else {
+                        "best-effort"
+                    },
+                    final_crf
+                );
             }
         }
     }
 
-    if !shared_utils::conversion::commit_temp_to_output_with_metadata(&temp_path, &output_path, config.force, Some(input))
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    if !shared_utils::conversion::commit_temp_to_output_with_metadata(
+        &temp_path,
+        &output_path,
+        config.force,
+        Some(input),
+    )
+    .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
         info!("⏭️ Output was created concurrently, skipping overwrite");
         return Ok(ConversionOutput {
@@ -846,8 +902,11 @@ pub fn auto_convert_with_cache(
 
     let input_stream_info = shared_utils::extract_stream_sizes(input);
     let output_stream_info = shared_utils::extract_stream_sizes(&output_path);
-    let verify_result =
-        shared_utils::verify_pure_media_compression(&input_stream_info, &output_stream_info, config.allow_size_tolerance);
+    let verify_result = shared_utils::verify_pure_media_compression(
+        &input_stream_info,
+        &output_stream_info,
+        config.allow_size_tolerance,
+    );
 
     if output_stream_info.container_overhead > 10000 {
         info!(
@@ -993,10 +1052,10 @@ pub fn auto_convert_with_cache(
 
     if config.should_delete_original() {
         if let Err(e) = shared_utils::conversion::safe_delete_original(
-                input,
-                &output_path,
-                shared_utils::conversion::MIN_OUTPUT_SIZE_BEFORE_DELETE_VIDEO,
-            ) {
+            input,
+            &output_path,
+            shared_utils::conversion::MIN_OUTPUT_SIZE_BEFORE_DELETE_VIDEO,
+        ) {
             warn!("   ⚠️  Safe delete failed: {}", e);
         } else {
             info!("   🗑️  Original deleted (integrity verified)");
@@ -1030,8 +1089,28 @@ pub fn auto_convert_with_cache(
     })
 }
 
-fn success_status_for_cache(target: TargetVideoFormat, explore_result: &Option<shared_utils::ExploreResult>) -> bool {
-    matches!(target, TargetVideoFormat::Av1Mp4) && explore_result.as_ref().map(|r| r.quality_passed).unwrap_or(false)
+fn success_status_for_cache(
+    target: TargetVideoFormat,
+    explore_result: &Option<shared_utils::ExploreResult>,
+) -> bool {
+    matches!(target, TargetVideoFormat::Av1Mp4)
+        && explore_result
+            .as_ref()
+            .map(|r| r.quality_passed)
+            .unwrap_or(false)
+}
+
+fn best_effort_status_for_cache(
+    target: TargetVideoFormat,
+    explore_result: &Option<shared_utils::ExploreResult>,
+    final_crf: f32,
+) -> bool {
+    matches!(target, TargetVideoFormat::Av1Mp4)
+        && final_crf > 0.0
+        && explore_result
+            .as_ref()
+            .map(|r| !r.quality_passed)
+            .unwrap_or(false)
 }
 
 pub fn calculate_matched_crf(detection: &VideoDetectionResult) -> Result<u8> {
