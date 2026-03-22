@@ -201,7 +201,8 @@ pub fn append_mfb_branding(path: &Path) -> io::Result<()> {
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
             format!("AppleScript failed: {}", err),
         ));
     }
