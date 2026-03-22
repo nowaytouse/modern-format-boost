@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 **Version scheme:** As of this release, the project uses **0.8.x** versioning (replacing the previous 8.x scheme).
 
+## [0.10.90] - 2026-03-22
+
+### Fixed
+- 🔄 **Intelligent Checkpoint & Resume Reset**: Deleting a manually created output directory (e.g. `_optimized`) now correctly triggers a full re-conversion of the source directory, even in resume mode. The system now detects when the "optimized" destination is missing and clears stale progress state to ensure synchronization between source and output.
+- 🧪 **MS-SSIM/VMAF Quality Verification Re-engineering**: 
+    - **Exit Code Tolerance**: Prefers prioritized stdout JSON parsing over exit-code checks, eliminating false "Pixel format incompatibility" errors on legitimate HDR/10-bit video streams.
+    - **Chroma Resolution Guard**: Implemented a safety threshold (256×256 min) for MS-SSIM chroma channels. Fails with Y-only scoring instead of crashing on small-resolution chroma planes (downsampling protection).
+    - **False Error Suppression**: Tightened stderr parsing to ignore harmless logging fragments (like codec descriptions/metadata headers) that previously triggered false quality verification failures.
+
+### Refined
+- 🧹 **Housekeeping & Code Quality**: Resolved several Clippy lints and compiler warnings (redundant closures, manual clamps, identical branches, and signature mismatches in tests).
+
+## [0.10.89] - 2026-03-22
+
+### ✨ Features
+- 🎞️ **HDR10+ Dynamic Metadata Retention**: Full support for extracting SMPTE 2094-40 metadata via `hdr10plus_tool` and injecting it into x265 outputs via `--dhdr10-info`.
+- 🛠️ **Testing Bypass**: Enhanced the `--force` flag to explicitly bypass the "already modern format" skip logic, enabling metadata retention testing on existing HEVC/AV1 content.
+- 🛡️ **Robust Extraction Strategy**: Implemented a "Strict-first, Skip-validation-fallback" strategy for HDR10+ extraction. The tool now prioritizes standard-compliant parsing but will gracefully fallback for real-world files with minor metadata quirks.
+
+### Fixed
+- 🧪 **MS-SSIM/VMAF Exit Code Tolerance**: Fixed false "Pixel format incompatibility" errors in quality verification. The ffmpeg libvmaf pipeline now parses stdout for valid JSON results regardless of exit code, since ffmpeg can return non-zero even when metrics are successfully computed.
+- 📐 **Chroma Channel Resolution Guard**: Added minimum resolution check (256×256) for U/V chroma MS-SSIM channels. libvmaf MS-SSIM requires multi-scale downsampling and fails with "scale below 1x1" on small chroma planes. Now gracefully falls back to Y-only MS-SSIM instead of reporting a cryptic error.
+- 🔍 **False Error Detection Fix**: Tightened stderr error matching — previously `stderr.contains("format")` triggered on harmless ffmpeg log lines (e.g. codec format descriptions), causing false "Pixel format incompatibility" reports on every HDR video.
+
+## [0.10.88] - 2026-03-22
+
 ## [0.10.87] - 2026-03-22
 
 ### Fixed
@@ -125,54 +151,206 @@ All notable changes to this project will be documented in this file.
 - 🎯 **PNG Quantization Detection (Meme Score v3)**: Added RGB-weighted banding analysis and dithering recognition for improved icons/pixel-art accuracy.
 - ✨ **AV1 Tools Parity**: Brought `img-av1` and `vid-av1` up to feature parity with HEVC tools, including unified finalization checks.
 
+## [0.10.76] - 2026-03-20
+
+### 🐛 Bug Fixes
+- Fix VMAF/SSIM/PSNR filter graph -22 EINVAL on odd-dimension video
+
+## [0.10.75] - 2026-03-19
+
+### 🐛 Bug Fixes
+- Fix stride bias in color frequency distribution sampling
+
+## [0.10.74] - 2026-03-19
+
+### ✨ Features
+- Add disk space pre-check to img-hevc
+
+### 🐛 Bug Fixes
+- Script menu flow and disk space pre-check integration
+
+### 🔨 Other Changes
+- PNG quantization heuristic accuracy overhaul
+- nightly: Restore GitHub dependencies for latest iterations
+- main: Restore crates.io dependencies for stable production use
+
+## [0.10.73] - 2026-03-19
+
+### 🐛 Bug Fixes
+- Compilation warnings fixed and unified version management
+
+### 🔨 Other Changes
+- nightly: Restore GitHub dependencies for latest iterations
+
+## [0.10.72] - 2026-03-16
+
+### ✨ Features
+- unified version management system
+- main branch uses stable crates.io dependencies
+- nightly branch uses GitHub dependencies for latest iterations
+- Enhanced cache system v3 with content fingerprint and integrity verification
+
+### 🐛 Bug Fixes
+- Fix ICC Profile & Metadata Preservation
+
+### 📝 Documentation
+- clarify nightly-only GitHub dependencies in Cargo.toml
+
+## [0.10.71] - 2026-03-16
+
+### 🐛 Bug Fixes
+- Complete metadata preservation fix
+
+## [0.10.69] - 2026-03-16
+
+### 🐛 Bug Fixes
+- enable metadata preservation by default (v0.10.69)
+
+## [0.10.68] - 2026-03-16
+
+### 🐛 Bug Fixes
+- comprehensive metadata preservation across all platforms (v0.10.68)
+
+## [0.10.67] - 2026-03-16
+
+### 🐛 Bug Fixes
+- preserve file creation time and clean log output (v0.10.67)
+- resolve all clippy warnings in workspace
+- clippy warnings - simplify logic and add allow attributes
+
+## [0.10.66] - 2026-03-22
+
+### 🐛 Bug Fixes
+- correct HEIC security limits API usage + restore fallback 2 (v0.10.66)
+- enable v1_21 in shared_utils default feature (critical fix)
+- enable v1_21 feature in img_hevc/img_av1 + increase HEIC limits to 15GB (v0.10.66)
+- remove LIBHEIF_SECURITY_LIMITS env var, use API-level limits only
+
+### 📝 Documentation
+- integrate core historical release notes (v0.10.66, v0.10.64, v0.10.9) into unified changelog
+
+## [0.10.65] - 2026-03-15
+
+### 🐛 Bug Fixes
+- apply HEIC security limits before reading file (v0.10.65)
+
+## [0.10.64] - 2026-03-15
+
+### ✨ Features
+- ci: restore release workflow and add v0.10.64 release notes
+
+### 🐛 Bug Fixes
+- remove .clippy.toml from .gitignore (should be tracked)
+
+### 🔨 Other Changes
+- Remove AI tool config folders from Git tracking
+
+### 🚀 Performance & Refactoring
+- bump version to 0.10.64
+
+## [0.10.63] - 2026-03-15
+
+### 🐛 Bug Fixes
+- Fix compilation warning in nightly branch
+
+### 🔨 Other Changes
+- Increase HEIC security limits
+
+## [0.10.62] - 2026-03-15
+
+### ✨ Features
+- Add WebP/AVIF lossless detection verification
+
+### 🔨 Other Changes
+- Unify dependencies to GitHub nightly sources
+
+## [0.10.61] - 2026-03-15
+
+### 🔨 Other Changes
+- Bind cache version to program version for automatic invalidation
+
+## [0.10.60] - 2026-03-15
+
+### 🔨 Other Changes
+- Log level optimization + dependency updates
+
+## [0.10.59] - 2026-03-15
+
+### ✨ Features
+- enhance detect_animation with ffprobe/libavformat fallback
+- implement global CRF warm start cache for video and dynamic images
+
+### 🐛 Bug Fixes
+- Cache version control + HEIC lossless detection fix
+- set LIBHEIF_SECURITY_LIMITS at global program entry points
+- final V4 cleanup, remove panic and restore security limits
+- complete brand list (heix, hevc, hevx) and add diagnostic tag V3
+- add robust fallback to read_from_file and verify security limits
+- use numeric value for LIBHEIF_SECURITY_LIMITS to prevent NoFtypBox error
+- remove extension fallback from format detection to prevent NoFtypBox false errors
+- unnecessary parentheses around assigned value
+
+### 🚀 Performance & Refactoring
+- rename to analyze_heic_file_v4 and add V4 diagnostic tags
+- fully trust ffprobe for ISOBMFF formats like AVIF to avoid false positives
+- update gitignore for local caches and tool configs
+
+## [0.10.57] - 2026-03-15
+
+### ✨ Features
+- implement Video CRF search hint (warm start) v0.10.57
+- implement robust persistent cache with nanosecond change detection and SQL migration
+- implement 3-stage cross-audit with deep byte-level bitstream investigation
+
+### 🐛 Bug Fixes
+- resolve compilation errors and implement internal deep byte-research for joint audit
+- resolve GIF parser desync and implement performance-optimized Joint Audit
+
+## [0.10.52] - 2026-03-15
+
+### 🐛 Bug Fixes
+- simplify image classifiers usage and log all fallbacks
+
+### 🔨 Other Changes
+- tune: sharpen gif meme-score for stickers and social-cache names
+- tune: refine gif meme-score heuristics for tiny stickers
+
+### 🚀 Performance & Refactoring
+- bump version to 0.10.52 and perfected meme scoring mechanism
+
+## [0.10.51] - 2026-03-14
+
+### 🚀 Performance & Refactoring
+- remove dynamic compression adjustment and legacy routing (v0.10.51)
+
+## [0.10.50] - 2026-03-14
+
+### ✨ Features
+- explicit size units in logs (v0.10.50)
+
+## [0.10.49] - 2026-03-14
+
+### ✨ Features
+- Add HEVC transquant_bypass detection and mp4parse dependency
+- add lossless HEIC/HEIF to JXL conversion route
+
+### 🐛 Bug Fixes
+- release: v0.10.49 - README overhaul and HEIC security fix
+- enrich analysis cache and fix UI labels
+- silence cache debug logs and prevent stack overflow
+- restore safe fallback behavior for corrupted media files
+- correct HEIC/HEIF skip logic to match WebP/AVIF pattern
+
+## [0.10.46] - 2026-03-14
+
+### ✨ Features
+- lossless routing for WebP/AVIF/TIFF → JXL; exclude HEIC/HEIF
+
+### 🐛 Bug Fixes
+- release v0.10.46 with enhanced modern-lossy-skip and heuristic fix
+
+
 ## [0.10.45] - 2026-03-14
-
-## [0.10.66] - 2026-03-12
-
-### Fixed
-- 🔓 **HEIC Security Limits (Critical - Complete Fix)**: Correctly implemented security limits with proper API usage.
-- **Root Cause Analysis**: Fixed issues where v0.10.65 used non-existent APIs and failed to propagate the `v1_21` feature flag.
-- **Solution**: Implemented the correct three-step API (`HeifContext::new()` → `set_security_limits()` → `read_bytes()`).
-- **Feature Propagation**: Added `v1_21` to default features in `shared_utils`, `img_hevc`, and `img_av1`.
-- **Limits Increased**: Memory 15GB (was 7GB), `ipco` boxes 50,000 (was 10,000).
-- **Fallback Strategy**: Restored complete 3-layer fallback (main → `ftyp` scan → file read). Fixes "Maximum number of child boxes (100) in 'ipco' box exceeded" errors.
-- 🔧 **Code Quality**: Fixed all clippy warnings in library code (simplified logic, fixed lazy evaluations).
-
-### Technical Details
-- **Correct API Usage**:
-  ```rust
-  let mut ctx = HeifContext::new()?;           // 1. Create empty context
-  ctx.set_security_limits(&limits)?;           // 2. Set limits BEFORE reading
-  ctx.read_bytes(&data)?;                      // 3. Read with limits applied
-  ```
-- **Security Limits**: `max_total_memory`: 15GB, `max_children_per_box`: 50,000, `max_items`: 500,000, `max_components`: 50,000.
-
-### Added
-- `verify_heic_config.sh`: Verification script to check all HEIC security configurations.
-- `HEIC_SECURITY_CONFIG.md`: Comprehensive documentation of HEIC security configuration.
-
-## [0.10.64] - 2026-03-11
-
-### Highlights (v0.10.9 → v0.10.64)
-- 🔒 **Security & Privacy**: Permanently removed AI tool configs from Git history (1,724 commits cleaned; repo size reduced to 78MB).
-- 🔓 **HEIC Processing**: Increased security limits (6GB memory, 10k `ipco` children). Fixed lossless detection cache bug for `RExt` profile + 4:4:4 chroma.
-- 🎯 **Quality & Detection**: 3D Quality Gate (VMAF-Y ≥93.0, PSNR-UV ≥35.0, CAMBI ≤5.0). 0.01-precision CRF fine-tuning with sprint & backtrack optimization.
-- 🚀 **Performance**: Global CRF cache with warm start; Cache version binding for auto-invalidation; JPEG fast path header analysis.
-- 📦 **Dependencies**: Branch strategy finalized (Main stable vs Nightly GitHub sources).
-- 🎨 **UI & Logging**: 24-bit TrueColor UI with video milestones (V:, X:, P:, I:). Unified error system with classification.
-- 🔧 **Technical**: Unique 8-char UUID temp files; Apple ecosystem support (AAE sidecars, iPhone VFR, iCloud metadata).
-
-## [0.10.9] - 2025-12-28
-
-### Release v0.10.9
-- **Robust ImageMagick Fallback Pipeline**: Fixed a critical logic bug where the ImageMagick fallback was never called for `img-hevc` and `img-av1` after direct `cjxl` failure.
-- **Enhanced Grayscale ICC Conflict Handling**: Optimized recovery for grayscale images with incompatible RGB ICC profiles (stripping profiles and attempting 16-bit/8-bit conversion).
-- **Fixed Silent Failures**: Added detailed logging for multi-attempt fallbacks (✅/❌ status icons).
-- **Broader Error Detection**: Expanded `is_decode_or_pixel_cjxl_error` to catch more pixel data and decoding errors.
-- **Code Quality**: Resolved unused variable compiler warnings.
-
-
-
 
 ### Mega-Release: Cumulative Evolution (v0.10.9 → v0.10.45)
 
@@ -518,16 +696,12 @@ All notable changes to this project will be documented in this file.
 
 ## [0.10.21] - 2026-03-11
 
-### Changed
-- **Standardized 1MB File Size Threshold**: Unified all 1MB size threshold checks across the codebase to exactly `1_048_576` bytes instead of using ambiguous limits (like `1_000_000`, `1000 * 1000`, or `1024 * 1024`).
-- **Translation**: Unified log messaging and CLI outputs. Removed all internal Simplified Chinese console messages (e.g. from `pure_media_verifier.rs` and `stream_size.rs`) to full English representation logic for better integration and consistency across regions.
-
-## [0.10.21] - 2026-03-11
-
 ### Fixed
 - **Ctrl+C Bypass Bug**: Fixed a severe issue where intercepting Ctrl+C failed to suspend active processing tasks. Previously, the confirmation prompt was displayed on a separate background thread without locking or notifying the `rayon` thread pool or global output buffers. Working tasks continued executing (and spamming the UI) while the prompt awaited user input. Now, `ctrlc_guard` explicitly exports its blocking state, intercepting both UI log emissions and core work allocation loops natively, effectively pausing all resource consumption until the user decides.
 
 ### Changed
+- **Standardized 1MB File Size Threshold**: Unified all 1MB size threshold checks across the codebase to exactly `1_048_576` bytes instead of using ambiguous limits (like `1_000_000`, `1000 * 1000`, or `1024 * 1024`).
+- **Translation**: Unified log messaging and CLI outputs. Removed all internal Simplified Chinese console messages (e.g. from `pure_media_verifier.rs` and `stream_size.rs`) to full English representation logic for better integration and consistency across regions.
 - **Deep UI Modernization & TrueColor Integration**: Revamped terminal aesthetics across the application. Added full RGB 24-bit TrueColor constants (`MFB_Blue`, `MFB_Purple`, `MFB_Pink`, `MFB_Green`) to `modern_ui.rs`.
 - **Card-based Terminal Output**: Upgraded static data displays to sophisticated rounded-corner "Card" styles featuring the project's brand color, underline emphasis, and precision spacing.
 - **Summary Report Overhaul**: The end-of-batch Summary Report was transformed from a plain ASCII table to a stunning modern UI container, enhancing data legibility with semantic colors (Red, Green, Yellow) that dynamically correspond to the run's success rate and file size reductions.
@@ -1650,3 +1824,1905 @@ All changes below are since 8.7.0.
 
 ## [8.1.0] - 2026-02-15
 - Initial release of the `modern_format_boost` Rust rewrites.
+
+## 📜 Historical Archive (Pre-8.1.0 Foundation Era)
+This section reconstructs the detailed development history, transforming 1400+ raw commit logs into structured release milestones.
+
+## [8.0.0] - 2026-02-20
+
+### ✨ Features
+- Add JXL container to codestream converter for iCloud Photos compatibility
+- Add Brotli EXIF repair tool
+- Add Brotli EXIF corruption prevention to main pipeline
+
+### 🐛 Bug Fixes
+- Fix directory structure preservation and enhance content-aware detection
+- 🔥 v8.0: Unified Progress Bar & Robustness Overhaul - Created UnifiedProgressBar in shared_utils - Migrated imgquality and video_explorer to unified progress system - Fixed high-risk unwrap() calls in production code - Cleaned up redundant UI path references
+- Fix pipe buffer deadlock in x265 encoder and update dependencies
+- Add JXL Container Fix Only mode to UI
+- Improve JXL container fixer with organized backups and precise detection
+- Ensure complete metadata preservation following shared_utils pattern
+- Improve metadata preservation in Brotli EXIF fix
+- Revert: Remove -fixBase (ineffective for Brotli corruption)
+- Remove -all:all from XMP merge to prevent Brotli corruption
+- preserve DateCreated in Brotli EXIF repair without re-introducing corruption
+- add Brotli EXIF Fix option to drag-and-drop menu
+- remove imprecise JXL Container Fix option
+- improve file iteration reliability in Brotli EXIF fix script
+- add -warning flag to exiftool for reliable Brotli detection
+- Content-aware extension correction and on-demand structural repair
+- Replace all Chinese text with English
+- Add ImageMagick identify fallback for WebP/GIF animation duration
+
+### 📝 Documentation
+- clarify design decision to keep -all:all for maximum information preservation
+
+### 🔨 Other Changes
+- 清理: 删除110+个临时测试脚本
+- 清理: 删除临时清理脚本
+- 🔒 元数据安全性修复：金标准重构 + 源头预防 Brotli 损坏
+- 🍎 Apple 兼容模式条件化修复：Brotli 元数据损坏问题 100% 解决
+- Enhance HEIC detection and smart correction handling
+- Update dependencies to latest versions
+- Update dependencies: tempfile 3.20, proptest 1.7
+
+### 🚀 Performance & Refactoring
+- Remove temporary analysis logs and test artifacts after v8.0.0 release
+- Clarify JXL backup mechanism and add cleanup tool
+
+## [7.9.11] - 2026-02-07
+
+### 🔨 Other Changes
+- 🔥 v7.9.11: Use FfmpegProcess to prevent FFmpeg pipe deadlock
+
+## [7.9.10] - 2026-02-07
+
+### 🔨 Other Changes
+- 🔥 v7.9.10: 用心跳检测替代FFmpeg超时机制
+
+## [7.9.9] - 2026-02-07
+
+### 🐛 Bug Fixes
+- 🔥 v7.9.9: Fix HEIC SecurityLimitExceeded and FFmpeg hang issues
+
+## [7.9.4] - 2026-02-05
+
+### ✨ Features
+- improve logging for fallback copy on conversion failure (v7.9.4)
+- content-aware format detection and remediation tools for PNG/JPEG mismatch
+
+### 🐛 Bug Fixes
+- 🛠️ 综合修复与性能优化 / Comprehensive Fixes & Enhancements
+
+### 🔨 Other Changes
+- Update files
+
+## [7.9.3] - 2026-02-01
+
+### 🐛 Bug Fixes
+- replace unreliable extension checks with robust ffprobe content detection (v7.9.3)
+
+## [7.9.2] - 2026-02-01
+
+### 🐛 Bug Fixes
+- resolve temp file race conditions using tempfile crate (v7.9.2)
+- comprehensive temp file safety audit and refactor (v7.9.2)
+
+## [7.8.2] - 2026-01-31
+
+### 🐛 Bug Fixes
+- 🔧 Fix CJXL large image encoding failure (v7.8.2)
+- prevent uppercase media files from being copied as non-media
+- comprehensive fix for case-insensitive file extension handling across scripts and tools
+
+### 📝 Documentation
+- Anglicize project: Translate UI, logs, errors and docs to English
+
+### 🔨 Other Changes
+- Backup before Anglicization
+
+## [7.8.1] - 2026-01-21
+
+### 🐛 Bug Fixes
+- 🔧 v7.8.1: Fix 3 critical BUGs with safe testing
+
+## [7.8.0] - 2026-01-21
+
+### ✨ Features
+- v7.8 quality improvements - unified logging, modular architecture, zero warnings
+
+### 🐛 Bug Fixes
+- 🔧 v7.8: 修复关键统计BUG - JXL转换应用1%容差机制
+
+### 🔨 Other Changes
+- 🎯 v7.8: 优化容差为1%，符合精确控制理念
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.8: 完成容差机制和GIF修复验证
+
+## [7.7.0] - 2026-01-20
+
+### 🔨 Other Changes
+- 🔥 v7.7: Universal Heartbeat System - Phase 1-3 Complete
+- 🔥 v7.7: Universal Heartbeat - Phase 2 Complete (Tasks 7-9)
+- 🔥 v7.7: Universal Heartbeat - Phase 3 Complete (Tasks 10-12)
+- run rustfmt on entire project
+
+## [7.6.0] - 2026-01-20
+
+### ✨ Features
+- MS-SSIM性能优化 - 10倍速度提升
+
+## [7.5.1] - 2026-01-20
+
+### 🐛 Bug Fixes
+- 🔴 CRITICAL FIX v7.5.1: MS-SSIM freeze for long videos
+- Add v7.5.1 freeze fix test scripts and manual test guide
+
+### 📝 Documentation
+- Add v7.5.1 verification script and summary
+
+## [7.5.0] - 2026-01-18
+
+### 🔨 Other Changes
+- File Processing Optimization + Build System Enhancement
+
+## [7.4.9] - 2026-01-18
+
+### 🐛 Bug Fixes
+- FIXED - Output directory timestamp preservation
+- FINAL FIX - Directory timestamp preservation after rsync
+
+### 🔨 Other Changes
+- Output directory timestamp preservation
+
+## [7.4.8] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🔧 v7.4.8: Fix smart_build.sh script - set -e + ((var++)) issue
+- ✅ v7.4.8: Complete metadata preservation audit & fixes
+
+## [7.4.7] - 2026-01-18
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.4.7: 无遗漏设计 - 所有文件类型保留元数据
+
+## [7.4.6] - 2026-01-18
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.4.6: 统一四个工具的目录元数据保留
+
+## [7.4.5] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🔧 v7.4.5: 彻底修复文件夹结构BUG - 所有复制点使用 smart_file_copier
+
+## [7.4.4] - 2026-01-18
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.4.4: 修复进度条混乱 + smart_build.sh bash 3.x 兼容
+
+## [7.4.3] - 2026-01-18
+
+### 🔨 Other Changes
+- ✅ v7.4.3: All 4 locations use smart_copier
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.4.3: Apply smart_copier to vidquality_hevc
+
+## [7.4.2] - 2026-01-18
+
+### ✨ Features
+- 🚀 v7.4.2: Complete smart_file_copier integration
+
+## [7.4.1] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 确认目录结构保留功能正常工作
+- 清理过时编译产物并修正双击脚本路径
+- 修复跳过文件复制时不保留目录结构和时间戳的严重BUG
+- 确保复制文件时保留元数据和合并 XMP
+- 🚨 v7.4.1: CRITICAL FIX - Use smart_file_copier module
+
+### 📝 Documentation
+- 添加元数据保留功能文档
+
+### 🔨 Other Changes
+- 改进PNG→JXL管道 + 修复元数据保留
+- 重构: 修复 VMAF/MS-SSIM 常量和测试，模块化重复代码
+- 修复: 移除脚本中不存在的 --verbose 参数
+- 功能: 添加 verbose 模式支持
+- 功能: 保留目录结构 (WIP - imgquality-hevc)
+- 修复: 完成所有工具的 base_dir 支持
+- 文档: 目录结构保留功能实现状态
+- 修复: 双击脚本正确传递 --recursive 参数
+
+### 🚀 Performance & Refactoring
+- 🔧 Export preserve_directory_metadata
+
+## [7.4.0] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 📝 v7.4 Complete - Directory structure fix
+
+### 🔨 Other Changes
+- 修复日志分析发现的问题1/3/4/5
+
+## [7.3.5] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🐛 v7.3.5: Force rebuild + structure verification
+
+## [7.3.3] - 2026-01-18
+
+### 🚀 Performance & Refactoring
+- 🔧 v7.3.3: Smart build system + Binary verification
+
+## [7.3.2] - 2026-01-18
+
+### 🐛 Bug Fixes
+- ✨ v7.3.2: Modular file copier + Progress bar fix
+
+## [7.3.1] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🐛 v7.3.1: Fix directory structure in ALL fallback scenarios
+
+## [7.3.0] - 2026-01-18
+
+### 🔨 Other Changes
+- 最终验证多层fallback设计科学性
+- 解释Layer 4为何用SSIM Y而非PSNR
+- 日志分析报告 - 发现5个关键问题
+
+## [7.2.0] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🔥 v7.2: Quality Verification Fix - Standalone VMAF Integration
+- 🔧 Fix vmaf model parameter - remove unsupported version flag
+- ✅ Final vmaf fix - correct feature parameter format
+
+### 📝 Documentation
+- 📝 Document: vmaf float_ms_ssim includes chroma information
+
+### 🔨 Other Changes
+- 🔬 Critical Finding: vmaf float_ms_ssim is Y-channel only
+- 🔄 Switch to ffmpeg libvmaf priority (now installed)
+- 验证ffmpeg libvmaf多通道支持 - 确认MS-SSIM为亮度通道算法
+
+### 🚀 Performance & Refactoring
+- 🔧 Add FFmpeg libvmaf installation scripts
+
+## [7.1.3] - 2025-12-18
+
+### ✨ Features
+- Add type-safe helpers to more modules
+
+## [7.1.2] - 2025-12-18
+
+### ✨ Features
+- Add type-safe helpers to gpu_accel.rs
+
+## [7.1.1] - 2025-12-18
+
+### 🔨 Other Changes
+- Gradual migration to type-safe wrappers
+
+## [7.1.0] - 2025-12-18
+
+### ✨ Features
+- Add type-safe wrappers for CRF, SSIM, FileSize, IterationGuard
+
+## [7.0.0] - 2025-12-18
+
+### 🐛 Bug Fixes
+- 🔥 v7.0: Fix test quality issues - eliminate self-proving assertions
+
+## [6.9.17] - 2026-01-18
+
+### 🐛 Bug Fixes
+- 🔥 v6.9.17: Critical CPU Encoding & GPU Fallback Fixes
+
+## [6.9.16] - 2026-01-17
+
+### 🐛 Bug Fixes
+- 添加转换差异分析和修复脚本
+
+### 🔨 Other Changes
+- XMP合并优先策略
+
+## [6.9.15] - 2026-01-16
+
+### 🔨 Other Changes
+- 无遗漏设计 - 不支持文件的XMP处理
+
+## [6.9.14] - 2026-01-16
+
+### 🔨 Other Changes
+- 无遗漏设计 - 失败文件回退复制
+
+## [6.9.13] - 2026-01-16
+
+### 🔨 Other Changes
+- 无遗漏设计 - 处理全部文件
+- 无遗漏设计 - 核心实现移至Rust
+
+## [6.9.12] - 2026-01-16
+
+### 🔨 Other Changes
+- 格式支持增强 + 验证机制
+
+## [6.9.9] - 2025-12-25
+
+### 🐛 Bug Fixes
+- treat ExifTool [minor] warnings as success for JXL container wrapping
+- correct error message when video stream compression fails
+- merge XMP sidecars for skipped files
+
+### 🔨 Other Changes
+- Use SSIM All for non-MS-SSIM verification
+
+## [6.9.8] - 2025-12-20
+
+### 🔨 Other Changes
+- Fusion quality score (0.6×MS-SSIM + 0.4×SSIM_All)
+
+## [6.9.7] - 2025-12-20
+
+### ✨ Features
+- Enhance fallback warnings and add MS-SSIM vs SSIM test
+
+## [6.9.6] - 2025-12-20
+
+### ✨ Features
+- MS-SSIM as primary quality judgment
+- Implement 3-channel MS-SSIM (Y+U+V) for accurate quality verification
+
+### 🚀 Performance & Refactoring
+- Use SSIM All exclusively, remove MS-SSIM
+
+## [6.9.5] - 2025-12-20
+
+### 🐛 Bug Fixes
+- Use dynamic SSIM threshold from explore phase in Phase 3
+
+## [6.9.4] - 2025-12-20
+
+### ✨ Features
+- Use SSIM All as final quality threshold (includes chroma)
+
+## [6.9.3] - 2025-12-20
+
+### ✨ Features
+- Add SSIM All comparison and chroma loss detection
+
+## [6.9.2] - 2025-12-20
+
+### 🐛 Bug Fixes
+- Fix MS-SSIM JSON parsing - use pooled_metrics mean
+
+## [6.9.1] - 2025-12-20
+
+### 🐛 Bug Fixes
+- VP8/VP9压缩失败和GPU搜索范围问题
+- MS-SSIM功能修复
+- Clamp MS-SSIM to valid range [0, 1]
+
+### 🔨 Other Changes
+- move smart_build.sh to scripts/, update drag_and_drop path
+- auto-sync changes
+
+### 🚀 Performance & Refactoring
+- Smart audio transcoding + cleanup
+
+## [6.9.0] - 2025-12-20
+
+### ✨ Features
+- MS-SSIM as target threshold (not just verification)
+
+### 🐛 Bug Fixes
+- suppress dead_code warnings for serde fields
+
+### 🔨 Other Changes
+- Adaptive zero-gains + VP9 duration detection
+
+## [6.8.0] - 2025-12-18
+
+### 🐛 Bug Fixes
+- 🔧 v6.8: Fix FPS parsing - correct ffprobe field order
+- CRF超出范围导致编码失败 + dead_code警告
+- Fix evaluation consistency - use pure video stream comparison
+
+## [6.7.0] - 2025-12-18
+
+### 🐛 Bug Fixes
+- 🔥 v6.7: Container Overhead Fix - Pure Media Comparison
+
+## [6.6.1] - 2025-12-17
+
+### 🐛 Bug Fixes
+- 修复 CPU Fine-Tune 阶段长视频卡死问题
+
+## [6.6.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Complete cache unification - All HashMap migrated to CrfCache
+
+## [6.5.1] - 2025-12-17
+
+### 🔨 Other Changes
+- 取消硬上限机制，改为保底机制
+
+## [6.5.0] - 2025-12-16
+
+### 🚀 Performance & Refactoring
+- Unified CrfCache refactor - Replace HashMap with CrfCache in gpu_accel.rs
+
+## [6.4.9] - 2025-12-16
+
+### ✨ Features
+- 代码质量与安全性修复
+
+### 🐛 Bug Fixes
+- doctest ignore 标记修复
+
+## [6.4.8] - 2025-12-16
+
+### ✨ Features
+- 苹果兼容模式使用 MOV 容器格式
+- Revert "feat(v6.4.8): 苹果兼容模式使用 MOV 容器格式"
+- --apple-compat 模式使用 MOV 容器格式
+- vidquality_hevc 也支持 --apple-compat MOV 输出
+
+## [6.4.7] - 2025-12-16
+
+### ✨ Features
+- 代码质量修复 - CrfCache精度升级/GPU临时文件扩展名/FFmpeg进程管理
+
+## [6.4.6] - 2025-12-16
+
+### 🔨 Other Changes
+- spec: code-quality-v6.4.6 requirements and design
+
+### 🚀 Performance & Refactoring
+- Technical debt cleanup
+
+## [6.4.5] - 2025-12-16
+
+### 🚀 Performance & Refactoring
+- Performance & error handling improvements
+
+## [6.4.4] - 2025-12-16
+
+### 🔨 Other Changes
+- Code quality improvements - Strategy helper methods (build_result, binary_search_compress, binary_search_quality, log_final_result) reduce ~40% duplicate code - Enhanced Rustdoc comments with examples for public APIs - SsimResult helpers: is_actual(), is_predicted() methods - Boundary tests for metadata margin edge cases - All 505 tests pass
+
+## [6.3.0] - 2025-12-16
+
+### ✨ Features
+- Strategy pattern for ExploreMode - SSIM/Progress unified
+- add property-based tests for Strategy pattern
+
+### 🚀 Performance & Refactoring
+- backup: before Strategy pattern refactoring v6.3
+
+## [6.1.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Boundary fine tuning - auto switch to 0.1 step when reaching min_crf boundary
+
+## [6.0.0] - 2025-12-16
+
+### 🔨 Other Changes
+- GPU curve model strategy - aggressive wall collision + fine backtrack in GPU phase
+
+## [5.99.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Curve model + fine tuning phase - switch to 0.1 step when curve_step < 1.0
+
+## [5.98.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Curve model aggressive stepping - exponential decay (step × 0.4^n), max 4 wall hits, 87.5% iteration reduction
+
+## [5.97.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Ultra-aggressive CPU stepping strategy
+
+## [5.95.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 激进撞墙算法 - 扩大CPU搜索范围(3→15 CRF)
+
+## [5.94.0] - 2025-12-16
+
+### 🐛 Bug Fixes
+- Fix VMAF quality grading thresholds + cleanup warnings
+
+## [5.93.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 智能撞墙算法 - 质量墙检测
+
+## [5.91.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 🔥 v5.91: 强制过头策略 - 必须找到真正边界
+
+## [5.90.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 🔥 v5.90: CPU自适应动态步进 - 数学公式驱动（用户建议）
+
+## [5.89.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 🔥 v5.89: CPU步进算法深入改进 - 递进式步长+过头回退
+
+## [5.88.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 🔥 v5.88: 进度条统一 - DetailedCoarseProgressBar
+
+## [5.87.0] - 2025-12-16
+
+### 🔨 Other Changes
+- 🔥 v5.87: VMAF与SSIM协同改进 - 5分钟阈值
+
+## [5.83.0] - 2025-12-16
+
+### ✨ Features
+- CPU步进算法v5.87 - 自适应大步长+边际效益+GPU对比
+
+### 🔨 Other Changes
+- High quality target - SSIM threshold 0.995
+
+## [5.82.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Smart adaptive CPU search with target compression
+
+## [5.81.0] - 2025-12-16
+
+### 🔨 Other Changes
+- Adaptive multiplicative CPU search - 67% fewer iterations
+
+## [5.80.0] - 2025-12-15
+
+### ✨ Features
+- Implement GPU quality ceiling detection v5.80
+
+### 🐛 Bug Fixes
+- Clarify compression boundary vs quality ceiling
+
+## [5.76.0] - 2025-12-15
+
+### ✨ Features
+- auto-merge XMP sidecar files during conversion
+- Add unified println() method for log output
+- Add VMAF verification for short videos (≤5min)
+
+### 🐛 Bug Fixes
+- Unify cache key mechanism to prevent cache misses
+
+## [5.75.0] - 2025-12-15
+
+### 🔨 Other Changes
+- VMAF-SSIM synergy - 探索用SSIM，验证用VMAF
+
+## [5.74.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 备份 - 开始透明度改进 spec
+- 透明度改进 - PSNR→SSIM映射 + Preset一致性 + Mock测试
+
+## [5.72.0] - 2025-12-15
+
+### ✨ Features
+- Add robustness improvements - LRU cache, unified error handling, three-phase search, detailed progress
+
+### 🐛 Bug Fixes
+- Correct GPU+CPU dual refinement strategy
+
+## [5.71.0] - 2025-12-15
+
+### 🐛 Bug Fixes
+- v5.71 - Fix legacy codec handling and smart FPS detection
+
+## [5.70.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 🔥 v5.70: Smart Build System - 智能编译系统
+
+## [5.67.1] - 2025-12-15
+
+### 🔨 Other Changes
+- 全面英语化输出日志
+
+## [5.67.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 边际效益递减算法 + 颜色UI改进
+
+## [5.66.0] - 2025-12-15
+
+### 🔨 Other Changes
+- GPU 质量天花板概念 + 分层接力策略基础
+
+## [5.65.0] - 2025-12-15
+
+### 🔨 Other Changes
+- GPU 精细搜索后 CPU 窄范围验证
+
+## [5.64.0] - 2025-12-15
+
+### 🔨 Other Changes
+- GPU 多段采样策略
+
+## [5.63.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 双向验证 + 压缩保证
+
+## [5.62.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 双向验证+压缩保证 - 修复搜索方向，确保最高SSIM且能压缩
+
+## [5.61.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 动态自校准GPU→CPU映射系统 - 通过实测建立精确映射
+
+## [5.60.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 保守智能跳过策略 - 连续3个CRF大小变化<0.1%才跳过
+- CPU全片编码策略 - 100%准确度，移除采样误差
+
+## [5.59.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 可压缩空间检测 + 动态精度选择
+
+## [5.58.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 最终编码实时进度显示
+
+## [5.57.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 添加置信度评分系统
+
+## [5.56.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 添加预检查(BPP分析)和GPU→CPU自适应校准
+
+## [5.55.0] - 2025-12-15
+
+### 🔨 Other Changes
+- 🔥 v5.55: 恢复三阶段结构 + 智能提前终止
+- 🔥 v5.55: CPU 精度调整 0.1 → 0.25（速度提升 2-3 倍）
+
+## [5.54.0] - 2025-12-14
+
+### 🐛 Bug Fixes
+- 🔥 v5.54: 修复 CPU 采样导致最终输出不完整的严重 BUG
+
+### 🔨 Other Changes
+- 📦 v5.54 稳定版本备份 - 准备开始柔和改进
+
+## [5.53.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.53: 修复 GPU 迭代限制 + CPU 采样编码
+
+## [5.52.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.52: 完整重构 GPU 搜索 - 智能采样 + SSIM+大小组合决策 + 收益递减
+
+## [5.51.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.51: 简化 GPU Stage 3 搜索逻辑 - 0.5 步长 + 最多 3 次尝试
+
+## [5.50.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.50: GPU 搜索目标改为 SSIM 上限 + 10分钟采样
+
+## [5.49.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.49: 增加 GPU 采样时长 - 提高映射精度
+
+## [5.48.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.48: 简化 CPU 搜索 - 仅在 GPU 边界附近微调
+
+## [5.47.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.47: 完全重写 GPU Stage 1 搜索 - 双向智能边界探测
+
+## [5.46.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.46: 修复 GPU 搜索方向 - 使用 initial_crf 作为起点
+
+## [5.45.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.45: 智能搜索算法 - 收益递减终止 + 压缩率修复
+
+## [5.44.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.44: 简化超时逻辑 - 仅保留 12 小时底线超时，响亮 Fallback
+
+## [5.43.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.43: GPU编码超时保护 + I/O优化 - 完全修复Phase 1挂起
+
+## [5.42.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.42: 完全修复键盘输入污染 - 实时进度更新
+
+## [5.41.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.41: 激进的键盘输入防护 - 多重防线完全禁用终端输入
+
+## [5.40.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.40: 修复编译警告 + 改进构建脚本
+
+## [5.39.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.39: 键盘输入保护 - 移除冻结 hidden() 模式，改用 100Hz 刷新 + 强化终端设置
+
+## [5.38.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.38: 完全修复键盘输入污染 - 实现 + 验证成功
+
+## [5.36.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.36: 多层键盘交互防护 - 彻底阻止终端输入干扰
+
+## [5.35.0] - 2025-12-14
+
+### 🔨 Other Changes
+- 🔥 v5.35: 修复进度条冻结 - 禁用GPU并行探测阻塞
+- 🔥 v5.35: 防止键盘干扰 - 禁用终端echo
+- 🔥 v5.35: 脚本强制重新编译 - 确保使用最新代码修复
+- 🔥 v5.35: 改进终端控制 - 禁用icanon和输入缓冲
+- 🔥 v5.35: 三重修复 - 解决进度条冻结+终端崩溃+慢速编码
+- 🔥 v5.35: 最终方案 - 在shell层面禁止键盘输入
+- 🔥 v5.35: 防止刷屏 - 静默模式禁用GPU搜索详细日志
+- 🔥 v5.35: 彻底简化进度显示 - 移除旧进度条混乱
+- 🔥 v5.35: 最终方案 - 关闭stdin文件描述符
+
+## [5.34.0] - 2025-12-14
+
+### ✨ Features
+- 🚀 v5.34: 进度条重构 - 基于迭代计数（GPU部分已修复）
+
+### 🔨 Other Changes
+- 🔥 v5.34: 完全重构进度条系统 - 从CRF映射→迭代计数
+
+## [5.33.0] - 2025-12-14
+
+### ✨ Features
+- 🚀 v5.33: 设计效率优化 + 进度条稳定性改进
+
+## [5.25.0] - 2025-12-14
+
+### 🔨 Other Changes
+- Progress bar + exploration improvements
+
+## [5.21.0] - 2025-12-14
+
+### 🐛 Bug Fixes
+- 🔥 v5.21: Fix early termination threshold + real bar progress
+
+## [5.20.0] - 2025-12-14
+
+### ✨ Features
+- 🔥 v5.20: Add RealtimeExploreProgress with background thread
+
+## [5.19.0] - 2025-12-14
+
+### ✨ Features
+- 🎨 v5.19: Add modern UI/UX module
+
+## [5.18.0] - 2025-12-14
+
+### 🐛 Bug Fixes
+- 🔥 v5.18: Add cache warmup optimization + fix v5.17 performance protection integration
+- 🐛 Fix: --explore --compress now correctly reports error
+
+## [5.7.0] - 2025-12-14
+
+### 🔨 Other Changes
+- Extend GPU CRF range for higher quality search
+
+## [5.6.1] - 2025-12-14
+
+### 📝 Documentation
+- Extract GPU iteration limits to constants + README update
+
+## [5.6.0] - 2025-12-14
+
+### 🔨 Other Changes
+- GPU SSIM validation + dual fine-tuning
+
+## [5.5.0] - 2025-12-14
+
+### 🐛 Bug Fixes
+- Fix VideoToolbox q:v mapping (1=lowest, 100=highest)
+
+## [5.4.0] - 2025-12-14
+
+### 🔨 Other Changes
+- GPU three-stage fine-tuning + CPU upward search
+
+## [5.3.0] - 2025-12-14
+
+### 📝 Documentation
+- Smart short video handling + README update
+- Extract hardcoded values to constants + Simplify README
+
+### 🔨 Other Changes
+- Improve GPU+CPU search accuracy
+
+## [5.2.0] - 2025-12-14
+
+### 🐛 Bug Fixes
+- 🔥 v5.2: Fix Stage naming + Add 0.1 fine-tuning when min_crf compresses
+- 🔥 v5.2: Fix GPU range design - GPU only narrows upper bound, not lower
+- 🔥 v5.2: Fix Stage B upward search - update best_boundary when finding lower CRF
+- Fix GPU/CPU CRF mapping display
+
+## [5.2-v5.0] - 2026-02-23
+
+### ✨ Features
+- 添加完整会话日志记录功能
+- GIF 响亮报错+无遗漏设计(相邻目录)+校准stderr
+- Complete consistency sweep: add allow_size_tolerance and no_allow_size_tolerance to all AV1 tools for full parity with HEVC tools.
+
+### 🐛 Bug Fixes
+- Replace remaining Chinese error messages with English
+- Deep audit — 12 bug fixes across extension handling, pipelines, and tooling
+- Systematic code quality sweep — clippy, safety, error visibility
+- GIF 使用 FFmpeg 单步 libx265 校准，避免 Y4M→x265 管道失败
+- 🎨 Audit: Unified code style and syntax fixes
+- Fix recursive directory processing consistency across all tools, restore JXL extension support in file copier, and add directory analysis support to video tools.
+- Replace standalone JXL fixer with unified Apple Photos repair script in drag_and_drop_processor.sh.
+- Refine GIF verification logic in Phase 3.
+- audit fixes + modernization
+
+### 📝 Documentation
+- strip all inline comments, keep only module-level //! docs
+
+### 🔨 Other Changes
+- Merge remote merge/v5.2-v5.54-gentle
+- maintainability and deduplication (plan)
+- 🧹 Maintenance: Centralize build artifacts to root target directory
+- Complete AV1 tools alignment: Finalize img_av1 and vid_av1 with parity to HEVC counterparts, including apple_compat, ultimate flags, MS-SSIM enhancements, and improved metadata/stats tracking.
+
+### 🚀 Performance & Refactoring
+- 🚀 Refactor: Simplification of project structure and dependencies
+- 📦 Refactor: Extract image and video analysis logic to shared_utils
+- remove unused simple_progress and realtime_progress modules
+
+## [5.1.4] - 2025-12-13
+
+### 🔨 Other Changes
+- 修复 GPU 粗略搜索性能和日志重复问题
+
+## [5.1.3] - 2025-12-13
+
+### 🔨 Other Changes
+- 修复 - 实际调用新的 GPU+CPU 智能探索函数 - vidquality_hevc 和 imgquality_hevc 的 PreciseQualityWithCompress 模式现在使用 explore_hevc_with_gpu_coarse - 之前的代码仍然调用旧的 explore_precise_quality_match_with_compression_gpu
+
+## [5.1.2] - 2025-12-13
+
+### 🔨 Other Changes
+- 从双击 app 脚本中移除 --cpu flag - 移除 drag_and_drop_processor.sh 中的 --cpu flag - 撤回之前的忽略 --cpu flag 报告（没有意义） - 保留 Fallback 响亮报告
+
+## [5.1.1] - 2025-12-13
+
+### 🔨 Other Changes
+- 响亮报告 GPU 粗略搜索和 Fallback - GPU 粗略搜索阶段明确显示 --cpu flag 被忽略 - Fallback 情况都有醒目的框框提示
+
+## [5.1.0] - 2025-12-13
+
+### ✨ Features
+- Improve UX + Add v4.13 tests
+
+### 🐛 Bug Fixes
+- Fix GIF conversion + Real animated media tests
+
+### 🔨 Other Changes
+- Verified animated image → video conversion
+- 🔥 v5.1: GPU 粗略搜索 + CPU 精细搜索智能化处理
+
+## [5.0.0] - 2025-12-13
+
+### ✨ Features
+- enhance: add comprehensive transparency for fallback mechanisms
+
+### 🐛 Bug Fixes
+- correct CLI argument from --output-dir to --output
+- add ImageMagick fallback for cjxl 'Getting pixel data failed' errors
+- 🐛 修复：min_crf 能压缩时跳过精细调整阶段的问题
+- 🐛 修复：Phase 3 必须用 CPU 重新编码最终结果
+
+### 🔨 Other Changes
+- 修复视频处理中'Output exists'被错误计为失败的问题
+- 🔥 根源修复：Output exists 返回跳过状态而非错误
+- 🔥 v5.0: 智能 GPU 控制 + 自动 fallback
+
+### 🚀 Performance & Refactoring
+- simplify drag_and_drop_processor v5.0
+
+## [4.13.0] - 2025-12-13
+
+### 🐛 Bug Fixes
+- Fix doc test + Update README (EN/CN)
+
+### 🔨 Other Changes
+- Smart early termination with variance & change rate detection
+
+## [4.12.0] - 2025-12-13
+
+### ✨ Features
+- Add 0.1 fine-tune phase to explore_precise_quality_match_with_compression
+
+### 🔨 Other Changes
+- Bidirectional 0.1 fine-tune search
+
+## [4.8.0] - 2025-12-13
+
+### 📝 Documentation
+- 🔥 v4.8: 性能优化 + CPU flag + README 更新
+
+### 🔨 Other Changes
+- 🔥 v4.8: 性能优化 + 缓存机制
+
+### 🚀 Performance & Refactoring
+- 🔧 v4.8: 代码统一 - 消除重复实现
+
+## [4.7.0] - 2025-12-13
+
+### 🐛 Bug Fixes
+- 🔥 v4.7: Bug 修复 + 术语澄清
+
+## [4.6.0] - 2025-12-13
+
+### 🔨 Other Changes
+- 🔥 v4.6: Flag 组合模块化 + 编译警告修复
+- 🔥 v4.6: 精度提升到 ±0.1 + 算法深度复盘文档
+
+## [4.5.0] - 2025-12-13
+
+### 🔨 Other Changes
+- 精确质量匹配 - 恢复正确语义 + 高效搜索
+- 新增 --compress flag - 精确质量匹配 + 压缩
+- 添加单元测试 + 实际测试验证
+
+## [4.4.0] - 2025-12-13
+
+### 🔨 Other Changes
+- 智能质量匹配 - 根本性设计改进
+- 修正术语 - 移除误导性的 AI 描述
+
+## [4.3.0] - 2025-12-13
+
+### ✨ Features
+- v4.3 随机采样 + 多样性覆盖
+- 新增 XMP Merger Rust 模块 - 可靠的元数据合并
+
+### 🐛 Bug Fixes
+- 使用 Homebrew bash 5.x 支持 local -n 特性
+
+### 🔨 Other Changes
+- 使用 Homebrew bash 5.x 替代系统 bash 3.x
+- 优化搜索策略 - 大幅减少无意义迭代
+
+## [4.2.0] - 2025-12-13
+
+### ✨ Features
+- 新增测试模式 v4.2
+- 🍎 Apple 兼容模式增强 - 现代动态图片智能转换
+
+### 🐛 Bug Fixes
+- 测试模式修复 + 增强边缘案例采样
+- 修复测试模式采样问题
+
+### 🔨 Other Changes
+- 实时日志输出 - 解决长时间编码终端冻结问题
+
+### 🚀 Performance & Refactoring
+- rename vidquality_API → vidquality_av1, imgquality_API → imgquality_av1
+
+## [4.1.0] - 2025-12-13
+
+### 🔨 Other Changes
+- 三重交叉验证 + 完整透明度
+
+## [4.0.0] - 2025-12-13
+
+### 🔨 Other Changes
+- 激进精度追求 - 无限逼近 SSIM=1.0
+
+## [3.9.0] - 2025-12-13
+
+### ✨ Features
+- Add XMP metadata merge before format conversion v3.9
+- 断点续传 + 原子操作保护
+
+### 🐛 Bug Fixes
+- resolve clippy warnings and type errors
+- resolve remaining clippy warnings in imgquality_API
+- introduce AutoConvertConfig struct to fix too_many_arguments warning
+- XMP 合并时保留媒体文件的原始时间戳
+- 修复 metadata/timestamps 保留顺序问题
+- Fix --explore --match-quality to MATCH source quality, not minimize size
+
+### 🔨 Other Changes
+- 🍎 苹果兼容模式裁判测试完善 + H.264 精度验证 + 编译警告修复
+
+### 🚀 Performance & Refactoring
+- Remove accidentally committed test file
+- implement real functionality, remove TODO placeholders
+
+## [3.8.0] - 2025-12-13
+
+### 🐛 Bug Fixes
+- Code quality improvements and clippy fixes
+- Remove all clippy warnings
+
+### 🔨 Other Changes
+- Intelligent threshold system - eliminate hardcoding
+
+### 🚀 Performance & Refactoring
+- Code quality improvements + README update (v3.8)
+
+## [3.7.0] - 2025-12-12
+
+### ✨ Features
+- Complete drag & drop one-click processing system
+
+### 🐛 Bug Fixes
+- vidquality-hevc --match-quality requires explicit value
+- 🛡️ Protect original files when quality validation fails (CRITICAL)
+
+### 🔨 Other Changes
+- 🔥 v3.7: Enhanced PNG Quantization Detection with Referee System
+- Dynamic threshold adjustment for low-quality sources
+
+### 🚀 Performance & Refactoring
+- 🔧 Code Quality Improvements
+
+## [3.6.0] - 2025-12-12
+
+### 🔨 Other Changes
+- Enhanced PNG lossy detection via IHDR chunk analysis
+- 🎯 v3.6: 三阶段高精度搜索算法 (±0.5 CRF)
+
+## [3.5.0] - 2025-12-12
+
+### 🔨 Other Changes
+- Enhanced quality matching with full field support
+- 🔬 v3.5: 增强裁判机制 (Referee Mechanism Enhancement)
+
+## [3.4.1] - 2026-01-31
+
+### 🐛 Bug Fixes
+- GIF Fix 🐛: proper block parsing; Performance ⚡: Smart thread manager (75% core usage); Rsync 📦: v3.4.1 support; Stability 🛡️: 512MB limit & empty check; Security ✅: 46 command injection patches & case-sensitivity verification
+- reorder cjxl arguments to place flags before files
+- remove unsupported '--' delimiter from ffmpeg, sips, dwebp calls
+- implement strict safe_path_arg wrapper for ffmpeg inputs
+- update dependencies and apply security/functional fixes
+- Fix unused import warning in path_safety.rs
+- Fix clippy warnings: doc formatting and io error creation
+
+### 🔨 Other Changes
+- Update all dependencies to latest versions
+
+## [3.3.0] - 2025-12-11
+
+### ✨ Features
+- add VMAF support for quality validation v3.3
+
+## [3.0.0] - 2025-12-11
+
+### ✨ Features
+- 🔬 Add strict precision tests and edge case validation
+- add video_quality_detector module with 56 precision tests
+- expand precision tests for ffprobe and conversion modules
+- add comprehensive codec detection tests
+- 模块化探索功能 + 精确度规范
+- add --explore flag for animated→video conversion
+- enhance precision validation and SSIM/PSNR calculation
+
+### 🐛 Bug Fixes
+- add scale filter for SSIM/PSNR calculation
+
+### 📝 Documentation
+- add batch/report precision tests and README
+
+### 🔨 Other Changes
+- 🔥 Quality Matcher v3.0 - Data-Driven Precision
+- 🔬 Image Quality Detector - Precision-Validated Auto Routing
+
+## [2.0.0] - 2025-12-12
+
+### ✨ Features
+- XMP Merger v2.0 - 增强可靠性
+- Expand XMP merger file type support and matching strategies
+- add checkpoint/resume support to XMP merger
+
+### 🐛 Bug Fixes
+- Add .jpe, .jfif, .jif JPEG variants to supported extensions
+- always restore original media timestamp after XMP merge
+- improve lock file detection to avoid false positives
+- add WebP fallback for cjxl 'Getting pixel data failed' error
+
+### 🚀 Performance & Refactoring
+- switch XMP merger from whitelist to blacklist approach
+- proactive input preprocessing for cjxl instead of fallback
+
+## [0.10.87] - 2026-03-22
+
+### ✨ Features
+- add real-time branch/version transparency to UI header (v0.10.87)
+
+### 📝 Documentation
+- re-anchor project documentation with complete README history purged
+- reconstruct and synchronize 2200-line changelog following repository sanitization (v0.10.87)
+- finalize v0.10.87 changelog with comprehensive official release notes (v0.10.78-v0.10.87)
+- RESTORED FULL ULTIMATE CHANGELOG via local Cursor history (2200+ lines)
+- append full 2200-commit ledger to changelog for complete historical accountability
+
+### 🔨 Other Changes
+- release: v0.10.87 - privacy hardened repository with segmented dependency architecture
+- build: finalize and lock drag-and-drop scripts for v0.10.87 release
+- build: restore modern English-only macOS app bundle (v0.10.87)
+- build: finalize app bundle versioning to v0.10.87 (2026-03-22)
+- build: truly restore original v0.10.87 app bundle and changelog
+
+### 🚀 Performance & Refactoring
+- build: remove redundant cleanup script and finalize unified project state
+
+## [0.10.87-nightly] - 2026-03-22
+
+### 🔨 Other Changes
+- build(nightly): synchronize and update GitHub dependencies to latest upstream iterations (v0.10.87-nightly)
+
+## [0.10.86] - 2026-03-22
+
+### ✨ Features
+- release: v0.10.86 - finalized v0.10.85 features and documentation
+
+### 📝 Documentation
+- consolidate redundant documentation and release notes into docs/ directory
+
+### 🔨 Other Changes
+- merge v0.10.86: sealed release with updated notes
+- force sync nightly to remote to resolve diversion
+- merge v0.10.86: synchronized after dual-branch privacy purge
+
+## [0.10.85] - 2026-03-21
+
+### 🐛 Bug Fixes
+- Fix nightly GitHub dependency build regression
+- Make temp output suffix rand-api agnostic
+- merge v0.10.85: documentation and latest fixes
+
+### 🔨 Other Changes
+- merge v0.10.85: environment hardening and terminal-aware progress
+- restore GitHub metadata and nightly patch section
+- merge v0.10.85 (with GitHub sources)
+- Surface more silent failures and reset stale checkpoints
+- Tighten resume validation with cache-bound checkpoints
+- Make checkpoint process probing portable and louder
+- Finish surfacing startup and runtime state failures
+- Refine video CRF warm-start cache hints
+
+## [0.10.83] - 2026-03-21
+
+### 🐛 Bug Fixes
+- merge v0.10.83: stability and metadata scoping fixes
+
+### 🔨 Other Changes
+- Improve perceived-speed scheduling and surface silent failures
+- Harden GUI launches and narrow-terminal progress
+
+## [0.10.82] - 2026-03-21
+
+### 🐛 Bug Fixes
+- merge v0.10.82 performance and stability fixes
+- merge v0.10.82: comprehensive hardening, path security, and error visibility fixes
+- scope Finder branding to conversion and surface more silent failures
+
+### 🔨 Other Changes
+- Harden error visibility and recovery paths
+- Surface cache and ffprobe failures
+- Pause batch runs on mid-process disk exhaustion
+- merge v0.10.82 update: pause batch runs on disk exhaustion
+- Scope Finder comment branding to conversion output only; surface delete failures
+- Surface more silent runtime degradation paths
+
+### 🚀 Performance & Refactoring
+- Tighten cleanup failure reporting
+
+## [0.10.82-v0] - 2026-03-22
+
+### 🐛 Bug Fixes
+- Fix odd-dimension metric normalization for animated quality checks
+
+### 📝 Documentation
+- integrate translated historical 'loud failure' notes into unified changelog (v0.10.82-v0.10.87)
+
+## [0.10.81] - 2026-03-21
+
+### ✨ Features
+- inject MFB branding into macOS Finder comments
+- restrict Finder branding to target formats (JXL, MOV, MP4)
+- security: remove sensitive prompts from history and add to gitignore
+
+### 🐛 Bug Fixes
+- remove #[ignore] from all tests and fix stale assertions in video_explorer
+- merge test fixes into main
+- atomic rename for Windows and FFmpeg stream mapping for cover art
+
+### 🔨 Other Changes
+- merge nightly v0.10.81 into main (maintaining stable dependencies)
+- merge macOS Finder branding into main
+- merge selective Finder branding
+- bump workspace version to 0.10.82
+- merge version bump to 0.10.82
+
+## [0.10.80] - 2026-03-21
+
+### 🐛 Bug Fixes
+- standardize output extensions to uppercase and fix formatting in simple mode
+- merge uppercase extensions and formatting fixes into main (maintaining stable dependencies)
+
+### 🔨 Other Changes
+- merge nightly v0.10.80 into main (maintaining stable dependencies)
+
+## [0.10.79] - 2026-03-21
+
+### 🔨 Other Changes
+- sync changelog for v0.10.79/0.10.80 and update progress tracking logic
+
+## [0.10.78] - 2026-03-21
+
+### 🐛 Bug Fixes
+- stabilize main branch by removing git dependencies and fixing version regressions
+- fix clippy warnings
+- Fix hardcoded JXL confidence and progress loading
+- Fix MS-SSIM resize chain on main deps
+- Clean dead helpers and fix validation regressions
+
+### 📝 Documentation
+- bump version to v0.10.78 and update docs
+
+### 🔨 Other Changes
+- Merge branch 'nightly'
+- Make MS-SSIM resize portable across image deps
+- Remove hardcoded Q85 lossy fallback
+- Make thread allocation react to multi-instance mode
+- Relax path validation for argv-safe paths
+- Harden app and drag-drop shell entrypoints
+- Remove stale explorer allows and duplicate modules
+- Surface tool stream read failures
+- Harden XMP matching and SSIM mapping
+- Harden XMP metadata discovery and sidecar matching
+
+## [0.10.76] - 2026-03-20
+
+### ✨ Features
+- level up AV1 tools maturity to parity with HEVC, implement CacheStats and GIF meme-score config parity; add GitHub workflow for nightly releases
+- complete av1 tools parity with hevc tools (small png optimization & finalize logic)
+
+### 🐛 Bug Fixes
+- Fix VMAF/SSIM/PSNR filter graph -22 EINVAL on odd-dimension video
+
+### 🔨 Other Changes
+- Merge branch 'main' into nightly
+
+### 🚀 Performance & Refactoring
+- restore clean crates.io dependencies for main branch
+
+## [0.10.75] - 2026-03-19
+
+### 🐛 Bug Fixes
+- Fix stride bias in color frequency distribution sampling
+
+## [0.10.74] - 2026-03-19
+
+### 🔨 Other Changes
+- PNG quantization heuristic accuracy overhaul
+
+## [0.10.73] - 2026-03-19
+
+### ✨ Features
+- Add disk space pre-check to img-hevc
+
+### 🐛 Bug Fixes
+- Compilation warnings fixed and unified version management
+- Script menu flow and disk space pre-check integration
+
+### 🔨 Other Changes
+- main: Restore crates.io dependencies for stable production use
+- nightly: Restore GitHub dependencies for latest iterations
+
+## [0.10.72] - 2026-03-16
+
+### 🐛 Bug Fixes
+- Fix ICC Profile & Metadata Preservation
+
+## [0.10.71] - 2026-03-16
+
+### 🐛 Bug Fixes
+- Complete metadata preservation fix
+
+### 🔨 Other Changes
+- nightly: Restore GitHub dependencies for latest iterations
+
+## [0.10.69] - 2026-03-16
+
+### ✨ Features
+- Enhanced cache system v3 with content fingerprint and integrity verification
+- nightly branch uses GitHub dependencies for latest iterations
+- main branch uses stable crates.io dependencies
+- unified version management system
+
+### 🐛 Bug Fixes
+- enable metadata preservation by default (v0.10.69)
+
+### 📝 Documentation
+- clarify nightly-only GitHub dependencies in Cargo.toml
+
+## [0.10.68] - 2026-03-16
+
+### 🐛 Bug Fixes
+- comprehensive metadata preservation across all platforms (v0.10.68)
+
+## [0.10.67] - 2026-03-16
+
+### 🐛 Bug Fixes
+- preserve file creation time and clean log output (v0.10.67)
+
+## [0.10.66] - 2026-03-22
+
+### 🐛 Bug Fixes
+- enable v1_21 feature in img_hevc/img_av1 + increase HEIC limits to 15GB (v0.10.66)
+- enable v1_21 in shared_utils default feature (critical fix)
+- correct HEIC security limits API usage + restore fallback 2 (v0.10.66)
+- clippy warnings - simplify logic and add allow attributes
+- resolve all clippy warnings in workspace
+
+### 📝 Documentation
+- integrate core historical release notes (v0.10.66, v0.10.64, v0.10.9) into unified changelog
+- docs/app: restore macOS application bundle stripped during repository sanitization
+
+## [0.10.65] - 2026-03-15
+
+### 🐛 Bug Fixes
+- apply HEIC security limits before reading file (v0.10.65)
+- remove LIBHEIF_SECURITY_LIMITS env var, use API-level limits only
+
+## [0.10.64] - 2026-03-15
+
+### ✨ Features
+- ci: restore release workflow and add v0.10.64 release notes
+
+## [0.10.63] - 2026-03-15
+
+### 🐛 Bug Fixes
+- remove .clippy.toml from .gitignore (should be tracked)
+
+### 🔨 Other Changes
+- Increase HEIC security limits
+- Remove AI tool config folders from Git tracking
+- bump version to 0.10.64
+
+## [0.10.62] - 2026-03-15
+
+### 🐛 Bug Fixes
+- Fix compilation warning in nightly branch
+
+### 🔨 Other Changes
+- Unify dependencies to GitHub nightly sources
+
+## [0.10.61] - 2026-03-15
+
+### ✨ Features
+- Add WebP/AVIF lossless detection verification
+
+### 🔨 Other Changes
+- Bind cache version to program version for automatic invalidation
+
+## [0.10.60] - 2026-03-15
+
+### 🔨 Other Changes
+- Log level optimization + dependency updates
+
+## [0.10.59] - 2026-03-15
+
+### 🐛 Bug Fixes
+- Cache version control + HEIC lossless detection fix
+
+## [0.10.57] - 2026-03-15
+
+### ✨ Features
+- implement Video CRF search hint (warm start) v0.10.57
+- implement global CRF warm start cache for video and dynamic images
+- enhance detect_animation with ffprobe/libavformat fallback
+
+### 🐛 Bug Fixes
+- unnecessary parentheses around assigned value
+- remove extension fallback from format detection to prevent NoFtypBox false errors
+- use numeric value for LIBHEIF_SECURITY_LIMITS to prevent NoFtypBox error
+- add robust fallback to read_from_file and verify security limits
+- complete brand list (heix, hevc, hevx) and add diagnostic tag V3
+- final V4 cleanup, remove panic and restore security limits
+- set LIBHEIF_SECURITY_LIMITS at global program entry points
+
+### 🔨 Other Changes
+- update gitignore for local caches and tool configs
+
+### 🚀 Performance & Refactoring
+- fully trust ffprobe for ISOBMFF formats like AVIF to avoid false positives
+- rename to analyze_heic_file_v4 and add V4 diagnostic tags
+
+## [0.10.51] - 2026-03-15
+
+### ✨ Features
+- implement 3-stage cross-audit with deep byte-level bitstream investigation
+- implement robust persistent cache with nanosecond change detection and SQL migration
+
+### 🐛 Bug Fixes
+- simplify image classifiers usage and log all fallbacks
+- resolve GIF parser desync and implement performance-optimized Joint Audit
+- resolve compilation errors and implement internal deep byte-research for joint audit
+
+### 🔨 Other Changes
+- tune: refine gif meme-score heuristics for tiny stickers
+- tune: sharpen gif meme-score for stickers and social-cache names
+
+### 🚀 Performance & Refactoring
+- remove dynamic compression adjustment and legacy routing (v0.10.51)
+- bump version to 0.10.52 and perfected meme scoring mechanism
+
+## [0.10.50] - 2026-03-14
+
+### ✨ Features
+- explicit size units in logs (v0.10.50)
+
+## [0.10.49] - 2026-03-14
+
+### 🐛 Bug Fixes
+- release: v0.10.49 - README overhaul and HEIC security fix
+
+## [0.10.46] - 2026-03-14
+
+### ✨ Features
+- add lossless HEIC/HEIF to JXL conversion route
+- Add HEVC transquant_bypass detection and mp4parse dependency
+
+### 🐛 Bug Fixes
+- release v0.10.46 with enhanced modern-lossy-skip and heuristic fix
+- correct HEIC/HEIF skip logic to match WebP/AVIF pattern
+- restore safe fallback behavior for corrupted media files
+- silence cache debug logs and prevent stack overflow
+- enrich analysis cache and fix UI labels
+
+## [0.10.45] - 2026-03-14
+
+### ✨ Features
+- lossless routing for WebP/AVIF/TIFF → JXL; exclude HEIC/HEIF
+
+### 🔨 Other Changes
+- release v0.10.45
+
+## [0.10.43] - 2026-03-14
+
+### ✨ Features
+- release v0.10.43
+
+### 🐛 Bug Fixes
+- eliminate hardcoded quality degradation in image routing
+- refine image quality routing and update startup logs
+- suppress deprecation warnings in routing logic
+
+## [0.10.39] - 2026-03-14
+
+### ✨ Features
+- add image quality metrics to logs and bump version to v0.10.39
+- implement JSON-based extensible image classification rule engine and expansion
+- hide JPEG transcoding logs from terminal by default (always in log file)
+- unified milestone statistics and enhanced log alignment
+- add MANGA category and refine DOCUMENT classification rules
+- remove format recommendation from image_classifiers.json
+- Full Logging System Overhaul with Premium Aesthetics
+- Minimalist Abbreviated Milestones for Video Mode
+- Add XMP shorthand (X:) support to Video Mode milestones
+
+### 🐛 Bug Fixes
+- Resolve duplicate milestone stats and clean up multi-line logs
+
+## [0.10.37] - 2026-03-13
+
+### ✨ Features
+- skip quality verification when early insight triggered
+- increase GPU utilization in ultimate mode with precise exploration
+- restore 0.5-0.1 GPU steps and lower Stage 1 threshold
+- enhance temp file security with unique IDs and update dependencies to v0.10.37
+- increase GPU and CPU sampling durations in ultimate mode by 15s
+- Optimize GPU search efficiency for low bitrate videos (<5Mbps)
+
+### 🐛 Bug Fixes
+- unified error handling, test fixes, and code cleanup (v0.10.37)
+- remove silent CRF defaults and fix Phase 2 algorithm issues
+- add VMAF/PSNR-UV early insight with integer-level improvement detection
+- skip 0.01-granularity when early insight triggered
+- early insight only triggers when quality meets thresholds
+- Fix early insight logic and CRF 40 fallback in GPU coarse search
+- Phase 2/3 algorithm bugs and logging improvements
+- add quality metrics to early insight log
+- enable GPU exploration for small files in ultimate mode
+- adjust GPU skip threshold to prevent hang on tiny files
+- use integer GPU step sizes to prevent hang, increase iterations
+- reduce GPU sample duration to prevent timeout hang
+- enable GPU search logs in ultimate mode for transparency
+- release 0.10.38 - Fix temp file cleanup, PSNR calc, and container overhead
+
+### 🔨 Other Changes
+- remove unused progress modules
+- Improve Phase 3 efficiency and GPU precision
+
+## [0.10.36] - 2026-03-13
+
+### 📝 Documentation
+- update CHANGELOG for v0.10.36
+
+### 🔨 Other Changes
+- Merge nightly into main - v0.10.36
+
+## [0.10.35] - 2026-03-13
+
+### ✨ Features
+- optimize quality insight mechanism and 1MB tolerance logic (v0.10.35)
+- Add sprint and backtrack mechanism in CPU 0.1 fine-tuning phase
+- restore 453c6e0 precision detection + hardware-aware logging [GPU/CPU]
+- restore 1103319 precision detection + hardware-aware logging [GPU/CPU]
+- unified error handling, enhanced logging & algorithm optimizations
+
+### 🔨 Other Changes
+- update test expectations for new constants
+
+### 🚀 Performance & Refactoring
+- enhance GPU/CPU phase distinction in logs & clean up fake fallbacks
+
+## [0.10.34] - 2026-03-12
+
+### ✨ Features
+- unified 10-sample integer quality insight mechanism across all phases (v0.10.34)
+
+## [0.10.26] - 2026-03-12
+
+### ✨ Features
+- implement quality fast-fail in upward search and increase saturation to 30 for Ultimate Mode
+- increase saturation to 30 and add 3-sample confirmation for quality fast-fail
+- implement 10-step confirmation window for Ultimate wall detection to avoid noise-induced early exit
+- implement sticky quality insights and 50-step extreme saturation for Ultimate Mode
+- remove CRF floor in Ultimate Mode to allow hitting true physical walls at any CRF
+- accelerated CPU fine-tuning with Sprint & Backtrack and removed CRF barriers
+
+### 🐛 Bug Fixes
+- prevent early termination in Ultimate Mode when hitting standard min_crf boundary
+
+### 🔨 Other Changes
+- release v0.10.26 - Precision-first metadata, Ultimate Wall Detection, and UI Overhaul
+
+### 🚀 Performance & Refactoring
+- implement 'Dead-Wall' fast-fail in downward search to prevent performance waste on non-recoverable quality
+
+## [0.10.19] - 2026-03-11
+
+### ✨ Features
+- implement precision-first quality detection for video (CRF/B-frames) and images (HEIC/AVIF/TIFF/JXL/JP2)
+- use precision-first strategy for image quality detection
+- sync AV1 animated image encoding with HEVC parity
+
+### 🐛 Bug Fixes
+- Fix emoji display issues
+- Update changelog for emoji bug fixes
+- script clear-screen, double Ctrl+C, milestone inline display
+- fix+refactor: compact milestone format, fix title padding leak, Ctrl+C race
+- Ctrl+C auto-resume logic, milestone alignment, title padding
+- Fix milestone persistent display and implement native Ctrl+C guard
+- Merge main fixes (no version bump)
+- Fix Ctrl+C guard and simplify GIF log format
+- Fix milestone display after GIF processing logs
+- Fix Ctrl+C guard signal handling in pipeline
+- Systematic fix for Ctrl+C guard signal handling
+- Fix milestone position and GIF log alignment
+- Restore log display fixes from previous attempts
+- Fix conversion message to use correct English term 'transcoding'
+- Fix conversion message to prevent truncation
+- modernize log format, fix terminal colors, rewrite ctrl+c guard, audit & update deps
+- make bash script compatible with Rust interactive features
+- robust SIGINT pipeline handling and inline terminal stats
+- restore ANSI colors stripped by refactoring, remove unused TTY code, and consolidate changelog
+- correctly terminate background title spinner on pipeline Ctrl+C interruptions
+- ensure colors render and subprocesses quit reliably on Ctrl+C
+- enforce thread suspension on Ctrl+C prompt & overhaul terminal UI aesthetics
+- implement precision-first quality detection across all formats and fix workspace build errors
+- fix clippy  warning in image_detection.rs
+
+### 🔨 Other Changes
+- Release v0.10.19: Update version numbers and documentation
+- 彻底修复 Ctrl+C 守卫信号处理
+- Remove all shell signal handling - let Rust handle Ctrl+C directly
+- Revert Ctrl+C guard to original working version
+- Remove redundant 'successful' text since ✅ emoji already indicates success
+- Change GIF text to 'Animation' in English
+- Merge branch 'main' into nightly
+- Standardized 1MB file size limits and translated Simplified Chinese internal outputs
+- updated dependencies and translated remaining test assertions to English
+- make can_compress_pure_video respect allow_size_tolerance flag
+
+### 🚀 Performance & Refactoring
+- Clean up all temporary test files
+
+## [0.10.14] - 2026-03-10
+
+### ✨ Features
+- Add compact duration formatting (1d2h3m4s) to progress displays
+- Add weeks unit and implement gradual spacing strategy
+- Add years and months units with comprehensive time duration support
+- Increase title bar padding from 30 to 30000 spaces for complete coverage
+- Add separators to success cases for unified CRF log format
+- Add emoji feedback for x265 encoding steps
+
+### 🐛 Bug Fixes
+- fix all clippy warnings (format! in format! args)
+- Fix emoji logic: use ❌ for failed QUALITY GATE
+- Fix terminal running-time residue: remove tee /dev/tty from binary pipeline
+- clear spinner line after processing, restore normal output display
+- stop spinner before binary runs to prevent terminal line collision
+- restore Running spinner display during processing
+- restore Running spinner display during processing (nightly)
+- pause spinner during binary execution, resume after
+- keep spinner visible by capturing binary output silently
+- move spinner to terminal title bar to eliminate residue
+- Unify per-file log: emoji at tail, fixed-width filename column
+- script syntax error and inconsistent clear-screen on double-click
+- restore per-file success lines suppressed by quiet mode in batch
+- fix+feat: raise image decode limit for large JPEGs; add Ctrl+C guard
+- fix+feat+refactor: periodic clear fix, emoji prefixes, remove pb/lossless/Simple
+- remove leading blank line from milestone status lines to prevent terminal badges
+
+### 📝 Documentation
+- unify version to v0.10.14 across README and Cargo.toml
+
+### 🔨 Other Changes
+- Update duration format to detailed style with milliseconds
+- Beautify duration format with elegant standard time notation
+- Beautify duration format with proper spacing and normalization
+- Beautify duration format with spaces for better readability
+- Optimize duration format spacing for better balance
+- Implement progressive spacing strategy for enhanced visual hierarchy
+- Restore multi-line log format for better visual presentation
+- Create beautiful single-line log format with visual separators
+- Move single emoji to QUALITY GATE position for better meaning
+- Ensure exactly 4 emojis in both success and failure cases
+- Update CHANGELOG.md with log beautification improvements
+- Update bash spinner time format to match Rust compact duration format
+- Merge branch 'main' into nightly
+- Simplify title bar spinner: show only ⏱ elapsed time
+- Sync title bar timer format with Rust format_duration_compact()
+- Combine WALL HIT and Backtrack messages into single line
+- Improve WALL HIT log format for better readability and aesthetics
+- Revert to single-line WALL HIT format with emoji at end
+- Unify emoji placement for all CRF search logs - move to end
+- Simplify x265 encoding logs to reduce CLI parameter confusion
+- Replace 🔥 fire emoji with 🔍 magnifying glass for Ultimate Explore
+
+### 🚀 Performance & Refactoring
+- Consolidate redundant log messages for cleaner output
+- Clean up all test-related temporary files
+
+## [0.10.13] - 2026-03-10
+
+### ✨ Features
+- replace [Info] with 📊 emoji on stats lines; add visual separation
+
+## [0.10.5] - 2026-03-10
+
+### ✨ Features
+- Enhanced error logging system with severity levels and auto-classification
+- Colorized output, English-only UI, standardized logging macros
+
+### 🐛 Bug Fixes
+- Release v0.10.5: Add animated JXL support and fix static JXL detection
+- Fix clippy warnings: code quality improvements
+- Fix AVIF GBR colorspace bug, WebP dimension detection, and add WebP pre-processing
+- Fix WebP APNG duration detection using FFmpeg
+- Fix WebP frame extraction and timing using webpmux
+- Fix multi-stream AVIF/HEIC stream selection bug
+- Fix clippy warning: use .find() instead of .skip_while().next()
+- Fix ffprobe failures on filenames with special characters ([]{%})
+- Fix misleading quality check messages and improve timestamp verification diagnostics
+- Fix ffprobe image2 demuxer pattern matching and silent errors
+- Fixed compress mode to respect tolerance setting
+- Colors now render in terminal when launched via drag-drop script or app
+
+### 🔨 Other Changes
+- Update release workflow to use RELEASE_NOTES file if available
+- Change stream_size ffprobe from -v quiet to -v error
+- Enhanced size check logging and copy-on-fail feedback
+- Changed size tolerance from percentage to KB-level
+
+## [0.10.4] - 2026-03-09
+
+### 🔨 Other Changes
+- Release v0.10.4: Remove ImageMagick fallback, unify GIF conversion pipeline
+
+## [0.10.3] - 2026-03-09
+
+### 🐛 Bug Fixes
+- Fix multi-stream animated files frame loss + preserve FPS
+
+## [0.10.2] - 2026-03-09
+
+### 🔨 Other Changes
+- Enhanced meme detection with filename and loop frequency analysis
+
+## [0.9.9-3] - 2026-03-09
+
+### 🐛 Bug Fixes
+- Fix tests: add is_variable_frame_rate field to test cases
+- 临时文件清理、FPS预检查、分辨率修正
+- skip audio demux from image containers in x265 mux step
+- downgrade NotRecommended precheck from warn to info
+- Fix FFmpeg libx265 error for image containers (AVIF/HEIC/GIF/WebP)
+
+### 📝 Documentation
+- add MIT license file
+
+### 🔨 Other Changes
+- release: v0.9.9-3 - Improved VFR detection & AAE file handling
+- Merge branch 'nightly'
+- style: clippy and quality improvements
+- update dependencies
+- upgrade dependencies to latest including incompatible ones
+- bump version to 0.10.1
+- Update dependencies to nightly versions using git sources
+- Revert to stable dependencies - nightly git sources cause version conflicts
+
+## [0.9.8] - 2026-03-05
+
+### ✨ Features
+- add Apple Photos library protection
+
+### 🐛 Bug Fixes
+- remove fabricated ExitStatus::default() from fallback pipelines; bump v0.9.8
+- propagate copy_on_skip_or_fail errors; fix Linux ACL apply to dst
+- detect animated AVIF/JXL/HEIC instead of hardcoding is_animated=false
+- deep audit — routing, error propagation, and cjxl precision fixes
+- bypass size/quality guard in apple_compat mode for animated image→HEVC
+- fallback to ImageMagick when ffmpeg cannot decode animated WebP for GIF
+- ImageMagick-first GIF encoding; copy original on all animated conversion failures
+- iPhone slow-motion VFR handling & fix AA/AEE orphan files
+
+### 📝 Documentation
+- improve VFR detection algorithm for iPhone slow-motion videos
+
+### 🔨 Other Changes
+- Improve VFR detection: use Apple slow-mo tag and frame rate ratio
+
+### 🚀 Performance & Refactoring
+- unify animated routing to meme-score strategy, remove 4.5s hardcoded threshold
+
+## [0.9.7] - 2026-03-03
+
+### 🔨 Other Changes
+- ci: install pkgconfiglite on Windows; bump v0.9.7
+
+## [0.9.6] - 2026-03-03
+
+### ✨ Features
+- ci: add meson to Linux deps; bump v0.9.6
+
+## [0.9.5] - 2026-03-03
+
+### 🐛 Bug Fixes
+- ci: fix dav1d version + macOS x86_64 cross-compile; bump v0.9.5
+
+## [0.9.4] - 2026-03-03
+
+### 🐛 Bug Fixes
+- ci: fix all platform dependency issues; bump to v0.9.4
+
+## [0.9.0] - 2026-03-03
+
+### ✨ Features
+- ci: add GitHub Actions workflow for cross-platform release builds
+
+### 🐛 Bug Fixes
+- release: v0.9.0 — fix CAMBI 3D gate, tighten thresholds, consolidate docs
+- replace outdated 4.5s duration cutoff with meme-score for GIF
+- Improve grayscale PNG + RGB ICC profile error detection
+- Skip palette-quantized (lossy) PNG to avoid generational loss
+- Lossy PNG → JXL d=1.0 (try compress, skip if larger); update README
+- Suppress spurious 'ExifTool failed: ' warnings when stderr is empty
+- Static GIF → JXL d=1.0 (was lossless d=0.0, always oversized)
+- BMP/ICO/PNM/TGA/HDR/EXR etc. → lossless JXL; complete format_to_string
+
+### 🔨 Other Changes
+- ci: include full scripts folder and documentation in release artifacts
+
+## [0.8.9] - 2026-03-03
+
+### ✨ Features
+- Add subtitle and audio channel support for MKV/MP4 containers
+- 实现 HDR 图像保留功能
+- Add Live Photo detection and skip in Apple compat mode
+- Add Dolby Vision (DV) support with dovi_tool integration
+- Add HEIC HDR/Dolby Vision detection and skip
+- ultimate mode 3D quality gate (VMAF-Y + CAMBI + PSNR-UV)
+- GIF multi-dimensional meme-score to replace duration-only skip logic
+- GIF judgment — five-layer edge-case suppression strategy
+
+### 🐛 Bug Fixes
+- use portable bash shebang in drag_and_drop_processor.sh
+- relax duration tolerance for animated images (GIF/WebP/AVIF)
+- resolve clippy warnings in gif_meme_score and animated_image
+- CAMBI calculation broken — libvmaf requires two inputs
+
+### 📝 Documentation
+- add code quality audit results to CHANGELOG for v0.8.9
+- improve README.md with detailed technical architecture and update libheif-rs
+
+### 🔨 Other Changes
+- Release v0.8.9
+- i18n: translate all shell scripts to English
+
+### 🚀 Performance & Refactoring
+- add performance optimization to CHANGELOG for v0.8.9
+
+## [v1.0.0-alpha] - 2025-12-11
+
+### ✨ Features
+- add project files
+- video tools default to --match-quality enabled, image tools default to disabled
+- unified quality_matcher module for all tools
+- enhanced quality_matcher with cutting-edge codec support
+
+### 🐛 Bug Fixes
+- match_quality only for lossy sources, lossless uses CRF 0
+- remove silent fallbacks in quality_matcher (Quality Standard)
+
+### 🚀 Performance & Refactoring
+- modularize skip logic with VVC/AV2 support
+
