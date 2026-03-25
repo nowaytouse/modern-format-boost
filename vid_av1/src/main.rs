@@ -88,7 +88,7 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) =
         shared_utils::logging::init_logging("vid_av1", shared_utils::logging::LogConfig::default())
     {
-        eprintln!("⚠️ Failed to initialize logging: {}", e);
+        eprintln!("⚠️ Failed to initialize logging: {e}");
     }
 
     shared_utils::ctrlc_guard::init();
@@ -127,7 +127,7 @@ fn main() -> anyhow::Result<()> {
                 compress,
                 ultimate,
             ) {
-                eprintln!("{}", e);
+                eprintln!("{e}");
                 std::process::exit(1);
             }
 
@@ -158,7 +158,7 @@ fn main() -> anyhow::Result<()> {
             };
 
             shared_utils::progress_mode::set_verbose_mode(verbose);
-            // Run 时自动创建并写入 ./logs/vid_av1_run_<timestamp>.log
+            // Automatically created and written to ./logs/vid_av1_run_<timestamp>.log during run.
             if let Err(e) = shared_utils::progress_mode::set_default_run_log_file("vid_av1") {
                 shared_utils::log_eprintln!(
                     "⚠️  {}: {}",
@@ -214,11 +214,7 @@ fn main() -> anyhow::Result<()> {
                     output: output.clone(),
                     recursive,
                     label: "AV1 Video".to_string(),
-                    base_dir: if output.is_some() {
-                        Some(input.clone())
-                    } else {
-                        None
-                    },
+                    base_dir: if output.is_some() { Some(input) } else { None },
                     resume,
                 },
                 |file| {

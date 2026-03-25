@@ -69,7 +69,7 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) =
         shared_utils::logging::init_logging("vid_hevc", shared_utils::logging::LogConfig::default())
     {
-        eprintln!("⚠️ Failed to initialize logging: {}", e);
+        eprintln!("⚠️ Failed to initialize logging: {e}");
     }
 
     shared_utils::ctrlc_guard::init();
@@ -108,7 +108,7 @@ fn main() -> anyhow::Result<()> {
                 compress,
                 ultimate,
             ) {
-                eprintln!("{}", e);
+                eprintln!("{e}");
                 std::process::exit(1);
             }
 
@@ -138,7 +138,7 @@ fn main() -> anyhow::Result<()> {
             };
 
             shared_utils::progress_mode::set_verbose_mode(verbose);
-            // Run 时自动创建并写入 ./logs/vid_hevc_run_<timestamp>.log，无需任何 flag
+            // Automatically created and written to ./logs/vid_hevc_run_<timestamp>.log during run, no flags needed.
             if let Err(e) = shared_utils::progress_mode::set_default_run_log_file("vid_hevc") {
                 shared_utils::log_eprintln!(
                     "⚠️  {}: {}",

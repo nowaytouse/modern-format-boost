@@ -1,7 +1,7 @@
 //! Lossless Converter Module
 //!
 //! Provides conversion API for verified lossless/lossy images
-//! Uses shared_utils for common functionality (anti-duplicate, ConversionResult, etc.)
+//! Uses `shared_utils` for common functionality (anti-duplicate, `ConversionResult`, etc.)
 
 use crate::{ImgQualityError, Result};
 use std::fs;
@@ -39,7 +39,7 @@ fn cleanup_temp_output(temp_output: &Path, input: &Path) {
 
 /// Finalize conversion with size check and metadata preservation.
 /// Common pattern: commit temp → check size → finalize.
-/// Returns ConversionResult on success or error.
+/// Returns `ConversionResult` on success or error.
 fn finalize_with_size_check(
     input: &Path,
     temp_output: &Path,
@@ -84,6 +84,10 @@ fn finalize_with_size_check(
     .map_err(ImgQualityError::IoError)
 }
 
+/// Convert to JXL using specific distance.
+///
+/// # Errors
+/// Returns an error if cjxl execution fails.
 pub fn convert_to_jxl(
     input: &Path,
     options: &ConvertOptions,
@@ -129,7 +133,7 @@ pub fn convert_to_jxl(
 
     // Extract ICC Profile from original input for preservation
     let _icc_temp = shared_utils::jxl_utils::extract_icc_profile(input);
-    let icc_path = _icc_temp.as_ref().map(|t| t.path());
+    let icc_path = _icc_temp.as_ref().map(tempfile::NamedTempFile::path);
 
     let max_threads = if options.child_threads > 0 {
         options.child_threads
@@ -138,7 +142,7 @@ pub fn convert_to_jxl(
     };
     let mut cmd = Command::new("cjxl");
     cmd.arg("-d")
-        .arg(format!("{:.2}", distance))
+        .arg(format!("{distance:.2}"))
         .arg("-e")
         .arg("7")
         .arg("-j")
@@ -151,7 +155,7 @@ pub fn convert_to_jxl(
     // Add HDR metadata via CICP if available
     if let Some(hdr) = hdr_info {
         if let Some(cicp) = shared_utils::color_info_to_cicp(hdr) {
-            cmd.arg(format!("--cicp={}", cicp));
+            cmd.arg(format!("--cicp={cicp}"));
         }
     }
 
@@ -166,7 +170,67 @@ pub fn convert_to_jxl(
     let result = match &cmd_result {
         Ok(output_cmd) if !output_cmd.status.success() => {
             let stderr = String::from_utf8_lossy(&output_cmd.stderr);
-            if stderr.contains("Getting pixel data failed") || stderr.contains("Failed to decode") {
+            if shared_utils::jxl_utils::is_icc_rounding_error(&stderr) {
+                // Robustness: cjxl rejected the ICC profile (likely Capture One D50 rounding
+                // deviation). Re-extract with D50 patch applied and retry once.
+                use console::style;
+                eprintln!(
+                    "   {} {}",
+                    style("🔧 ICC PATCH:").yellow().bold(),
+                    style("ICC D50 rounding error detected, retrying with patched profile")
+                        .yellow()
+                );
+                cleanup_temp_output(&temp_output, input);
+                let _patched_icc = shared_utils::jxl_utils::extract_icc_with_d50_patch(input);
+                let patched_icc_path = _patched_icc.as_ref().map(tempfile::NamedTempFile::path);
+                let mut retry_cmd = Command::new("cjxl");
+                retry_cmd
+                    .arg("-d")
+                    .arg(format!("{distance:.2}"))
+                    .arg("-e")
+                    .arg("7")
+                    .arg("-j")
+                    .arg(max_threads.to_string());
+                if options.apple_compat {
+                    retry_cmd.arg("--compress_boxes=0");
+                }
+                if let Some(hdr) = hdr_info {
+                    if let Some(cicp) = shared_utils::color_info_to_cicp(hdr) {
+                        retry_cmd.arg(format!("--cicp={cicp}"));
+                    }
+                }
+                shared_utils::jxl_utils::add_icc_to_cjxl(&mut retry_cmd, patched_icc_path);
+                retry_cmd
+                    .arg("--")
+                    .arg(shared_utils::safe_path_arg(&actual_input).as_ref())
+                    .arg(shared_utils::safe_path_arg(&temp_output).as_ref());
+                retry_cmd.output().map_or(cmd_result, |o| {
+                    if o.status.success() {
+                        eprintln!(
+                            "   {} {}",
+                            style("✅").green(),
+                            style("ICC patch retry succeeded").green().bold()
+                        );
+                    } else {
+                        eprintln!(
+                            "   {} ICC patch retry also failed: {}",
+                            style("⚠️").yellow(),
+                            String::from_utf8_lossy(&o.stderr)
+                                .lines()
+                                .next()
+                                .unwrap_or("unknown")
+                        );
+                    }
+                    Ok(o)
+                })
+            } else if stderr.contains("Getting pixel data failed")
+                || stderr.contains("Failed to decode")
+            {
+                tracing::warn!(
+                    input = %input.display(),
+                    cjxl_stderr = %stderr.trim(),
+                    "cjxl decode failed — falling back to ImageMagick pipeline"
+                );
                 if shared_utils::jxl_utils::try_imagemagick_fallback(
                     input,
                     &temp_output,
@@ -241,18 +305,16 @@ pub fn convert_to_jxl(
         Ok(output_cmd) => {
             let stderr = String::from_utf8_lossy(&output_cmd.stderr);
             Err(ImgQualityError::ConversionError(format!(
-                "cjxl failed: {}",
-                stderr
+                "cjxl failed: {stderr}"
             )))
         }
         Err(e) => Err(ImgQualityError::ToolNotFound(format!(
-            "cjxl not found: {}",
-            e
+            "cjxl not found: {e}"
         ))),
     }
 }
 
-/// True when cjxl failed with "JPEG bitstream reconstruction data could not be created" / "allow_jpeg_reconstruction".
+/// True when cjxl failed with "JPEG bitstream reconstruction data could not be created" / "`allow_jpeg_reconstruction`".
 fn is_jpeg_reconstruction_cjxl_error(stderr: &str) -> bool {
     stderr.contains("allow_jpeg_reconstruction")
         || stderr.contains("bitstream reconstruction data could not be created")
@@ -267,7 +329,7 @@ fn run_cjxl_jpeg_transcode(
     hdr_info: Option<&shared_utils::ColorInfo>,
 ) -> std::io::Result<std::process::Output> {
     let _icc_temp = shared_utils::jxl_utils::extract_icc_profile(input);
-    let icc_path = _icc_temp.as_ref().map(|t| t.path());
+    let icc_path = _icc_temp.as_ref().map(tempfile::NamedTempFile::path);
 
     let max_threads = shared_utils::thread_manager::get_ffmpeg_threads();
     let mut cmd = Command::new("cjxl");
@@ -283,7 +345,7 @@ fn run_cjxl_jpeg_transcode(
 
     if let Some(hdr) = hdr_info {
         if let Some(cicp) = shared_utils::color_info_to_cicp(hdr) {
-            cmd.arg(format!("--cicp={}", cicp));
+            cmd.arg(format!("--cicp={cicp}"));
         }
     }
 
@@ -295,6 +357,10 @@ fn run_cjxl_jpeg_transcode(
     cmd.output()
 }
 
+/// Transcode JPEG to JXL losslessly (reconstructible).
+///
+/// # Errors
+/// Returns an error if transcoding fails.
 pub fn convert_jpeg_to_jxl(
     input: &Path,
     options: &ConvertOptions,
@@ -323,8 +389,7 @@ pub fn convert_jpeg_to_jxl(
         Ok(out) => out,
         Err(e) => {
             return Err(ImgQualityError::ToolNotFound(format!(
-                "cjxl not found: {}",
-                e
+                "cjxl not found: {e}"
             )));
         }
     };
@@ -375,10 +440,10 @@ pub fn convert_jpeg_to_jxl(
                 )? {
                     return Ok(ConversionResult::skipped_exists(input, &output));
                 }
-                let label = if source_to_use != input {
-                    "JPEG lossless transcode (sanitized tail)"
-                } else {
+                let label = if source_to_use == input {
                     "JPEG lossless transcode"
+                } else {
+                    "JPEG lossless transcode (sanitized tail)"
                 };
                 return finalize_conversion(input, &output, input_size, label, None, options)
                     .map_err(ImgQualityError::IoError);
@@ -418,11 +483,14 @@ pub fn convert_jpeg_to_jxl(
     }
 
     Err(ImgQualityError::ConversionError(format!(
-        "cjxl JPEG transcode failed: {}",
-        stderr
+        "cjxl JPEG transcode failed: {stderr}"
     )))
 }
 
+/// Convert to AVIF using specific quality.
+///
+/// # Errors
+/// Returns an error if avifenc execution fails.
 pub fn convert_to_avif(
     input: &Path,
     quality: Option<u8>,
@@ -500,22 +568,28 @@ pub fn convert_to_avif(
             cleanup_temp_output(&temp_output, input);
             let stderr = String::from_utf8_lossy(&output_cmd.stderr);
             Err(ImgQualityError::ConversionError(format!(
-                "avifenc failed: {}",
-                stderr
+                "avifenc failed: {stderr}"
             )))
         }
         Err(e) => Err(ImgQualityError::ToolNotFound(format!(
-            "avifenc not found: {}",
-            e
+            "avifenc not found: {e}"
         ))),
     }
 }
 
+/// Convert to AV1 MP4 (lossy).
+///
+/// # Errors
+/// Returns an error if encoding fails.
 pub fn convert_to_av1_mp4(input: &Path, options: &ConvertOptions) -> Result<ConversionResult> {
     vid_av1::animated_image::convert_to_av1_mp4(input, options)
         .map_err(|e| ImgQualityError::ConversionError(e.to_string()))
 }
 
+/// Convert to AVIF losslessly.
+///
+/// # Errors
+/// Returns an error if encoding fails.
 pub fn convert_to_avif_lossless(
     input: &Path,
     options: &ConvertOptions,
@@ -590,17 +664,19 @@ pub fn convert_to_avif_lossless(
             cleanup_temp_output(&temp_output, input);
             let stderr = String::from_utf8_lossy(&output_cmd.stderr);
             Err(ImgQualityError::ConversionError(format!(
-                "avifenc lossless failed: {}",
-                stderr
+                "avifenc lossless failed: {stderr}"
             )))
         }
         Err(e) => Err(ImgQualityError::ToolNotFound(format!(
-            "avifenc not found: {}",
-            e
+            "avifenc not found: {e}"
         ))),
     }
 }
 
+/// Convert to AV1 MP4 with matched quality based on local analysis.
+///
+/// # Errors
+/// Returns an error if matching or encoding fails.
 pub fn convert_to_av1_mp4_matched(
     input: &Path,
     options: &ConvertOptions,
@@ -635,7 +711,7 @@ fn calculate_matched_crf_for_animation(
         analysis.color_depth,
         analysis.has_alpha,
         file_size,
-        analysis.duration_secs.map(|d| d as f64),
+        analysis.duration_secs.map(f64::from),
         None,
         None,
     );
@@ -650,12 +726,15 @@ fn calculate_matched_crf_for_animation(
             Ok(result.crf)
         }
         Err(e) => Err(ImgQualityError::AnalysisError(format!(
-            "Quality analysis failed for animation: {}",
-            e
+            "Quality analysis failed for animation: {e}"
         ))),
     }
 }
 
+/// Calculate matched JXL distance based on image complexity and file size.
+///
+/// # Errors
+/// Returns an error if calculation fails.
 pub fn calculate_matched_distance_for_static(
     analysis: &crate::ImageAnalysis,
     file_size: u64,
@@ -684,12 +763,15 @@ pub fn calculate_matched_distance_for_static(
             Ok(result.distance)
         }
         Err(e) => Err(ImgQualityError::AnalysisError(format!(
-            "Quality analysis failed for static: {}",
-            e
+            "Quality analysis failed for static: {e}"
         ))),
     }
 }
 
+/// Convert to JXL with matched distance.
+///
+/// # Errors
+/// Returns an error if matching or encoding fails.
 pub fn convert_to_jxl_matched(
     input: &Path,
     options: &ConvertOptions,
@@ -731,12 +813,12 @@ pub fn convert_to_jxl_matched(
     let temp_output = shared_utils::conversion::temp_path_for_output(&output);
 
     let distance = calculate_matched_distance_for_static(analysis, input_size)?;
-    eprintln!("   🎯 Matched JXL distance: {:.2}", distance);
+    eprintln!("   🎯 Matched JXL distance: {distance:.2}");
 
     let max_threads = shared_utils::thread_manager::get_optimal_threads();
     let mut cmd = Command::new("cjxl");
     cmd.arg("-d")
-        .arg(format!("{:.2}", distance))
+        .arg(format!("{distance:.2}"))
         .arg("-e")
         .arg("7")
         .arg("-j")
@@ -749,7 +831,7 @@ pub fn convert_to_jxl_matched(
     // `analysis` passed in doesn't have hdr_info in signature, we get it from analysis
     if let Some(ref hdr) = analysis.hdr_info {
         if let Some(cicp) = shared_utils::color_info_to_cicp(hdr) {
-            cmd.arg(format!("--cicp={}", cicp));
+            cmd.arg(format!("--cicp={cicp}"));
         }
     }
 
@@ -758,8 +840,7 @@ pub fn convert_to_jxl_matched(
         let is_jpeg = options
             .input_format
             .as_deref()
-            .map(|f| f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("jpg"))
-            .unwrap_or(false);
+            .is_some_and(|f| f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("jpg"));
         if is_jpeg {
             cmd.arg("--lossless_jpeg=0");
         }
@@ -780,7 +861,7 @@ pub fn convert_to_jxl_matched(
                 return Err(e);
             }
 
-            let extra = format!("d={:.2}", distance);
+            let extra = format!("d={distance:.2}");
             finalize_with_size_check(
                 input,
                 &temp_output,
@@ -796,17 +877,19 @@ pub fn convert_to_jxl_matched(
             cleanup_temp_output(&temp_output, input);
             let stderr = String::from_utf8_lossy(&output_cmd.stderr);
             Err(ImgQualityError::ConversionError(format!(
-                "cjxl failed: {}",
-                stderr
+                "cjxl failed: {stderr}"
             )))
         }
         Err(e) => Err(ImgQualityError::ToolNotFound(format!(
-            "cjxl not found: {}",
-            e
+            "cjxl not found: {e}"
         ))),
     }
 }
 
+/// Convert to AV1 MP4 losslessly.
+///
+/// # Errors
+/// Returns an error if encoding fails.
 pub fn convert_to_av1_mp4_lossless(
     input: &Path,
     options: &ConvertOptions,
@@ -872,8 +955,8 @@ fn prepare_input_for_cjxl(
     let detected_ext = shared_utils::common_utils::detect_real_extension(input);
     let literal_ext = input
         .extension()
-        .map(|e| e.to_ascii_lowercase())
-        .and_then(|e| e.to_str().map(|s| s.to_string()))
+        .map(std::ffi::OsStr::to_ascii_lowercase)
+        .and_then(|e| e.to_str().map(std::string::ToString::to_string))
         .unwrap_or_default();
 
     let ext = if let Some(real) = detected_ext {
@@ -907,7 +990,9 @@ fn prepare_input_for_cjxl(
                 })
                 .unwrap_or(false);
 
-            if !is_header_valid {
+            if is_header_valid {
+                Ok((input.to_path_buf(), None))
+            } else {
                 use console::style;
                 eprintln!(
                     "   {} {}",
@@ -944,8 +1029,6 @@ fn prepare_input_for_cjxl(
                         Ok((input.to_path_buf(), None))
                     }
                 }
-            } else {
-                Ok((input.to_path_buf(), None))
             }
         }
 
@@ -1044,41 +1127,54 @@ fn get_output_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use tempfile::tempdir;
 
     #[test]
     fn test_get_output_path() {
-        let input = Path::new("/path/to/image.png");
+        let tmp = tempdir().expect("create temp dir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
+        let input_dir = root.join("path").join("to");
+        std::fs::create_dir_all(&input_dir).expect("create input dir");
+        let input = input_dir.join("image.png");
+        std::fs::write(&input, b"png").expect("create input file");
         let options = ConvertOptions {
             output_dir: None,
             base_dir: None,
             ..Default::default()
         };
-        let output = get_output_path(input, "jxl", &options).unwrap();
-        assert_eq!(output, Path::new("/path/to/image.JXL"));
+        let output = get_output_path(&input, "jxl", &options).unwrap();
+        assert_eq!(output, input_dir.join("image.JXL"));
     }
 
     #[test]
     fn test_get_output_path_with_dir() {
-        let input = Path::new("/path/to/image.png");
+        let tmp = tempdir().expect("create temp dir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
+        let input_dir = root.join("path").join("to");
+        std::fs::create_dir_all(&input_dir).expect("create input dir");
+        let input = input_dir.join("image.png");
+        std::fs::write(&input, b"png").expect("create input file");
+        let output_dir = root.join("output");
         let options = ConvertOptions {
-            output_dir: Some(PathBuf::from("/output")),
+            output_dir: Some(output_dir.clone()),
             base_dir: None,
             ..Default::default()
         };
-        let output = get_output_path(input, "avif", &options).unwrap();
-        assert_eq!(output, Path::new("/output/image.AVIF"));
+        let output = get_output_path(&input, "avif", &options).unwrap();
+        assert_eq!(output, output_dir.join("image.AVIF"));
     }
 
     #[test]
     fn test_get_output_path_same_file_error() {
-        let input = Path::new("/path/to/image.JXL");
+        let tmp = tempdir().expect("create temp dir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonicalize temp dir");
+        let input = root.join("image.JXL");
         let options = ConvertOptions {
             output_dir: None,
             base_dir: None,
             ..Default::default()
         };
-        let result = get_output_path(input, "jxl", &options);
+        let result = get_output_path(&input, "jxl", &options);
         assert!(result.is_err());
     }
 }

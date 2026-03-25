@@ -4,7 +4,7 @@
 //! - Maximizes performance on Apple Silicon chips
 //! - Prevents system overload during multi-instance scenarios
 //! - Reduces parallelism when system memory is low (avoids OOM kills)
-//! - Allows environment-based configuration (MFB_LOW_MEMORY, MFB_MULTI_INSTANCE)
+//! - Allows environment-based configuration (`MFB_LOW_MEMORY`, `MFB_MULTI_INSTANCE`)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -33,7 +33,8 @@ impl Default for ThreadConfig {
 }
 
 impl ThreadConfig {
-    pub fn conservative() -> Self {
+    #[must_use]
+    pub const fn conservative() -> Self {
         Self {
             core_percentage: 50,
             min_threads: 1,
@@ -42,7 +43,8 @@ impl ThreadConfig {
         }
     }
 
-    pub fn aggressive() -> Self {
+    #[must_use]
+    pub const fn aggressive() -> Self {
         Self {
             core_percentage: 90,
             min_threads: 4,
@@ -51,7 +53,8 @@ impl ThreadConfig {
         }
     }
 
-    pub fn video_processing() -> Self {
+    #[must_use]
+    pub const fn video_processing() -> Self {
         Self {
             core_percentage: 60,
             min_threads: 2,
@@ -61,9 +64,10 @@ impl ThreadConfig {
     }
 }
 
+#[must_use]
 pub fn calculate_optimal_threads(config: &ThreadConfig) -> usize {
     let cpu_count = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(4);
 
     let effective_percentage = if config.multi_instance_aware && is_multi_instance() {
@@ -99,19 +103,25 @@ pub enum WorkloadType {
 }
 
 /// Apply memory-pressure caps so we don't spawn too many heavy workers and trigger OOM.
+/// Enhanced to be more aggressive in preventing OOM kills during image processing.
 fn apply_memory_cap(parallel_tasks: usize, child_threads: usize) -> (usize, usize) {
     let pressure = system_memory::memory_pressure_level();
     let low_mem_env = system_memory::is_low_memory_env();
 
+    // More aggressive caps to prevent cjxl/ImageMagick OOM kills
     if low_mem_env || pressure == Some(MemoryPressure::High) {
         return (1, 1);
     }
     if pressure == Some(MemoryPressure::Normal) {
+        // Reduce parallelism more aggressively for memory-intensive operations
         let pt = parallel_tasks.min(2);
         let ct = child_threads.min(2);
         return (pt, ct);
     }
-    (parallel_tasks, child_threads)
+    // Even with low pressure, cap parallel tasks to avoid sudden memory spikes
+    let pt = parallel_tasks.min(6);
+    let ct = child_threads.min(4);
+    (pt, ct)
 }
 
 fn apply_multi_instance_cap(
@@ -129,9 +139,10 @@ fn apply_multi_instance_cap(
     }
 }
 
+#[must_use]
 pub fn get_balanced_thread_config(workload: WorkloadType) -> ThreadAllocation {
     let total_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(4);
 
     let reserved = (total_cores as f64 * 0.2).ceil() as usize;
@@ -162,11 +173,13 @@ pub fn get_balanced_thread_config(workload: WorkloadType) -> ThreadAllocation {
     }
 }
 
+#[must_use]
 pub fn get_optimal_threads() -> usize {
     get_balanced_thread_config(WorkloadType::Image).parallel_tasks
 }
 
 /// Optional hint for logging when parallelism was reduced due to memory (e.g. "low memory: reduced parallelism").
+#[must_use]
 pub fn memory_cap_hint() -> Option<&'static str> {
     if system_memory::is_low_memory_env() {
         return Some("MFB_LOW_MEMORY=1: reduced parallelism");
@@ -178,6 +191,7 @@ pub fn memory_cap_hint() -> Option<&'static str> {
     }
 }
 
+#[must_use]
 pub fn get_ffmpeg_threads() -> usize {
     calculate_optimal_threads(&ThreadConfig::video_processing())
 }
@@ -209,6 +223,7 @@ pub fn get_rsync_path() -> &'static str {
     })
 }
 
+#[must_use]
 pub fn get_rsync_version() -> Option<String> {
     use std::process::Command;
 

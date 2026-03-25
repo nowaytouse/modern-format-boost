@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use img_hevc::lossless_converter::convert_to_gif_apple_compat;
+
 use img_hevc::{
     calculate_psnr, calculate_ssim, psnr_quality_description, ssim_quality_description,
 };
@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::debug;
 
 #[derive(Parser)]
 #[command(name = "imgquality")]
@@ -110,7 +109,7 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) =
         shared_utils::logging::init_logging("img_hevc", shared_utils::logging::LogConfig::default())
     {
-        eprintln!("⚠️ Failed to initialize logging: {}", e);
+        eprintln!("⚠️ Failed to initialize logging: {e}");
     }
 
     let cache = AnalysisCache::default_local()
@@ -228,8 +227,8 @@ fn main() -> anyhow::Result<()> {
                 ));
             }
             let config = AutoConvertConfig {
-                output_dir: output.clone(),
-                base_dir: base_dir.clone(),
+                output_dir: output,
+                base_dir,
                 force,
                 delete_original: should_delete,
                 in_place,
@@ -322,19 +321,19 @@ fn main() -> anyhow::Result<()> {
                                 } else {
                                     "❓ (future)"
                                 };
-                                println!("   v{}: {} records {}", version, count, marker);
+                                println!("   v{version}: {count} records {marker}");
                             }
 
                             let stale = stats.stale_records();
                             if stale > 0 {
-                                println!("\n⚠️  {} stale records detected (will be auto-invalidated on next run)", stale);
+                                println!("\n⚠️  {stale} stale records detected (will be auto-invalidated on next run)");
                             }
                         }
 
                         let usage_percent = (stats.db_size_bytes as f64
                             / shared_utils::analysis_cache::CACHE_SIZE_LIMIT_BYTES as f64)
                             * 100.0;
-                        println!("\n💾 Storage Usage: {:.1}% of 85 GB limit", usage_percent);
+                        println!("\n💾 Storage Usage: {usage_percent:.1}% of 85 GB limit");
 
                         if usage_percent > 80.0 {
                             println!("⚠️  Cache is approaching size limit!");
@@ -385,7 +384,7 @@ fn verify_conversion(
 
     let reduction =
         100.0 * (1.0 - converted_analysis.file_size as f64 / original_analysis.file_size as f64);
-    println!("   Size reduction: {:.2}%", reduction);
+    println!("   Size reduction: {reduction:.2}%");
 
     let orig_img = load_image_safe(original)?;
     let conv_img = load_image_safe(converted)?;
@@ -415,8 +414,7 @@ fn verify_conversion(
 fn load_image_safe(path: &std::path::Path) -> anyhow::Result<image::DynamicImage> {
     let is_jxl = path
         .extension()
-        .map(|e| e.to_string_lossy().to_lowercase() == "jxl")
-        .unwrap_or(false);
+        .is_some_and(|e| e.to_string_lossy().to_lowercase() == "jxl");
 
     if is_jxl {
         use std::process::Command;
@@ -424,7 +422,7 @@ fn load_image_safe(path: &std::path::Path) -> anyhow::Result<image::DynamicImage
         let temp_png_file = tempfile::Builder::new()
             .suffix(".png")
             .tempfile()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp file: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to create temp file: {e}"))?;
 
         let temp_path = temp_png_file.path();
 
@@ -432,19 +430,19 @@ fn load_image_safe(path: &std::path::Path) -> anyhow::Result<image::DynamicImage
             .arg(shared_utils::safe_path_arg(path).as_ref())
             .arg(temp_path)
             .status()
-            .map_err(|e| anyhow::anyhow!("Failed to execute djxl: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to execute djxl: {e}"))?;
 
         if !status.success() {
             return Err(anyhow::anyhow!("djxl failed to decode JXL file"));
         }
 
         let img = shared_utils::image_detection::open_image_with_limits(temp_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open decoded PNG: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to open decoded PNG: {e}"))?;
 
         Ok(img)
     } else {
         shared_utils::image_detection::open_image_with_limits(path)
-            .map_err(|e| anyhow::anyhow!("{}", e))
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
 
@@ -490,6 +488,7 @@ fn convert_result_to_output(result: shared_utils::ConversionResult) -> Conversio
         message: result.message,
         original_size: result.input_size,
         output_size: result.output_size,
+        #[allow(clippy::cast_possible_truncation)]
         size_reduction: result.size_reduction.map(|r| r as f32),
     }
 }
@@ -498,16 +497,14 @@ fn auto_convert_single_file(
     input: &Path,
     config: &AutoConvertConfig,
 ) -> anyhow::Result<ConversionOutput> {
-    use img_hevc::lossless_converter::{
-        convert_jpeg_to_jxl, convert_to_hevc_mp4_matched, convert_to_jxl, ConvertOptions,
-    };
+    use img_hevc::lossless_converter::ConvertOptions;
 
     // Pause if the user is being prompted to exit via Ctrl+C
     shared_utils::ctrlc_guard::wait_if_prompt_active();
 
     // Check for Apple Photos library before processing
     if let Err(e) = shared_utils::check_apple_photos_library(input) {
-        eprintln!("{}", e);
+        eprintln!("{e}");
         std::process::exit(1);
     }
 
@@ -542,16 +539,6 @@ fn auto_convert_single_file(
     let analysis =
         shared_utils::image_analyzer::analyze_image_with_cache(input, config.cache.as_deref())?;
 
-    debug!(
-        "analysis.format={}, analysis.is_lossless={}, analysis.heic_analysis.is_lossless={:?}",
-        analysis.format,
-        analysis.is_lossless,
-        analysis.heic_analysis.as_ref().map(|h| h.is_lossless)
-    );
-
-    // HEIC/HEIF: Skip lossy (avoid generational loss), but allow lossless → JXL.
-    // This is handled by should_skip_image_format below based on analysis.is_lossless.
-
     // Single source of truth for static skip: JXL + modern lossy (avoid generational loss).
     if !analysis.is_animated {
         // Always skip static JXL (already optimal format)
@@ -575,10 +562,7 @@ fn auto_convert_single_file(
             shared_utils::should_skip_image_format(analysis.format.as_str(), analysis.is_lossless);
         if skip.should_skip {
             let reason = if let Some(err) = &analysis.analysis_error {
-                format!(
-                    "Analysis failed ({}) - skipping to avoid generational loss",
-                    err
-                )
+                format!("Analysis failed ({err}) - skipping to avoid generational loss")
             } else {
                 skip.reason
             };
@@ -596,8 +580,6 @@ fn auto_convert_single_file(
         }
     }
 
-    // 完整接入图像质量分析：静态图始终做像素级分析，用于路由 + 质量输出（自动写入 run log）
-    // 针对性：JPEG 这种已经明确走 lossless transcode 到 JXL 的不需要开启昂贵的像素级分析
     let pixel_analysis = if !analysis.is_animated && analysis.format != "JPEG" {
         shared_utils::image_quality_detector::analyze_image_quality_with_cache(
             input,
@@ -616,7 +598,7 @@ fn auto_convert_single_file(
         quality_label = if quality_label.is_empty() {
             ct_str
         } else {
-            format!("{}: {}", ct_str, quality_label)
+            format!("{ct_str}: {quality_label}")
         };
     }
 
@@ -643,249 +625,18 @@ fn auto_convert_single_file(
         quality_label: Some(quality_label),
     };
 
-    macro_rules! verbose_log {
-        ($($arg:tt)*) => {
-            if config.verbose {
-                println!($($arg)*);
-            }
-        };
-    }
-
-    let make_skipped = |msg: &str| -> ConversionOutput {
-        shared_utils::progress_mode::image_skipped(msg);
-        ConversionOutput {
-            original_path: input.display().to_string(),
-            output_path: input.display().to_string(),
-            skipped: true,
-            message: msg.to_string(),
-            original_size: analysis.file_size,
-            output_size: None,
-            size_reduction: None,
-        }
-    };
-
-    // Dispatch order: (1) format filter already applied above (HEIC/HEIF Apple skip, JXL skip).
-    // (2) Then by (format, is_lossless, is_animated): modern static → JXL or skip; JPEG → JXL; legacy lossless → JXL; animated → HEVC/GIF/skip; legacy lossy → JXL.
-
-    // Log HDR detection if present
-    if let Some(ref hdr) = analysis.hdr_info {
-        if hdr.is_hdr() {
-            let transfer = hdr.color_transfer.as_deref().unwrap_or("unknown");
-            let primaries = hdr.color_primaries.as_deref().unwrap_or("unknown");
-            let bit_depth = hdr.bit_depth.unwrap_or(8);
-            verbose_log!(
-                "🌈 HDR detected: {} {} {}-bit",
-                primaries,
-                transfer,
-                bit_depth
-            );
-        }
-    }
-
-    let result = match (
-        analysis.format.as_str(),
-        analysis.is_lossless,
-        analysis.is_animated,
-    ) {
-        ("WebP", true, false)
-        | ("AVIF", true, false)
-        | ("TIFF", true, false)
-        | ("HEIC", true, false)
-        | ("HEIF", true, false) => {
-            verbose_log!("🔄 Modern Lossless→JXL: {}", input.display());
-            convert_to_jxl(input, &options, 0.0, analysis.hdr_info.as_ref())?
-        }
-        // Static modern lossy / JXL already handled by should_skip_image_format above.
-        ("JPEG", _, false) => {
-            verbose_log!("🔄 JPEG→JXL lossless transcode: {}", input.display());
-            convert_jpeg_to_jxl(input, &options, analysis.hdr_info.as_ref())?
-        }
-        (_, true, false) => {
-            verbose_log!("🔄 Legacy Lossless→JXL: {}", input.display());
-            convert_to_jxl(input, &options, 0.0, analysis.hdr_info.as_ref())?
-        }
-        (format, is_lossless, true) => {
-            let is_modern_animated = matches!(format, "WebP" | "AVIF" | "HEIC" | "HEIF" | "JXL");
-            let is_apple_native = matches!(format, "HEIC" | "HEIF");
-
-            let should_skip_modern = if is_modern_animated && !is_lossless {
-                if config.apple_compat {
-                    is_apple_native
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-
-            if should_skip_modern {
-                verbose_log!(
-                    "⏭️ Skipping modern lossy animated format (avoid generational loss): {}",
-                    input.display()
-                );
-                if is_apple_native && config.apple_compat {
-                    verbose_log!("   💡 Reason: {} is already a native Apple format", format);
-                } else {
-                    verbose_log!(
-                        "   💡 Use --apple-compat to convert to HEVC for Apple device compatibility"
-                    );
-                }
-                copy_original_if_adjacent_mode(input, config)?;
-                return Ok(make_skipped("Skipping modern lossy animated format"));
-            }
-
-            let duration = match analysis.duration_secs {
-                Some(d) if d > 0.0 => d,
-                Some(0.0) => {
-                    let is_modern = matches!(format, "WebP" | "AVIF" | "JXL" | "HEIC" | "HEIF");
-                    let use_lossless = analysis.is_lossless;
-
-                    if is_modern && !use_lossless {
-                        verbose_log!(
-                            "⏭️ Skipping static-disguised modern format (lossy): {}",
-                            input.display()
-                        );
-                        copy_original_if_adjacent_mode(input, config)?;
-                        return Ok(make_skipped(
-                            "Skipping static modern format to avoid generational loss",
-                        ));
-                    }
-
-                    let distance = if use_lossless { 0.0 } else { 0.1 };
-                    verbose_log!(
-                        "🔄 Static GIF/Modern→JXL ({}): {}",
-                        if distance == 0.0 {
-                            "Lossless"
-                        } else {
-                            "Quality 100"
-                        },
-                        input.display()
-                    );
-                    let conv_result =
-                        convert_to_jxl(input, &options, distance, analysis.hdr_info.as_ref())?;
-                    return Ok(convert_result_to_output(conv_result));
-                }
-                _ => {
-                    let retry =
-                        shared_utils::image_analyzer::get_animation_duration_for_path(input);
-                    if let Some(d) = retry {
-                        d
-                    } else {
-                        shared_utils::log_eprintln!(
-                            "⚠️  {}: {}",
-                            "\x1b[33mCannot get animation duration, skipping conversion\x1b[0m",
-                            input.display()
-                        );
-                        shared_utils::log_eprintln!("   💡 Possible cause: ffprobe not installed or file format doesn't support duration detection");
-                        shared_utils::log_eprintln!(
-                            "   💡 Suggestion: install ffprobe: brew install ffmpeg"
-                        );
-                        copy_original_if_adjacent_mode(input, config)?;
-                        return Ok(make_skipped("Cannot get animation duration"));
-                    }
-                }
-            };
-
-            // Use meme-score to decide HEVC vs GIF for all animated routes
-            // (apple_compat and non-compat unified under the same strategy).
-            // Can be overridden with --force-video flag
-            let force_video = std::env::var("MODERN_FORMAT_BOOST_FORCE_VIDEO").is_ok();
-            let probe = match shared_utils::probe_video(input) {
-                Ok(probe) => Some(probe),
-                Err(e) => {
-                    shared_utils::log_eprintln!(
-                        "⚠️ [GIF Probe] Failed to probe animated input {}: {}",
-                        input.display(),
-                        e
-                    );
-                    None
-                }
-            };
-            let meme_keep = if force_video {
-                // Force video mode: always convert to video, skip meme-score
-                false
-            } else if let Some(ref p) = probe {
-                if let Some(mut meta) =
-                    shared_utils::gif_meta_from_probe_with_path(p, analysis.file_size, input)
-                {
-                    // ── NEW: Perform cheap GIF header scan for palette/CDN markers ──
-                    if let Ok((pal, exts)) = shared_utils::scan_gif_headers(input) {
-                        meta.palette_size = pal;
-                        meta.app_extensions = exts;
-                    }
-
-                    shared_utils::should_keep_as_gif(&meta)
-                } else {
-                    // Cannot build GifMeta (no dimensions) → keep as GIF
-                    shared_utils::progress_mode::emit_stderr(&format!(
-                        "🎞️  GIF [{}] probe failed → KEEP GIF",
-                        input.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    true
-                }
-            } else {
-                // ffprobe failed → keep as GIF
-                shared_utils::progress_mode::emit_stderr(&format!(
-                    "🎞️  GIF [{}] probe failed → KEEP GIF",
-                    input.file_name().unwrap_or_default().to_string_lossy()
-                ));
-                true
-            };
-
-            if config.apple_compat && is_modern_animated && !is_apple_native {
-                if meme_keep {
-                    // meme-score says keep: GIF is the correct Apple-compat output
-                    shared_utils::progress_mode::emit_stderr(&format!(
-                        "🍎 Animated {}→GIF (Apple Compat, meme-score: keep): {}",
-                        format,
-                        input.display()
-                    ));
-                    convert_to_gif_apple_compat(input, &options)?
-                } else {
-                    // meme-score says convert: HEVC MP4 is the correct Apple-compat output
-                    shared_utils::progress_mode::emit_stderr(&format!(
-                        "🍎 Animated {}→HEVC MP4 (Apple Compat, {:.1}s): {}",
-                        format,
-                        duration,
-                        input.display()
-                    ));
-                    convert_to_hevc_mp4_matched(input, &options, &analysis)?
-                }
-            } else {
-                if meme_keep {
-                    copy_original_if_adjacent_mode(input, config)?;
-                    return Ok(make_skipped("GIF meme-score: keep as GIF"));
-                } else {
-                    shared_utils::progress_mode::emit_stderr(&format!(
-                        "🔄 Animated→HEVC MP4 (SMART QUALITY, {:.1}s): {}",
-                        duration,
-                        input.display()
-                    ));
-                    convert_to_hevc_mp4_matched(input, &options, &analysis)?
-                }
-            }
-        }
-        (_, false, false) => {
-            // Modern lossy static already skipped above; only legacy lossy reach here.
-            // All lossy sources (including palette-quantized PNG/GIF) use d=0.1 (Quality 100).
-            // Size protection will skip automatically if output is larger.
-            verbose_log!(
-                "🔄 {} Lossy→JXL (Quality 100): {}",
-                match analysis.format.to_uppercase().as_str() {
-                    "PNG" => "Quantized PNG",
-                    "GIF" => "Static GIF",
-                    _ => "Legacy",
-                },
-                input.display()
-            );
-            convert_to_jxl(input, &options, 0.1, analysis.hdr_info.as_ref())?
-        }
+    let result = if analysis.is_animated {
+        dispatch_animated_conversion(input, &analysis, &options, config)?
+    } else {
+        dispatch_static_conversion(input, &analysis, &options, config)?
     };
 
     let output = convert_result_to_output(result);
 
     if output.skipped {
-        verbose_log!("⏭️ {}", output.message);
+        if config.verbose {
+            println!("⏭️ {}", output.message);
+        }
     } else if output.is_jpeg_transcode() {
         shared_utils::verbose_eprintln!("{}", output.message);
     } else {
@@ -893,6 +644,236 @@ fn auto_convert_single_file(
     }
 
     Ok(output)
+}
+
+fn dispatch_static_conversion(
+    input: &Path,
+    analysis: &shared_utils::image_analyzer::ImageAnalysis,
+    options: &img_hevc::lossless_converter::ConvertOptions,
+    config: &AutoConvertConfig,
+) -> anyhow::Result<shared_utils::ConversionResult> {
+    use img_hevc::lossless_converter::{convert_jpeg_to_jxl, convert_to_jxl};
+
+    let format = analysis.format.as_str();
+    let is_lossless = analysis.is_lossless;
+
+    Ok(match (format, is_lossless) {
+        ("WebP" | "AVIF" | "TIFF" | "HEIC" | "HEIF", true) => {
+            if config.verbose {
+                println!("🔄 Modern Lossless→JXL: {}", input.display());
+            }
+            convert_to_jxl(input, options, 0.0_f32, analysis.hdr_info.as_ref())?
+        }
+        ("JPEG", _) => {
+            if config.verbose {
+                println!("🔄 JPEG→JXL lossless transcode: {}", input.display());
+            }
+            convert_jpeg_to_jxl(input, options, analysis.hdr_info.as_ref())?
+        }
+        (_, true) => {
+            if config.verbose {
+                println!("🔄 Legacy Lossless→JXL: {}", input.display());
+            }
+            convert_to_jxl(input, options, 0.0_f32, analysis.hdr_info.as_ref())?
+        }
+        _ => {
+            if config.verbose {
+                println!(
+                    "🔄 {} Lossy→JXL (Quality 100): {}",
+                    match format.to_uppercase().as_str() {
+                        "PNG" => "Quantized PNG",
+                        "GIF" => "Static GIF",
+                        _ => "Legacy",
+                    },
+                    input.display()
+                );
+            }
+            convert_to_jxl(input, options, 0.1_f32, analysis.hdr_info.as_ref())?
+        }
+    })
+}
+
+fn dispatch_animated_conversion(
+    input: &Path,
+    analysis: &shared_utils::image_analyzer::ImageAnalysis,
+    options: &img_hevc::lossless_converter::ConvertOptions,
+    config: &AutoConvertConfig,
+) -> anyhow::Result<shared_utils::ConversionResult> {
+    use img_hevc::lossless_converter::convert_to_hevc_mp4_matched;
+
+    let format = analysis.format.as_str();
+    let is_lossless = analysis.is_lossless;
+    let is_modern_animated = matches!(format, "WebP" | "AVIF" | "HEIC" | "HEIF" | "JXL");
+    let is_apple_native = matches!(format, "HEIC" | "HEIF");
+
+    let should_skip_modern = if is_modern_animated && !is_lossless {
+        if config.apple_compat {
+            is_apple_native
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    if should_skip_modern {
+        if config.verbose {
+            println!(
+                "⏭️ Skipping modern lossy animated format (avoid generational loss): {}",
+                input.display()
+            );
+        }
+        copy_original_if_adjacent_mode(input, config)?;
+        return Ok(shared_utils::ConversionResult::skipped_custom(
+            input,
+            analysis.file_size,
+            "Skipping modern lossy animated format",
+            "modern_lossy_animated",
+        ));
+    }
+
+    let duration = match analysis.duration_secs {
+        Some(d) if d > 0.0 => d,
+        Some(0.0) => {
+            return dispatch_static_disguised_animated(input, analysis, options, config);
+        }
+        _ => {
+            let retry = shared_utils::image_analyzer::get_animation_duration_for_path(input);
+            if let Some(d) = retry {
+                d
+            } else {
+                shared_utils::log_eprintln!(
+                    "⚠️  {}: {}",
+                    "\x1b[33mCannot get animation duration, skipping conversion\x1b[0m",
+                    input.display()
+                );
+                copy_original_if_adjacent_mode(input, config)?;
+                return Ok(shared_utils::ConversionResult::skipped_custom(
+                    input,
+                    analysis.file_size,
+                    "Cannot get animation duration",
+                    "no_duration",
+                ));
+            }
+        }
+    };
+
+    let force_video = std::env::var("MODERN_FORMAT_BOOST_FORCE_VIDEO").is_ok();
+    let meme_keep = if force_video {
+        false
+    } else {
+        let probe = shared_utils::probe_video(input).ok();
+        if let Some(ref p) = probe {
+            if let Some(mut meta) =
+                shared_utils::gif_meta_from_probe_with_path(p, analysis.file_size, input)
+            {
+                if let Ok((pal, exts)) = shared_utils::scan_gif_headers(input) {
+                    meta.palette_size = pal;
+                    meta.app_extensions = exts;
+                }
+                shared_utils::should_keep_as_gif(&meta)
+            } else {
+                shared_utils::progress_mode::emit_stderr(&format!(
+                    "🎞️  GIF [{}] probe failed → KEEP GIF",
+                    input.file_name().unwrap_or_default().to_string_lossy()
+                ));
+                true
+            }
+        } else {
+            shared_utils::progress_mode::emit_stderr(&format!(
+                "🎞️  GIF [{}] probe failed → KEEP GIF",
+                input.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            true
+        }
+    };
+
+    if config.apple_compat && is_modern_animated && !is_apple_native {
+        if meme_keep {
+            shared_utils::progress_mode::emit_stderr(&format!(
+                "🍎 Animated {}→GIF (Apple Compat, meme-score: keep): {}",
+                format,
+                input.display()
+            ));
+            Ok(img_hevc::lossless_converter::convert_to_gif_apple_compat(
+                input, options,
+            )?)
+        } else {
+            shared_utils::progress_mode::emit_stderr(&format!(
+                "🍎 Animated {}→HEVC MP4 (Apple Compat, {:.1}s): {}",
+                format,
+                duration,
+                input.display()
+            ));
+            Ok(convert_to_hevc_mp4_matched(input, options, analysis)?)
+        }
+    } else {
+        if meme_keep {
+            copy_original_if_adjacent_mode(input, config)?;
+            return Ok(shared_utils::ConversionResult::skipped_custom(
+                input,
+                analysis.file_size,
+                "GIF meme-score: keep as GIF",
+                "meme_score_keep",
+            ));
+        }
+        shared_utils::progress_mode::emit_stderr(&format!(
+            "🔄 Animated→HEVC MP4 (SMART QUALITY, {:.1}s): {}",
+            duration,
+            input.display()
+        ));
+        Ok(convert_to_hevc_mp4_matched(input, options, analysis)?)
+    }
+}
+
+fn dispatch_static_disguised_animated(
+    input: &Path,
+    analysis: &shared_utils::image_analyzer::ImageAnalysis,
+    options: &img_hevc::lossless_converter::ConvertOptions,
+    config: &AutoConvertConfig,
+) -> anyhow::Result<shared_utils::ConversionResult> {
+    use img_hevc::lossless_converter::convert_to_jxl;
+
+    let is_modern = matches!(
+        analysis.format.as_str(),
+        "WebP" | "AVIF" | "JXL" | "HEIC" | "HEIF"
+    );
+    let use_lossless = analysis.is_lossless;
+
+    if is_modern && !use_lossless {
+        if config.verbose {
+            println!(
+                "⏭️ Skipping static-disguised modern format (lossy): {}",
+                input.display()
+            );
+        }
+        copy_original_if_adjacent_mode(input, config)?;
+        return Ok(shared_utils::ConversionResult::skipped_custom(
+            input,
+            analysis.file_size,
+            "Skipping static modern format to avoid generational loss",
+            "modern_lossy_static",
+        ));
+    }
+
+    let distance = if use_lossless { 0.0_f32 } else { 0.1_f32 };
+    if config.verbose {
+        println!(
+            "🔄 Static GIF/Modern→JXL ({}): {}",
+            if distance == 0.0 {
+                "Lossless"
+            } else {
+                "Quality 100"
+            },
+            input.display()
+        );
+    }
+    Ok(convert_to_jxl(
+        input,
+        options,
+        distance,
+        analysis.hdr_info.as_ref(),
+    )?)
 }
 
 fn auto_convert_directory(
@@ -903,13 +884,13 @@ fn auto_convert_directory(
 ) -> anyhow::Result<()> {
     // Check for Apple Photos library before any processing
     if let Err(e) = shared_utils::check_apple_photos_library(input) {
-        eprintln!("{}", e);
+        eprintln!("{e}");
         std::process::exit(1);
     }
 
     if config.delete_original || config.in_place {
         if let Err(e) = check_dangerous_directory(input) {
-            eprintln!("{}", e);
+            eprintln!("{e}");
             std::process::exit(1);
         }
     }
@@ -962,7 +943,7 @@ fn auto_convert_directory(
     }
 
     if config.verbose {
-        println!("📂 Found {} files to process", total);
+        println!("📂 Found {total} files to process");
         shared_utils::log_eprintln!(
             "⚡ Queue Strategy: deeper paths → fast JPEG/direct transcodes → smaller files → lower resolution"
         );
@@ -990,7 +971,7 @@ fn auto_convert_directory(
             }
             Err(e) => {
                 if config.verbose {
-                    println!("⚠️ [checkpoint] Failed to initialize: {}", e);
+                    println!("⚠️ [checkpoint] Failed to initialize: {e}");
                 }
                 None
             }
@@ -1020,14 +1001,15 @@ fn auto_convert_directory(
             // Reserve 1 GB headroom on top of total input size (temp files, partial encodes, etc.)
             let required = total_input_size.saturating_add(1024 * 1024 * 1024);
             if avail < required {
+                #[allow(clippy::cast_precision_loss)]
                 let avail_gb = avail as f64 / (1024.0 * 1024.0 * 1024.0);
+                #[allow(clippy::cast_precision_loss)]
                 let required_gb = required as f64 / (1024.0 * 1024.0 * 1024.0);
                 eprintln!(
                     "❌ Insufficient disk space on output volume.\n\
-                     💾 Available: {:.2} GB\n\
-                     💾 Required:  {:.2} GB (input size + 1 GB headroom)\n\
-                     💡 Free up space or choose a different output location.",
-                    avail_gb, required_gb
+                     💾 Available: {avail_gb:.2} GB\n\
+                     💾 Required:  {required_gb:.2} GB (input size + 1 GB headroom)\n\
+                     💡 Free up space or choose a different output location."
                 );
                 std::process::exit(1);
             }
@@ -1078,7 +1060,7 @@ fn auto_convert_directory(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(2)
                 .build()
-                .map_err(|e| anyhow::anyhow!("Failed to create fallback thread pool: {}", e))?
+                .map_err(|e| anyhow::anyhow!("Failed to create fallback thread pool: {e}"))?
         }
     };
 
@@ -1088,7 +1070,7 @@ fn auto_convert_directory(
             max_threads,
             child_threads,
             std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(std::num::NonZero::get)
                 .unwrap_or(4)
         );
         if let Some(hint) = shared_utils::thread_manager::memory_cap_hint() {

@@ -1,18 +1,18 @@
 //! 🔥 v6.3: Strategy Pattern for Video Explorer
 //!
-//! 将探索模式重构为独立的 Strategy 结构体，统一 SSIM 计算和进度显示接口。
+//! Refactors exploration modes into independent Strategy structs, unifying SSIM calculation and progress display interface.
 //!
-//! ## 设计目标
-//! 1. 每种探索模式的逻辑完全独立，更易维护和测试
-//! 2. 统一的 ExploreContext 提供共享状态 and 工具方法
-//! 3. 统一的 SSIM 计算逻辑（带缓存和回退）
-//! 4. 统一的进度显示接口
+//! ## Design Goals
+//! 1. Fully independent logic for each explore mode, better maintainability and testability
+//! 2. Unified `ExploreContext` providing shared states and utility methods
+//! 3. Unified SSIM calculation logic (with caching and fallbacks)
+//! 4. Unified progress display interface
 //!
-//! ## 🔥 v6.4.4: 辅助方法重构
-//! 添加 `build_result()`, `binary_search_compress()`, `log_final_result()` 等辅助方法，
-//! 减少 6 个 Strategy 实现中约 40% 的重复代码。
+//! ## 🔥 v6.4.4: Utility Methods Refactor
+//! Added `build_result()`, `binary_search_compress()`, `log_final_result()`, etc.,
+//! reducing boilerplate in 6 Strategy implementations by ~40%.
 //!
-//! ## 使用示例
+//! ## Usage Example
 //! ```ignore
 //! use shared_utils::explore_strategy::{create_strategy, ExploreContext};
 //!
@@ -363,7 +363,7 @@ impl ExploreContext {
         let mut iterations = 0u32;
 
         while high - low > 0.5 && iterations < max_iter {
-            let mid = (low + high) / 2.0;
+            let mid = f32::midpoint(low, high);
             self.progress_update(&format!("Binary search CRF {mid:.1}..."));
             let size = self.encode(mid)?;
             iterations += 1;
@@ -384,13 +384,14 @@ impl ExploreContext {
         }
     }
 
-    /// Binary search for the highest CRF that still meets min_ssim (best compression while meeting quality).
+    /// Binary search for the highest CRF that still meets `min_ssim` (best compression while meeting quality).
     ///
     /// # Errors
     /// Returns error if encoding fails.
     pub fn binary_search_quality(
         &mut self,
-        low: f32, high: f32,
+        low: f32,
+        high: f32,
         max_iter: u32,
     ) -> Result<(f32, u64, f64, u32)> {
         let min_ssim = self.config.quality_thresholds.min_ssim;
@@ -410,7 +411,7 @@ impl ExploreContext {
         iterations += 1;
 
         while high - low > 1.0 && iterations < max_iter {
-            let mid = (low + high) / 2.0;
+            let mid = f32::midpoint(low, high);
             self.progress_update(&format!("Binary search CRF {mid:.1}..."));
             let size = self.encode(mid)?;
             iterations += 1;
@@ -439,9 +440,7 @@ impl ExploreContext {
             Some(s) => self.log(format!(
                 "📊 RESULT: CRF {crf:.1}, SSIM {s:.4}, {size_change_pct:+.1}%"
             )),
-            None => self.log(format!(
-                "📊 RESULT: CRF {crf:.1}, {size_change_pct:+.1}%"
-            )),
+            None => self.log(format!("📊 RESULT: CRF {crf:.1}, {size_change_pct:+.1}%")),
         }
     }
 
@@ -523,15 +522,13 @@ impl ExploreContext {
         match self.calculate_ssim(crf) {
             Ok(result) => Some(result),
             Err(e) => {
-                self.log(format!(
-                    "⚠️ SSIM calculation failed for CRF {crf:.1}: {e}"
-                ));
+                self.log(format!("⚠️ SSIM calculation failed for CRF {crf:.1}: {e}"));
                 None
             }
         }
     }
 
-    /// SSIM is computed from current input_path vs output_path on disk. Cache key is CRF; value is valid only if output was produced by encode(crf) and not overwritten. Call calculate_ssim immediately after encode when using the same output path.
+    /// SSIM is computed from current `input_path` vs `output_path` on disk. Cache key is CRF; value is valid only if output was produced by encode(crf) and not overwritten. Call `calculate_ssim` immediately after encode when using the same output path.
     fn do_calculate_ssim(&self) -> Result<SsimResult> {
         use std::process::Command;
 
@@ -775,13 +772,12 @@ impl ExploreStrategy for PreciseQualityMatchWithCompressionStrategy {
         ));
         ctx.progress_start("🎯💾 Quality+Compress");
 
-        let (compress_boundary, boundary_size, boundary_iter) = if let Some((crf, size, iter)) = ctx.binary_search_compress(
+        let Some((compress_boundary, boundary_size, boundary_iter)) = ctx.binary_search_compress(
             ctx.config.min_crf,
             ctx.config.max_crf,
             ctx.config.max_iterations / 2,
-        )? {
-            (crf, size, iter)
-        } else {
+        )?
+        else {
             ctx.progress_done();
             let size = ctx.encode(ctx.config.max_crf)?;
             return Ok(ctx.build_result(
@@ -851,11 +847,12 @@ impl ExploreStrategy for CompressOnlyStrategy {
         ctx.log(format!("💾 Compress-Only Mode ({:?})", ctx.encoder));
         ctx.progress_start("💾 Compress Only");
 
-        let (best_crf, best_size, iterations) = if let Some((crf, size, iter)) = ctx.binary_search_compress(
-            ctx.config.min_crf,
-            ctx.config.max_crf,
-            ctx.config.max_iterations,
-        )? {
+        let (best_crf, best_size, iterations) = if let Some((crf, size, iter)) = ctx
+            .binary_search_compress(
+                ctx.config.min_crf,
+                ctx.config.max_crf,
+                ctx.config.max_iterations,
+            )? {
             (crf, size, iter)
         } else {
             let size = ctx.encode(ctx.config.max_crf)?;
@@ -891,11 +888,12 @@ impl ExploreStrategy for CompressWithQualityStrategy {
         ctx.log(format!("💾🎭 Compress + Quality ({:?})", ctx.encoder));
         ctx.progress_start("💾🎭 Compress+Quality");
 
-        let (best_crf, best_size, iterations) = if let Some((crf, size, search_iter)) = ctx.binary_search_compress(
-            ctx.config.initial_crf,
-            ctx.config.max_crf,
-            ctx.config.max_iterations - 1,
-        )? {
+        let (best_crf, best_size, iterations) = if let Some((crf, size, search_iter)) = ctx
+            .binary_search_compress(
+                ctx.config.initial_crf,
+                ctx.config.max_crf,
+                ctx.config.max_iterations - 1,
+            )? {
             (crf, size, search_iter + 1)
         } else {
             let size = ctx.encode(ctx.config.max_crf)?;
@@ -919,7 +917,11 @@ impl ExploreStrategy for CompressWithQualityStrategy {
 
         ctx.progress_done();
 
-        ctx.log_final_result(best_crf, ssim_result.as_ref().map(|r| r.value), ctx.size_change_pct(best_size));
+        ctx.log_final_result(
+            best_crf,
+            ssim_result.as_ref().map(|r| r.value),
+            ctx.size_change_pct(best_size),
+        );
 
         Ok(ctx.build_result(
             best_crf,
