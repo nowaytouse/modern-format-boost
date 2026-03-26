@@ -5,6 +5,119 @@ All notable changes to this project will be documented in this file.
 **Version scheme:** As of this release, the project uses **0.8.x** versioning (replacing the previous 8.x scheme).
 
 
+## [0.11.0] - 2026-03-26
+
+### 🌟 Unified Production Consolidation
+This release marks a major milestone in the Modern Format Boost project, consolidating the intensive `0.10.x` hardening cycle into a stable, cinema-grade production baseline.
+
+- **🛡️ Cinema-Grade Fidelity (OpenEXR Support)**: Unified 8/16/32-bit float intermediate pipeline ensures zero precision loss for HDR and high-dynamic-range sources by leveraging OpenEXR (`.exr`) for intermediate processing.
+- **📈 Relaxed 3D Quality Gate**: Optimized the "Ultimate" mode thresholds by ~10% to improve pass rates for high-fidelity video iterations while maintaining a premium quality floor (VMAF-Y ≥ 92.0, PSNR-UV ≥ 34.0, CAMBI ≤ 6.0).
+- **🛠️ Scanner Fortification & Automation**: A professional-grade quality scanner (`check_all.sh`) featuring parallel execution and automated fixes via `cargo fix`.
+- **☢️ Unified Diagnostic Hardening**: System-wide transition to a "No-Swallowed-Errors" policy, introducing **☢️** (internal bug) and **⛔️** (tool failure) symbols for high-visibility error reporting.
+- **🔍 Content-Aware Format Intelligence**: Integrated the `infer` crate for content-based format identification (Magic Bytes), ensuring accurate detection independent of file extension.
+- **🛠️ Technically Accurate Terminology**: Refactored the conversion pipeline to distinguish between "transcoding" (JPEG bitstream reconstruction) and "encoding" (pixel-based conversion from PNG, WebP, etc.).
+- **🦋 Robust JPEG Recognition**: Enhanced JPEG identification to include `.jpe`, `.jfif`, `.jif`, and other legacy extensions, backed by content-byte verification.
+- **✨ Terminal UI Polish**:
+  - Suppressed redundant batch statistics (`X:0 I:0 P:0`) during initialization to minimize visual noise.
+  - Fixed a regression in `drag_and_drop_processor.sh` where ANSI escape codes were printed literally instead of as colors.
+- **⚡ Search Performance Optimization**: Smart Sprint deceleration halves search steps near boundaries to discover optimal CRF values.
+- **🧹 Proactive Housekeeping**: Integrated `kondo` into build and quality script pipelines for surgical repository cleanup.
+- **📦 CI/CD Pipeline Modernization**: Migrated GitHub Actions to `dtolnay/rust-toolchain@stable` to resolve build failures.
+
+---
+
+## [0.10.108] - 2026-03-26
+
+### 🧹 Project Cleanup & Safety Hardening
+- **Integrated Kondo Cleanup**: Added `kondo` support to `check_all.sh` for safe, automated project cleanup.
+  - **Safety-First Strategy**: Explicitly excludes `/Volumes` (Time Machine) and `~/Library` (Application Data) to prevent system instability.
+  - **Project-Local Scope**: Configured to target only the current repository (`REPO_ROOT`) to avoid confusing other users and ensure precision.
+  - **Automated Mode**: Runs full cleanup when `--fix` is active; provides a dry-run report during standard quality scans.
+
+## [0.10.107] - 2026-03-26
+
+### 🛠️ Scanner Fortification & Rust Quality Automation
+- **Enhanced `check_all.sh` Scanner**:
+  - **Parallel Execution Engine**: Re-engineered the scanner to run independent checks (`fmt`, `clippy`, `shellcheck`) in parallel, significantly reducing scan cycles.
+  - **Automated Rust Quality Improvement**: Integrated `cargo fix` into the `--fix` pipeline to automatically resolve compiler suggestions and clippy lints.
+  - **Step Timing & Diagnostics**: Added high-precision timing (ms) for each check and right-aligned PASS/FAIL indicators for professional terminal reporting.
+  - **Actionable Tool Hints**: Detailed `brew install` or `cargo install` hints now appear when required scanner dependencies are missing.
+- **Shell Script "Disease" Eradication**:
+  - Fixed SC2181 in `./debug/verify.sh` (switched to direct exit code checking for better reliability).
+  - Achieved a 100% clean `shellcheck` pass across the entire repository's script suite.
+
+## [0.10.106] - 2026-03-26
+
+### 🛡️ Hardened Bit-Depth Pipeline (Image Hardening)
+- **Universal Bit-Depth Awareness**: Implemented a three-tier "Bit-Depth Matched" intermediate pipeline for JPEG XL conversion. This ensures that the intermediate file used to "escort" data to the `cjxl` encoder always matches the source's precision, eliminating banding and rounding errors.
+  - **Tier 1: Standard (8-bit)**: Uses standard 8-bit PNG for non-HDR sources.
+  - **Tier 2: High-Precision (10/12/16-bit)**: Uses 16-bit PNG (`magick -depth 16`) for HDR and high-bit integer sources.
+  - **Tier 3: Movie-Grade (32-bit Float)**: Uses **OpenEXR (.exr)** with 32-bit float precision for cinema-grade and scientific-grade imagery (e.g., HDR-TIFF, EXR) to prevent clipping and precision loss.
+- **Proactive Precision Detection**: 
+  - Enhanced `shared_utils::ffprobe_json` to detect 32-bit floating point pixel formats from `ffprobe` output.
+  - Updated `prepare_input_for_cjxl` to perform a "probe-first" check for all convertible formats, ensuring internal `cjxl` decoding only proceeds if bit-depth matches.
+- **Improved Fallback Integrity**: 
+  - Updated the FFmpeg pipe in `img-hevc` and `img_av1` to use `rgb48le` (16-bit) when the source is high-bit, ensuring consistency even when direct tool calls fail.
+- **Unified ImageMagick Dispatch**: Refactored `prepare_input_for_cjxl` to handle multiple intermediate formats (PNG/EXR) and bit-depths (8/16/32) through a unified `magick` dispatch logic.
+
+## [0.10.105] - 2026-03-26
+
+### 🛠️ Nightly Infrastructure & Dependency Hardening (Nightly ONLY)
+- **Bleeding-Edge Dependency Sync**: Synchronized all workspace dependencies with their absolute latest upstream iterations from GitHub Git sources.
+  - **Full Git-Source Migration**: Converted remaining stable dependencies (`xattr`, `libheif-rs`, `crc32fast`) to Git versions to support rapid iteration.
+  - **Transitive Consistency**: Comprehensive `[patch.crates-io]` overrides for `anyhow`, `thiserror`, `serde`, `tracing`, `rayon`, `indicatif`, and `clap` to ensure total consistency across the dependency graph.
+- **Dependency Conflict Resolution**:
+  - Fixed compilation errors in `tracing-subscriber` caused by internal architectural changes in `serde` (splitting into `serde_core`).
+  - Added specific patches for `serde_core`, `serde_derive`, `rayon-core`, and `tracing-core` to unify native library links and trait definitions.
+- **Workspace Hygiene**:
+  - Consolidated `crc32fast` into the workspace `Cargo.toml`.
+  - Eliminated `cargo fetch` warnings by removing unused or incompatible `rand` and `regex` patches.
+
+## [0.10.104] - 2026-03-26
+
+### ⚡ Quality Optimization
+- **Smart Deceleration in Sprint Search**: Fixed opportunity loss when Sprint acceleration approaches search boundaries
+  - **Problem**: When step size accelerates to 0.05 near floor (0.0), algorithm skips many intermediate CRF values that could yield better compression
+  - **Example**: Testing 1.37, 1.32, 1.27... with 0.05 steps misses 1.35, 1.30, 1.25... which might have superior quality/size ratios
+  - **Impact**: Opportunity loss - potentially missing optimal CRF values in the critical low-CRF range
+  - **Solution**: Added intelligent deceleration that halves step size when distance to floor < step × 2
+  - **Anti-Oscillation**: Deceleration check runs BEFORE Sprint to prevent oscillation (Sprint accelerates → deceleration reduces → repeat)
+  - **Result**: Increases test density near boundaries - more exploration opportunities, better quality discovery
+  - Applies to both Phase 3 (GPU coarse search) and Phase 4 (CPU fine-tune) Sprint modes
+  - Example progression: 0.05 → 0.025 → 0.0125 when approaching floor
+  - **Benefit**: More thorough exploration of quality space, reduced risk of missing optimal compression points
+
+### 🐛 Bug Fixes
+- **JPEG Extension Recognition & Universal Format Detection**: Fixed `.jpe` file extension handling by implementing magic bytes detection using the `infer` crate. The implementation now supports **all convertible image formats**:
+  - **Supported formats via magic bytes**: JPEG (including `.jpe`, `.jpg`, `.jpeg`), PNG, GIF, WebP, TIFF, BMP, ICO, AVIF
+  - **Special handling formats**: HEIC/HEIF (via libheif-rs), JXL (via djxl/cjxl)
+  - **Detection-only formats**: OpenEXR, JPEG 2000, PSD, QOI, FLIF, PNM, DDS, TGA (detected but not converted - used for format identification and skipping)
+  - Added `infer` crate for content-based format detection independent of file extensions
+  - Updated `open_image_with_limits()` in `image_detection.rs` to use magic bytes detection
+  - Created `open_image_reader_with_magic_bytes()` helper in `image_analyzer.rs` for consistent format detection
+  - Now handles missing extensions, incorrect extensions, and non-standard extensions gracefully
+  - Falls back to extension-based detection if magic bytes detection fails or format is unsupported
+  - Added detailed logging for unsupported MIME types detected by `infer`
+  - Affected operations: dimension reading, image analysis, and all image processing pipelines
+
+### 🛡️ Safety & Robustness Improvements
+- **Enhanced Error Handling & Data Loss Prevention**:
+  - Improved error messages in `open_image_reader_with_magic_bytes()` to distinguish between magic bytes detection failures and extension-based detection failures
+  - Added detailed logging when magic bytes detection fails, showing the specific error before falling back to extension-based detection
+  - Enhanced error handling in `img_av1` and `img_hevc` batch processing to differentiate between read/analysis errors and conversion errors
+  - Upgraded critical error messages from `⚠️ [Recovery]` to `🚨 [CRITICAL] ... DATA LOSS RISK!` when file copy fails after conversion failure
+  - Added specific detection for image read errors (format detection, extension issues) with clearer user messaging
+  - Existing safety mechanism confirmed: When image analysis or conversion fails, `copy_on_skip_or_fail()` is automatically triggered to preserve the original file in the output directory
+  - All error paths now ensure original files are copied to prevent data loss during batch operations
+
+## [0.10.103] - 2026-03-26
+
+### 🐛 Bug Fixes
+- **Grayscale ICC Early Detection**: Optimized error handling for JPEG files with mismatched ICC profiles (RGB profile on grayscale image). Previously, these files would fail on the first `cjxl` attempt and only succeed after entering the ImageMagick fallback pipeline. Now, the system immediately detects the grayscale ICC mismatch error and routes directly to the ImageMagick fallback with `-strip` retry logic, eliminating the unnecessary FFmpeg pipeline attempt. This reduces processing time and log noise for these edge cases.
+  - Affected files: 2 occurrences in 12k image batch (IMG_8321.JPG and similar)
+  - Error pattern: `libpng warning: iCCP: profile 'icc': 'RGB ': RGB color space not permitted on grayscale PNG` + `Getting pixel data failed`
+  - Made `is_grayscale_icc_cjxl_error()` public in `shared_utils::jxl_utils` for reuse across crates
+
 ## [0.10.102] - 2026-03-26
 
 ### 🛠️ Hardening & Technical Debt Cleanup

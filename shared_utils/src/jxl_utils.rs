@@ -173,7 +173,8 @@ pub fn convert_to_temp_png(
 /// True when cjxl failed due to grayscale PNG + ICC profile (libpng: "RGB color space not permitted on grayscale").
 /// Only then do we retry with -strip to avoid metadata loss in the general case.
 /// Enhanced to catch more variants of the error message.
-fn is_grayscale_icc_cjxl_error(stderr: &str) -> bool {
+#[must_use]
+pub fn is_grayscale_icc_cjxl_error(stderr: &str) -> bool {
     let s = stderr.to_lowercase();
     // Match the specific pattern: ICC profile color space mismatch on grayscale PNG
     // Example: "libpng warning: iCCP: profile 'icc': 'RGB ': RGB color space not permitted on grayscale PNG"
@@ -200,7 +201,8 @@ fn is_decode_or_pixel_cjxl_error(stderr: &str) -> bool {
 
 /// Read the bit depth from a PNG file's IHDR chunk (byte offset 24).
 /// Returns None if the file is not a valid PNG or cannot be read.
-fn get_png_bit_depth(path: &Path) -> Option<u8> {
+#[must_use]
+pub fn get_png_bit_depth(path: &Path) -> Option<u8> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 25];
@@ -273,9 +275,10 @@ fn run_imagemagick_cjxl_pipeline(
             use std::io::Read;
             let mut s = String::new();
             if let Err(err) = stderr.take(1024 * 1024).read_to_string(&mut s) {
-                crate::progress_mode::emit_stderr(&format!(
-                    "   ⚠️ Failed to read ImageMagick stderr output: {err}"
-                ));
+                crate::log_rare_error!(
+                    "Stderr Pipe",
+                    "Failed to read ImageMagick stderr: {err}"
+                );
             }
             s
         })
@@ -316,9 +319,7 @@ fn run_imagemagick_cjxl_pipeline(
             use std::io::Read;
             let mut s = String::new();
             if let Err(err) = stderr.take(1024 * 1024).read_to_string(&mut s) {
-                crate::progress_mode::emit_stderr(&format!(
-                    "   ⚠️ Failed to read cjxl stderr output: {err}"
-                ));
+                crate::log_rare_error!("Stderr Pipe", "Failed to read cjxl stderr: {err}");
             }
             s.trim().to_string()
         })
@@ -332,8 +333,9 @@ fn run_imagemagick_cjxl_pipeline(
             if let Ok(stderr) = handle.join() {
                 stderr
             } else {
-                crate::progress_mode::emit_stderr(
-                    "   ⚠️ ImageMagick stderr capture thread panicked",
+                crate::log_rare_error!(
+                    "Background Thread",
+                    "ImageMagick stderr capture thread panicked"
                 );
                 String::new()
             }
@@ -345,7 +347,10 @@ fn run_imagemagick_cjxl_pipeline(
             if let Ok(stderr) = handle.join() {
                 stderr
             } else {
-                crate::progress_mode::emit_stderr("   ⚠️ cjxl stderr capture thread panicked");
+                crate::log_rare_error!(
+                    "Background Thread",
+                    "cjxl stderr capture thread panicked"
+                );
                 String::new()
             }
         }
