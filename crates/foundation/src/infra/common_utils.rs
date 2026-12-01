@@ -1925,10 +1925,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tool_probe_slow_soft_success_and_unconfirmed_budget_do_not_poison_runtime() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         if isolated_test_process() {
             return Ok(());
         }
-        use std::os::unix::fs::PermissionsExt;
         let directory = TempDir::new()?;
         let _state = EnvGuard::set("MFB_HOME_ROOT", &directory.path().to_string_lossy());
         let delay = directory.path().join("delay");
@@ -1967,10 +1967,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn killed_bound_tool_probe_latches_one_shared_failure_without_reselection() -> Result<()> {
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
         if isolated_test_process() {
             return Ok(());
         }
-        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
         let directory = TempDir::new()?;
         let _state = EnvGuard::set("MFB_HOME_ROOT", &directory.path().to_string_lossy());
         let flag = directory.path().join("kill");
@@ -2017,6 +2017,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bound_runtime_never_reselects_path_and_latches_shared_failure() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         const CHILD: &str = "MFB_BOUND_RUNTIME_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let isolated = TempDir::new()?;
@@ -2031,7 +2032,6 @@ mod tests {
             );
             return Ok(());
         }
-        use std::os::unix::fs::PermissionsExt;
         let directory = TempDir::new()?;
         let executable = directory.path().join("selected-tool");
         fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
@@ -2134,10 +2134,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn observed_tool_keeps_invocation_alias_and_detects_retargeting() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         if isolated_test_process() {
             return Ok(());
         }
-        use std::os::unix::fs::{PermissionsExt, symlink};
         let directory = TempDir::new()?;
         let executable = directory.path().join("canonical-tool");
         let alias = directory.path().join("identify");

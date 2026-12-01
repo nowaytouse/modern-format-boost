@@ -105,7 +105,7 @@ mod tests {
         if let Some(home) = std::env::var_os(FIXTURE_HOME) {
             assert_eq!(
                 default_mfb_state_root()?,
-                PathBuf::from(home).join(".modern_format_boost")
+                PathBuf::from(home).join(".pemia")
             );
             return Ok(());
         }

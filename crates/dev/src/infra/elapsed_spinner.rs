@@ -112,10 +112,6 @@ pub fn clear_screen() {
     terminal_control("\x1B[2J\x1B[H");
 }
 
-pub fn resize_terminal(rows: u16, cols: u16) {
-    terminal_control(&format!("\x1B[8;{rows};{cols}t"));
-}
-
 fn terminal_control(sequence: &str) {
     let mut stdout = std::io::stdout().lock();
     let is_terminal = stdout.is_terminal();

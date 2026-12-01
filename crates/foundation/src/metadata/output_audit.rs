@@ -195,16 +195,23 @@ fn verify_output_embedded_metadata_with_discovery(
             } else {
                 source_xmp.clear();
             }
-            if source_format == FormatKind::Png
-                && output_format == FormatKind::Jxl
-                && src_tags.contains_key("PNG:CreationTime")
-                && !src_tags
-                    .keys()
-                    .any(|key| metadata_comparison_key(key) == "XMP-xmp:CreateDate")
-                && let Some(created) = src_tags.remove("PNG:CreationTime")
-            {
-                // Compare the value in its JXL carrier; never collapse two source timestamps.
-                src_tags.insert("XMP-xmp:CreateDate".into(), png_date_in_xmp_format(created));
+            if source_format == FormatKind::Png && output_format == FormatKind::Jxl {
+                for &(png, xmp) in super::PNG_TO_XMP {
+                    // Two independent source fields cannot be proved by a single XMP value.
+                    if src_tags.contains_key(png)
+                        && !src_tags
+                            .keys()
+                            .any(|key| metadata_comparison_key(key) == xmp)
+                        && let Some(value) = src_tags.remove(png)
+                    {
+                        let value = if png == "PNG:CreationTime" {
+                            png_date_in_xmp_format(value)
+                        } else {
+                            value
+                        };
+                        src_tags.insert(xmp.to_owned(), value);
+                    }
+                }
             }
             let mut reconstruction = None;
             if paired_jxl_custody && source_format == FormatKind::Jpeg {
@@ -976,6 +983,9 @@ fn preserve_audit_excludes_tag(key: &str) -> bool {
             .any(|structural| tag.eq_ignore_ascii_case(structural))
         || key.eq_ignore_ascii_case("IFD1:ThumbnailOffset")
         || [
+            "File:FileType",
+            "File:FileTypeExtension",
+            "File:MIMEType",
             "Keys:CompatibleBrands",
             "Keys:MajorBrand",
             "Keys:MinorVersion",
@@ -1456,6 +1466,9 @@ mod tests {
             .save(&src)
             .unwrap();
         write_metadata_tag(&src, "-PNG:CreationTime#=2026-09-19T15:10:31.1234+02:00");
+        write_metadata_tag(&src, "-PNG:Software=Synthetic image editor");
+        write_metadata_tag(&src, "-PNG:Title=Synthetic title");
+        write_metadata_tag(&src, "-PNG:Source=Synthetic source");
         let encoded = crate::CjxlBuilder::new()
             .input(&src)
             .output(&dst)
@@ -2258,6 +2271,9 @@ mod tests {
             "IFD0:SMinSampleValue",
             "IFD0:StripOffsets",
             "IFD0:YCbCrPositioning",
+            "File:FileType",
+            "File:FileTypeExtension",
+            "File:MIMEType",
             "Keys:CompatibleBrands",
             "Keys:Copy1:CompatibleBrands",
             "Keys:MajorBrand",
@@ -2267,6 +2283,9 @@ mod tests {
             assert!(preserve_audit_excludes_tag(generated));
         }
         for creative in [
+            "PNG:FileType",
+            "XMP-dc:Format",
+            "File:Comment",
             "Keys:Title",
             "UserData:Description",
             "MakerNotes:ThumbnailOffset",

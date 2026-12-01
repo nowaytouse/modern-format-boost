@@ -436,7 +436,7 @@ fn finalize_conversion_output(
     output_path: &Path,
     temp_path: &Path,
 ) -> Result<ConversionOutput> {
-    let mut size_rejected = false;
+    let mut size_rejection = None;
     let mut jpeg_integrity = None;
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         temp_path,
@@ -446,22 +446,27 @@ fn finalize_conversion_output(
         detection.format == DetectedFormat::JPEG,
         detection.format == DetectedFormat::JPEG,
         |candidate| {
-            if config.compress() {
+            if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
+                size_rejection = Some("final image does not save at least one byte");
+            } else if config.compress() {
                 let input_payload = foundation::image::static_payload::measure(input_path)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 let output_payload = foundation::image::static_payload::measure(candidate)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 if !config.size_policy().fits(output_payload, input_payload) {
-                    foundation::copy_on_skip_or_fail(
-                        input_path,
-                        config.output_dir.as_deref(),
-                        config.base_dir.as_deref(),
-                        false,
-                    )
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-                    size_rejected = true;
-                    return Ok(false);
+                    size_rejection =
+                        Some("encoded image payload is outside the active size policy");
                 }
+            }
+            if size_rejection.is_some() {
+                foundation::copy_on_skip_or_fail(
+                    input_path,
+                    config.output_dir.as_deref(),
+                    config.base_dir.as_deref(),
+                    false,
+                )
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                return Ok(false);
             }
             if detection.format == DetectedFormat::JPEG {
                 jpeg_integrity = Some(
@@ -480,13 +485,13 @@ fn finalize_conversion_output(
         },
     )
     .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
-    if size_rejected {
+    if let Some(reason) = size_rejection {
         return Ok(ConversionOutput {
             original_path: detection.file_path.clone(),
             output_path: input_path.display().to_string(),
             skipped: true,
             ignored: false,
-            message: "Skipped: encoded image payload is outside the active size policy".to_string(),
+            message: format!("Skipped: {reason}"),
             original_size: detection.file_size,
             output_size: None,
             size_reduction: None,
@@ -1036,7 +1041,7 @@ mod tests {
             .insert(ConfigFlags::FORCE | ConfigFlags::COMPRESS);
         let result = finalize_conversion_output(&detection, &config, &input, &output, &candidate)?;
         assert!(result.skipped);
-        assert!(result.message.contains("size policy"));
+        assert!(result.message.contains("one byte"));
         assert_eq!(std::fs::read(&output)?, b"previous delivery");
         assert!(input.exists());
         assert!(!candidate.exists());

@@ -254,13 +254,13 @@ pub(super) fn validate_history(
 pub fn write_marker_with_primary_result(
     marker: &WorkingCopyMarker,
     source: &str,
-    observation: PrimaryResultObservation,
+    observation: &PrimaryResultObservation,
 ) -> io::Result<()> {
     (|| -> Result<()> {
         migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
         let mut conn = open_store_connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        write_observed_snapshot(&tx, marker, Some((source, &observation)))?;
+        write_observed_snapshot(&tx, marker, Some((source, observation)))?;
         tx.commit()
             .context("Cannot commit Fast IMG primary result; prior state retained")
     })()

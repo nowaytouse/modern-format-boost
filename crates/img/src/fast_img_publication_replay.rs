@@ -137,7 +137,7 @@ fn recover_one(
             context.src_dir,
             context.working_copy,
             FileFailurePhase::EncodeOrPublish,
-            attempt,
+            attempt.as_ref(),
         )?;
     }
     fast_img_publication::finish(marker, record)?;

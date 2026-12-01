@@ -331,18 +331,8 @@ enum PngValidationOutcome {
 }
 
 #[must_use]
-pub fn png_heuristic_enabled() -> bool {
-    match std::env::var(ENV_ENABLE_PNG_HEURISTIC) {
-        Ok(value) => matches!(
-            value.trim(),
-            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-        ),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => {
-            tracing::debug!("PNG heuristic env var error: {}", e);
-            false
-        }
-    }
+pub const fn png_heuristic_enabled() -> bool {
+    crate::algorithm_runtime::image_quality_heuristic_enabled()
 }
 
 /// Hierarchical PNG validation: pngcheck → libpng/image decode.
@@ -501,41 +491,8 @@ mod tests {
 
     #[test]
     #[serial]
-    fn png_heuristic_enabled_when_env_set() {
-        unsafe {
-            std::env::set_var(ENV_ENABLE_PNG_HEURISTIC, "1");
-        }
-        assert!(png_heuristic_enabled());
-        unsafe {
-            std::env::remove_var(ENV_ENABLE_PNG_HEURISTIC);
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn test_png_heuristic_enabled_all_values() {
-        for (val, expected) in [
-            ("1", true),
-            ("true", true),
-            ("TRUE", true),
-            ("yes", true),
-            ("YES", true),
-            ("on", true),
-            ("ON", true),
-            ("0", false),
-            ("false", false),
-            ("no", false),
-            ("off", false),
-            ("", false),
-        ] {
-            unsafe {
-                std::env::set_var(ENV_ENABLE_PNG_HEURISTIC, val);
-            }
-            assert_eq!(png_heuristic_enabled(), expected, "val={val}");
-        }
-        unsafe {
-            std::env::remove_var(ENV_ENABLE_PNG_HEURISTIC);
-        }
+    fn retired_png_opt_in_cannot_override_format_proof() {
+        let _guard = crate::common_utils::EnvGuard::set(ENV_ENABLE_PNG_HEURISTIC, "1");
         assert!(!png_heuristic_enabled());
     }
 

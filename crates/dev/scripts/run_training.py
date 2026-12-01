@@ -774,7 +774,7 @@ def add_four_lane_launcher_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--rebuild-dylib",
         action="store_true",
-        help="Force cargo rustc -p foundation --lib --crate-type cdylib and refresh .modern_format_boost/artifacts dylib before four-lane launch.",
+        help="Force cargo rustc -p foundation --lib --crate-type cdylib and refresh .pemia/artifacts dylib before four-lane launch.",
     )
     parser.add_argument("--stop", action="store_true", help="Stop four-lane workers.")
     parser.add_argument("--log-root", type=Path, default=None)
@@ -887,7 +887,7 @@ def four_lane_main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--rebuild-dylib",
         action="store_true",
-        help="Force cargo rustc -p foundation --lib --crate-type cdylib and refresh .modern_format_boost/artifacts dylib before launch.",
+        help="Force cargo rustc -p foundation --lib --crate-type cdylib and refresh .pemia/artifacts dylib before launch.",
     )
     parser.add_argument("--stop", action="store_true")
     parser.add_argument("--log-root", type=Path, default=None)
@@ -1843,7 +1843,7 @@ def _other_run_training_pids() -> list[tuple[int, str]]:
 def stop_other_training_processes() -> int:
     """Terminate sibling ``run_training.py`` jobs (only one scan should own the machine)."""
     # Four-lane launcher (`start_training_four.py`) pins each child to
-    # `~/.modern_format_boost/logs/<lane>/`; lane workers must never terminate
+    # `~/.pemia/logs/<lane>/`; lane workers must never terminate
     # siblings even if an env var gets dropped by wrappers.
     lane_log_dir = TRAINING_LOG_DIR.name.strip().lower()
     if lane_log_dir in {

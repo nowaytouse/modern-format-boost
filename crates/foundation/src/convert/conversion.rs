@@ -3384,7 +3384,7 @@ impl SizeToleranceCheck<'_> {
     fn reject_compression_goal(&self) -> std::io::Result<TaskResult> {
         let delta = self.delta();
 
-        if delta.change_pct.abs() < 0.01_f64 {
+        if self.output_size == self.input_size {
             crate::log_detail!(format!(
                 "Conversion Audit ({format_label}): Discarding candidate (Size unchanged | Mode: \
                  UNCHANGED)",
@@ -3404,11 +3404,11 @@ impl SizeToleranceCheck<'_> {
         self.preserve_original(SizeGuardFailure::CompressionGoalMissed)?;
         mark_as_processed(self.input);
 
-        Ok(TaskResult::skipped_size_unchanged(
-            self.input,
-            self.input_size,
-            self.format_label,
-        ))
+        Ok(if self.output_size == self.input_size {
+            TaskResult::skipped_size_unchanged(self.input, self.input_size, self.format_label)
+        } else {
+            TaskResult::skipped_size_increase(self.input, self.input_size, self.output_size)
+        })
     }
 
     fn log_discard(&self, delta: SizeDeltaSummary, mode: Option<&str>) {
@@ -3536,6 +3536,32 @@ impl SizeToleranceCheck<'_> {
         }
         Ok(())
     }
+}
+
+/// Enforce a saving on the complete, metadata-finalized image before publication.
+///
+/// # Errors
+/// Propagates size reads, cleanup, and any required passthrough copy failure.
+pub fn check_complete_image_savings(
+    input: &Path,
+    candidate: &Path,
+    input_size: u64,
+    options: &ConvertOptions,
+    format_label: &str,
+) -> std::io::Result<Option<TaskResult>> {
+    let output_size = fs::metadata(candidate)?.len();
+    if output_size < input_size {
+        return Ok(None);
+    }
+    let check = SizeToleranceCheck {
+        input,
+        output: candidate,
+        input_size,
+        output_size,
+        options,
+        format_label,
+    };
+    check.reject_compression_goal().map(Some)
 }
 
 /// Reject an oversized candidate, clean it up and preserve its source.

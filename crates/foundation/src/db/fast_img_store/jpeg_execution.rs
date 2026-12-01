@@ -255,9 +255,10 @@ fn validate_receipt(
                             && input
                                 .file_name()
                                 .and_then(|name| name.to_str())
-                                .is_some_and(
-                                    |name| name.starts_with("mfb-jxl-") && name.ends_with(".jpg")
-                                )
+                                .is_some_and(|name| name.starts_with("mfb-jxl-")
+                                    && std::path::Path::new(name)
+                                        .extension()
+                                        .is_some_and(|ext| ext == "jpg"))
                             && scratch
                                 .file_name()
                                 .and_then(|name| name.to_str())

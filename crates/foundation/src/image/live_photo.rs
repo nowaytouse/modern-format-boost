@@ -489,6 +489,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn indexed_companions_reject_in_place_changes_to_unselected_file() -> std::io::Result<()> {
+        use std::io::Seek;
         use std::io::Write;
 
         let root = TempDir::new()?;
@@ -506,7 +507,6 @@ mod tests {
         assert!(!scan.is_live(&still)?);
         scan.verify_unchanged()?;
 
-        use std::io::Seek;
         file.rewind()?;
         file.write_all(b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00")?;
         file.set_times(std::fs::FileTimes::new().set_modified(timestamp))?;

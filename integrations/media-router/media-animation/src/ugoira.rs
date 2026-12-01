@@ -64,6 +64,7 @@ pub struct Options {
     pub exact_fidelity: bool,
     pub exhaustive_search: bool,
     pub target_bytes: Option<u64>,
+    pub require_smaller: bool,
     pub allow_rounding: bool,
 }
 impl Default for Options {
@@ -79,6 +80,7 @@ impl Default for Options {
             exact_fidelity: false,
             exhaustive_search: false,
             target_bytes: None,
+            require_smaller: false,
             allow_rounding: false,
         }
     }
@@ -2054,7 +2056,7 @@ where
             candidate_count(&Options { limit_search_work: false, ..options.clone() }, ffmpeg_available).saturating_sub(history.len())
         } else { 0 },
         "source_bytes":source.id.length,"target_bytes":target,"explicit_limit":options.target_bytes,
-        "strictly_smaller":false,"min_quality":options.quality.unwrap_or(options.min_quality),"requested_effort":options.effort,
+        "strictly_smaller":options.require_smaller,"min_quality":options.quality.unwrap_or(options.min_quality),"requested_effort":options.effort,
         "quality_range":if let Some(quality)=options.quality{[quality,quality]}else{[options.min_quality,100]},"search_seconds":options.search_seconds,
         "time_limit_seconds":if options.search_seconds==0{None}else{Some(options.search_seconds)},"time_unlimited":options.search_seconds==0,
         "work_limited":options.limit_search_work,
@@ -2139,6 +2141,11 @@ where
         "Lossless proof does not bind the selected candidate"
     );
     source.unchanged()?;
+    if options.require_smaller && final_bytes >= source.id.length {
+        return Ok(
+            json!({"outcome":"source_retained", "source_bytes":source.id.length, "candidate_bytes":final_bytes}),
+        );
+    }
     util::publish_noclobber(final_path, output)?;
     report["lossless_optimization"] = optimization;
     let completed = Instant::now();

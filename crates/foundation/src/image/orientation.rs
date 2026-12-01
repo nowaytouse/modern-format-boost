@@ -1117,7 +1117,7 @@ fn max_rgb_delta(ref_img: &image::DynamicImage, out_img: &image::DynamicImage) -
 /// Read the EXIF Orientation value (1–8) from a file.
 ///
 /// A missing tag means orientation 1 only after a complete orientation read.
-/// An explicit zero also uses identity for a content-confirmed JPEG, matching the decoder.
+/// A zero sentinel uses stored raster order for content-confirmed JPEG and PNG.
 /// Known unrelated metadata diagnostics remain recorded warnings.
 ///
 /// # Errors
@@ -1217,11 +1217,14 @@ fn parse_exif_orientation_evidence(
     // Report an explicit invalid direction before unrelated metadata diagnostics.
     // A valid direction still cannot override a structural or unknown warning.
     let orientation = match orientation {
-        // libjxl displays a JPEG with this unset sentinel at its stored geometry.
-        // The JPEG reconstruction proof still requires the original metadata bytes.
+        // Both decoders leave stored raster order intact for this unset sentinel.
+        // The independent reconstruction or exact pixel comparison still applies.
         Some(value)
             if value.as_u64() == Some(0)
-                && matches!(detect_regular_file_format(path), Ok(FormatKind::Jpeg)) =>
+                && matches!(
+                    detect_regular_file_format(path),
+                    Ok(FormatKind::Jpeg | FormatKind::Png)
+                ) =>
         {
             1
         }
@@ -2368,7 +2371,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_orientation_identity_requires_jpeg_contents_and_complete_metadata() {
+    fn zero_orientation_identity_requires_known_raster_and_complete_metadata() {
         // Keep the system alias in the path even when the test runner sets a canonical TMPDIR.
         #[cfg(target_os = "macos")]
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
@@ -2400,7 +2403,8 @@ mod tests {
         };
         assert_eq!(parse(&jpeg, None).unwrap(), 1);
         assert!(parse(&jpeg, Some("Bad IFD0 directory")).is_err());
-        assert!(parse(&png, None).is_err());
+        assert_eq!(parse(&png, None).unwrap(), 1);
+        assert!(parse(&png, Some("Bad IFD0 directory")).is_err());
     }
 
     #[test]
@@ -2428,13 +2432,6 @@ mod tests {
 
     #[test]
     fn native_orientation_read_reports_but_does_not_confuse_unrelated_metadata_warnings() {
-        crate::tools::require(&["exiftool"]).expect("exiftool fixture requirement");
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("orientation evidence[1].jpg");
-        image::RgbImage::from_pixel(8, 8, Rgb([23, 51, 89]))
-            .save(&source)
-            .unwrap();
-        let jpeg = std::fs::read(&source).unwrap();
         fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
             let mut out = vec![0xff, marker];
             out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
@@ -2452,6 +2449,13 @@ mod tests {
             }
             out
         }
+        crate::tools::require(&["exiftool"]).expect("exiftool fixture requirement");
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("orientation evidence[1].jpg");
+        image::RgbImage::from_pixel(8, 8, Rgb([23, 51, 89]))
+            .save(&source)
+            .unwrap();
+        let jpeg = std::fs::read(&source).unwrap();
         // IFD0 contains only an ExifIFD pointer. Its opaque MakerNotes and
         // invalid UserComment encoding leave all directory offsets readable.
         let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0\x02\0\x7c\x92\x07\0\x4c\0\0\0\x38\0\0\0\x86\x92\x07\0\x08\0\0\0\x84\0\0\0\0\0\0\0".to_vec();

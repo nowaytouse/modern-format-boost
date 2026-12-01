@@ -82,10 +82,22 @@ final class ApplicationSession {
         return .acquired(session)
     }
 
-    /// GUI queries and children share this context; terminal handoff needs explicit environment arguments too.
+    /// Older receipts contain absolute paths. An existing state directory stays at its recorded location.
+    static var productionStateRoot: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let old = home.appendingPathComponent(".modern_format_boost", isDirectory: true)
+        let hasReceipts = FileManager.default.fileExists(atPath: old.appendingPathComponent("state").path)
+            || FileManager.default.fileExists(atPath: old.appendingPathComponent("logs").path)
+        return hasReceipts ? old : home.appendingPathComponent(".pemia", isDirectory: true)
+    }
+
     func childEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
-        guard let debugRoot else { return base }
         var environment = base
+        environment["FROM_APP"] = "1"
+        guard let debugRoot else {
+            environment["MFB_HOME_ROOT"] = base["MFB_HOME_ROOT"] ?? Self.productionStateRoot.path
+            return environment
+        }
         environment["MFB_HOME_ROOT"] = debugRoot.path
         environment["MFB_LOG_DIR"] = debugRoot.appendingPathComponent("logs").path
         environment["MFB_LOG_DIRECTORY"] = debugRoot.appendingPathComponent("logs").path

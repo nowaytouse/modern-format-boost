@@ -440,6 +440,7 @@ mod migration {
     }
 
     fn private_directory(path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(path) {
@@ -449,7 +450,6 @@ mod migration {
         }
         let metadata = StoreFileIdentity::inspect_metadata(path, true)?
             .context("Relocation directory disappeared")?;
-        use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid does not access memory.
         let owner = unsafe { libc::geteuid() };
         ensure!(
@@ -592,6 +592,7 @@ mod migration {
     }
 
     fn recovery_target(original_root: &Path, destination: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
         ensure!(
             destination.is_absolute()
                 && !destination
@@ -615,7 +616,6 @@ mod migration {
             parent_info.is_dir() && !parent_info.is_symlink(),
             "Core recovery parent is not a real directory"
         );
-        use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid does not access memory.
         let owner = unsafe { libc::geteuid() };
         ensure!(

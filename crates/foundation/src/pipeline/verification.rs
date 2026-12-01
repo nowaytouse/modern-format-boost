@@ -391,7 +391,6 @@ impl Gate1Local {
     }
 
     fn run_fresh_scoped(
-        &self,
         ctx: &PipelineCtx,
         error_mode: crate::BatchErrorMode,
         marker: &WorkingCopyMarker,
@@ -826,7 +825,7 @@ impl VerificationGate for Gate3Deep {
     }
 
     fn run(&self, ctx: &PipelineCtx) -> GateResult {
-        self.run_inventory(
+        Self::run_inventory(
             ctx,
             || collect_delivery_output_files(&ctx.working_copy, ctx.output_format),
             |_, _| {},
@@ -836,7 +835,6 @@ impl VerificationGate for Gate3Deep {
 
 impl Gate3Deep {
     fn run_inventory(
-        &self,
         ctx: &PipelineCtx,
         inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
         mut on_check: impl FnMut(&'static str, Option<crate::ui::progress::GateFileProgress>),
@@ -1023,26 +1021,25 @@ impl Gate2Final {
         let mut attempted = 1;
         let mut chain_progress = None;
         checks.extend(
-            Gate3Deep
-                .run_inventory(
-                    ctx,
-                    || local_output_inventory(ctx, true),
-                    |check, files| {
-                        if let Some(files) = files {
-                            chain_progress = Some(files);
-                            emit(
-                                check,
-                                attempted - 1,
-                                GateActivityState::Running,
-                                Some(files),
-                            );
-                        } else {
-                            emit(check, attempted, GateActivityState::Running, None);
-                            attempted += 1;
-                        }
-                    },
-                )
-                .checks,
+            Gate3Deep::run_inventory(
+                ctx,
+                || local_output_inventory(ctx, true),
+                |check, files| {
+                    if let Some(files) = files {
+                        chain_progress = Some(files);
+                        emit(
+                            check,
+                            attempted - 1,
+                            GateActivityState::Running,
+                            Some(files),
+                        );
+                    } else {
+                        emit(check, attempted, GateActivityState::Running, None);
+                        attempted += 1;
+                    }
+                },
+            )
+            .checks,
         );
         let result = gate_result(checks);
         if let Some(failed) = result.checks.iter().find(|check| !check.passed) {
@@ -1083,7 +1080,7 @@ impl Gate2Final {
         if !crate::common_utils::verification_cache_disabled() {
             return final_cache_policy_failure();
         }
-        let mut local = Gate1Local.run_fresh_scoped(pending, error_mode, pending_marker);
+        let mut local = Gate1Local::run_fresh_scoped(pending, error_mode, pending_marker);
         let decoded = if local.passed {
             match local_output_inventory(pending, true) {
                 Ok(paths) => paths.into_iter().collect::<BTreeSet<_>>(),
@@ -2253,9 +2250,9 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&tags.stderr)
         );
-        let encoder = crate::common_utils::resolve_tool_path("cjxl")
+        let cjxl = crate::common_utils::resolve_tool_path("cjxl")
             .expect("cjxl is required for the real Gate 1 resume regression");
-        let encoded = std::process::Command::new(encoder)
+        let encoded = std::process::Command::new(cjxl)
             .args(["--lossless_jpeg=1", "--effort=1"])
             .arg(&source)
             .arg(&output)
@@ -3977,6 +3974,7 @@ mod tests {
 
     #[test]
     fn final_gate2_preserves_both_custody_groups_and_legacy_failure_state() {
+        use crate::ui::progress::GateActivityState::{Failed, Passed, Running};
         if !super::super::gate1_resume::isolate_final_verification_test(
             "pipeline::verification::tests::final_gate2_preserves_both_custody_groups_and_legacy_failure_state",
         ).unwrap() { return; }
@@ -4008,7 +4006,6 @@ mod tests {
             "an inactive final policy cannot authorize a pass"
         );
         let _uncached = crate::common_utils::UncachedVerificationScope::new().unwrap();
-        use crate::ui::progress::GateActivityState::{Failed, Passed, Running};
         let trace = |ctx: &super::PipelineCtx| {
             let mut events = Vec::new();
             let result = super::Gate2Final::run_relationship_checks(
@@ -4368,6 +4365,7 @@ pub enum FastImgEncodingParameters {
     /// Deliver an original resource without running an encoder.
     Gif,
     HevcMov,
+    AppleVid,
     Jxl {
         jpeg_effort: u8,
         jpeg_effort_search: crate::runtime_config::JpegEffortSearch,
@@ -4442,6 +4440,9 @@ impl FastImgProcessingContract {
             ));
         }
         match &self.encoding {
+            FastImgEncodingParameters::AppleVid if strategy == "apple-vid" && self.schema == 2 => {
+                Ok(())
+            }
             FastImgEncodingParameters::Gif if strategy == "gif" => Ok(()),
             FastImgEncodingParameters::HevcMov if strategy == "hevc-mov" && self.schema == 2 => {
                 Ok(())
@@ -4707,6 +4708,10 @@ impl FailedRetryFinishEvidence {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each durable receipt flag is an independent part of the persisted checkpoint schema"
+)]
 pub struct WorkingCopyMarker {
     pub schema: u8,
     pub src_dir: PathBuf,
@@ -4857,7 +4862,7 @@ pub fn fast_img_relative_key(path: &Path, root: &Path, kind: &str) -> Result<Str
     })?;
     let key = relative
         .to_str()
-        .ok_or_else(|| format!("fast-img {kind} path is not UTF-8: {path:?}"))?;
+        .ok_or_else(|| format!("fast-img {kind} path is not UTF-8"))?;
     validate_marker_relative_path(kind, key)?;
     Ok(key.to_owned())
 }
@@ -5349,6 +5354,42 @@ pub fn working_copy_dir(src: &Path) -> PathBuf {
     src.with_file_name(format!("{name}_optimized"))
 }
 
+/// Choose a fresh local delivery directory. A resumed job always keeps its saved directory.
+pub fn local_delivery_output_base(src: &Path) -> std::io::Result<PathBuf> {
+    let selected = std::env::var_os("PEMIA_LOCAL_OUTPUT_PARENT");
+    local_delivery_output_under(
+        src,
+        selected
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(Path::new),
+    )
+}
+
+fn local_delivery_output_under(src: &Path, parent: Option<&Path>) -> std::io::Result<PathBuf> {
+    let adjacent = working_copy_dir(src);
+    let Some(parent) = parent else {
+        return Ok(adjacent);
+    };
+    if !parent.is_absolute() || !parent.is_dir() {
+        return Err(std::io::Error::other(
+            "the selected local output folder is unavailable",
+        ));
+    }
+    let parent = parent.canonicalize()?;
+    let source = src.canonicalize()?;
+    let name = adjacent
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing local output name"))?;
+    let output = parent.join(name);
+    if output.starts_with(&source) || source.starts_with(&output) {
+        return Err(std::io::Error::other(
+            "the selected local output overlaps the source",
+        ));
+    }
+    Ok(output)
+}
+
 const PHOTOS_WORKING_COPY_DIRECTORY: &str = "fast-img-photos";
 
 fn photos_working_copy_directory() -> std::io::Result<PathBuf> {
@@ -5675,7 +5716,7 @@ fn resolve_working_copy_dir_inner(
     let base = if photos {
         photos_working_copy_base(src)?
     } else {
-        working_copy_dir(src)
+        local_delivery_output_base(src)?
     };
     let mut suffix = 0usize;
     loop {
@@ -6518,6 +6559,27 @@ mod working_copy_tests {
     }
 
     #[test]
+    fn custom_local_output_is_separate_from_the_source() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let input = root.path().join("Synthetic album");
+        let destination = root.path().join("Exports");
+        std::fs::create_dir(&input)?;
+        std::fs::create_dir(&destination)?;
+        assert_eq!(
+            super::local_delivery_output_under(&input, Some(&destination))?,
+            destination
+                .canonicalize()?
+                .join("Synthetic album_optimized"),
+        );
+        assert!(super::local_delivery_output_under(&input, Some(&input)).is_err());
+        assert!(
+            super::local_delivery_output_under(&input, Some(&destination.join("absent"))).is_err()
+        );
+        assert!(!destination.join("Synthetic album_optimized").exists());
+        Ok(())
+    }
+
+    #[test]
     fn working_copy_suffix_uses_adjacent_optimized_dir() {
         let root = TempDir::new().unwrap();
         let src = root.path().join("Photos");
@@ -7184,7 +7246,7 @@ mod fast_gate_policy_tests {
                 expected: "expected detail".to_string(),
                 actual: "actual detail".to_string(),
                 affected_files: Vec::new(),
-                file_failure_reasons: Default::default(),
+                file_failure_reasons: std::collections::BTreeMap::new(),
                 failure_scope: super::CheckFailureScope::Shared,
             }],
         }

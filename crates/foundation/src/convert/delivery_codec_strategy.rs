@@ -118,6 +118,7 @@ pub fn resolve_cli_img_static_delivery(
 /// Original resources handled by Fast VID without encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastVidOriginal {
+    AppleVid,
     AnimatedGif,
     HevcMov,
 }
@@ -126,6 +127,7 @@ impl FastVidOriginal {
     #[must_use]
     pub fn from_strategy(strategy: &str) -> Option<Self> {
         match strategy {
+            "apple-vid" => Some(Self::AppleVid),
             "gif" => Some(Self::AnimatedGif),
             "hevc-mov" => Some(Self::HevcMov),
             _ => None,
@@ -135,16 +137,18 @@ impl FastVidOriginal {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::AppleVid => "GIF / HEVC MOV",
             Self::AnimatedGif => "GIF",
             Self::HevcMov => "HEVC MOV",
         }
     }
 
     #[must_use]
-    pub const fn format(self) -> crate::image::format_detect::FormatKind {
+    pub const fn format(self) -> Option<crate::image::format_detect::FormatKind> {
         match self {
-            Self::AnimatedGif => crate::image::format_detect::FormatKind::Gif,
-            Self::HevcMov => crate::image::format_detect::FormatKind::Mov,
+            Self::AppleVid => None,
+            Self::AnimatedGif => Some(crate::image::format_detect::FormatKind::Gif),
+            Self::HevcMov => Some(crate::image::format_detect::FormatKind::Mov),
         }
     }
 }
@@ -159,7 +163,7 @@ pub fn strategy_to_format_kind(strategy: &str) -> Option<crate::image::format_de
     match strategy.trim().to_ascii_lowercase().as_str() {
         "jxl" | "hevc" | "h265" | "x265" => Some(crate::image::format_detect::FormatKind::Jxl),
         "avif" | "av1" | "av01" => Some(crate::image::format_detect::FormatKind::Avif),
-        original => FastVidOriginal::from_strategy(original).map(FastVidOriginal::format),
+        original => FastVidOriginal::from_strategy(original).and_then(FastVidOriginal::format),
     }
 }
 

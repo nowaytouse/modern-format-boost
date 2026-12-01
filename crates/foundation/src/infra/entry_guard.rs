@@ -90,17 +90,28 @@ impl CliEntryGuard<'_> {
     }
 }
 
-/// User-facing `img` / `vid` CLIs: block shell wrappers; invoker optional.
+/// Product workers receive their job description from the native GUI.
+pub fn require_gui_worker() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("FROM_APP").is_some_and(|value| value == "1")
+            || resolved_invoker() == INVOKER_TEST_HARNESS,
+        "Open Pemia.app to select media and start processing."
+    );
+    Ok(())
+}
+
+/// Check the GUI worker before processing media.
 ///
 /// # Errors
 ///
 /// Returns an error when the entry guard checks in [`CliEntryGuard::assert`]
 /// fail.
 pub fn assert_product_cli_entry(expected_bin: &str) -> Result<()> {
+    require_gui_worker()?;
     CliEntryGuard {
         expected_bin,
         allowed_invokers: PRODUCT_INVOKERS,
-        production_hint: "invoke directly: cargo run -p img -- … or target/release/img",
+        production_hint: "Open Pemia.app to process media.",
         require_invoker: false,
     }
     .assert()

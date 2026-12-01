@@ -155,6 +155,8 @@ struct FastVidArgs {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum FastVidStrategy {
+    AppleVid,
+    DistributionVid,
     Gif,
     HevcMov,
 }
@@ -282,6 +284,8 @@ fn fast_vid_worker(cli: &Cli, args: &FastVidArgs) -> anyhow::Result<std::process
         "fast-img",
         "--strategy",
         match args.strategy {
+            FastVidStrategy::AppleVid => "apple-vid",
+            FastVidStrategy::DistributionVid => "distribution-vid",
             FastVidStrategy::Gif => "gif",
             FastVidStrategy::HevcMov => "hevc-mov",
         },

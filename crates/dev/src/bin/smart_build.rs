@@ -1,4 +1,4 @@
-//! Modern Format Boost - Smart Build System in Rust.
+//! Pemia - Smart Build System in Rust.
 //! Compiles img and vid release binaries incrementally based on source file
 //! modifications.
 
@@ -44,9 +44,12 @@ const NATIVE_APP_BUNDLE_RESOURCES: &[(&str, &str)] = &[
     ("docs/LICENSES.json", "LICENSES.json"),
     ("docs/THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
     ("LICENSE", "LICENSE"),
+    ("crates/gui/src-macos/icon.svg", "icon.svg"),
+    ("crates/gui/src-macos/icon-img.svg", "icon-img.svg"),
+    ("crates/gui/src-macos/icon-vid.svg", "icon-vid.svg"),
 ];
 const RUST_SOURCE_EXTENSIONS: &[&str] = &["rs", "sql", "c", "h", "cpp", "cc", "proto", "py", "sh"];
-const GUI_SOURCE_EXTENSIONS: &[&str] = &["icns", "json", "plist", "sh", "strings", "swift"];
+const GUI_SOURCE_EXTENSIONS: &[&str] = &["icns", "json", "plist", "sh", "strings", "svg", "swift"];
 const IGNORED_SOURCE_DIRECTORIES: &[&str] = &[
     ".git",
     "node_modules",
@@ -208,7 +211,7 @@ fn native_app_bundle_path(project_root: &Path) -> PathBuf {
         .join("release")
         .join("bundle")
         .join("macos")
-        .join("Modern Format Boost.app")
+        .join("Pemia.app")
 }
 
 fn get_project_root() -> Result<PathBuf> {
@@ -553,7 +556,7 @@ fn gui_needs_rebuild(project_root: &Path) -> bool {
         .fold(newest_input, f64::max);
     let contents = native_app_bundle_path(project_root).join("Contents");
     let completed = contents.join("Resources/native-build-complete.txt");
-    !contents.join("MacOS/Modern Format Boost").is_file()
+    !contents.join("MacOS/Pemia").is_file()
         || !completed.is_file()
         || newest_input > get_mtime(&completed)
 }
@@ -561,8 +564,8 @@ fn gui_needs_rebuild(project_root: &Path) -> bool {
 fn gui_needs_publication(project_root: &Path) -> bool {
     let assembled =
         native_app_bundle_path(project_root).join("Contents/Resources/native-build-complete.txt");
-    let published = project_root.join("Modern Format Boost.app/Contents");
-    !published.join("MacOS/Modern Format Boost").is_file()
+    let published = project_root.join("Pemia.app/Contents");
+    !published.join("MacOS/Pemia").is_file()
         || bundle_file_needs_sync(
             &assembled,
             &published.join("Resources/native-build-complete.txt"),
@@ -570,7 +573,7 @@ fn gui_needs_publication(project_root: &Path) -> bool {
 }
 
 fn quiet_can_skip(args: &Args, project_root: &Path, targets: &[(&str, String, bool)]) -> bool {
-    let resources = project_root.join("Modern Format Boost.app/Contents/Resources");
+    let resources = project_root.join("Pemia.app/Contents/Resources");
     args.quiet
         && !args.force
         && !args.wants_app_build()
@@ -1262,7 +1265,7 @@ fn app_bundle_changed_bins(
 }
 
 fn app_artifacts_current(project_root: &Path) -> Result<bool> {
-    let app = project_root.join("Modern Format Boost.app");
+    let app = project_root.join("Pemia.app");
     let resources = app.join("Contents/Resources");
     let dylib_name = if cfg!(target_os = "macos") {
         "libfoundation.dylib"
@@ -1431,7 +1434,7 @@ fn sync_app_bundle(
     };
     let foundation = sync_foundation_dylib_artifact(project_root, style, force)?;
 
-    let app_bundle = project_root.join("Modern Format Boost.app");
+    let app_bundle = project_root.join("Pemia.app");
     let source_bundle = native_bundle.as_deref().unwrap_or(&app_bundle);
     let app_res_dir = source_bundle.join("Contents/Resources");
     if !app_res_dir.is_dir() {
@@ -1483,7 +1486,7 @@ fn sync_app_bundle(
         .prefix("mfb-app-staging-")
         .tempdir_in(project_root.join("target"))
         .context("create private App bundle staging directory")?;
-    let staged = staging.path().join("Modern Format Boost.app");
+    let staged = staging.path().join("Pemia.app");
     let status = Command::new("ditto")
         .arg(source_bundle)
         .arg(&staged)
@@ -1527,14 +1530,7 @@ fn sync_app_bundle(
     }
     ensure_app_bundle_idle(project_root, &app_bundle)?;
 
-    let backups = foundation::process_lock::get_mfb_root()?.join("backups");
-    if let Err(error) = publish_app_bundle(
-        &staged,
-        &app_bundle,
-        &backups,
-        style,
-        verify_app_bundle_signature,
-    ) {
+    if let Err(error) = publish_app_bundle(&staged, &app_bundle, verify_app_bundle_signature) {
         let retained = staging.keep();
         return Err(error)
             .with_context(|| format!("App bundle staging retained at {}", retained.display()));
@@ -1599,7 +1595,7 @@ fn ensure_app_bundle_idle(project_root: &Path, app_bundle: &Path) -> Result<()> 
         let name = process.name().to_string_lossy();
         let command = process_cmd_joined_lower(process);
         if process_path_is_under_project(process.exe(), &app_bundle)
-            || (matches!(name.as_ref(), "Modern Format Boost" | "mfb-photos-import")
+            || (matches!(name.as_ref(), "Pemia" | "mfb-photos-import")
                 && process_belongs_to_project(process, project_root, &command))
         {
             anyhow::bail!(
@@ -1630,8 +1626,6 @@ fn verify_app_bundle_signature(bundle: &Path) -> Result<()> {
 fn publish_app_bundle(
     staged: &Path,
     destination: &Path,
-    backups: &Path,
-    style: &Style,
     verify_published: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     match destination.symlink_metadata() {
@@ -1652,30 +1646,15 @@ fn publish_app_bundle(
                 "App destination is not a real directory: {}",
                 destination.display()
             );
-            fs::create_dir_all(backups).context("create App backup directory")?;
-            let backup = tempfile::Builder::new()
-                .prefix("app-build-")
-                .tempdir_in(backups)
-                .context("allocate App backup directory")?;
-            let backup_bundle = backup.path().join("Modern Format Boost.app");
             swap_app_bundles(staged, destination)
                 .context("exchange staged and current App bundles")?;
-            let finish = verify_published(destination).and_then(|()| {
-                fs::rename(staged, &backup_bundle).context("retain previous App bundle")
-            });
-            if let Err(error) = finish {
+            // The private staging directory owns the previous bundle until post-publication verification succeeds.
+            if let Err(error) = verify_published(destination) {
                 swap_app_bundles(staged, destination).with_context(|| {
                     format!("restore previous App bundle after publication failure: {error:#}")
                 })?;
                 return Err(error);
             }
-            let retained = backup.keep();
-            println!(
-                "{}Previous App bundle retained at {}.{}",
-                style.dim,
-                retained.join("Modern Format Boost.app").display(),
-                style.reset
-            );
         }
     }
     Ok(())
@@ -1725,7 +1704,7 @@ fn sign_app_bundle(
     }
 
     if !command_exists("codesign") {
-        anyhow::bail!("codesign not found; cannot seal Modern Format Boost.app");
+        anyhow::bail!("codesign not found; cannot seal Pemia.app");
     }
 
     let entitlements = native_gui_dir(project_root).join("entitlements.plist");
@@ -1797,10 +1776,18 @@ fn app_bundle_codesign_identity() -> Result<String> {
     ))
 }
 
+fn macos_deployment_target() -> &'static str {
+    option_env!("MACOSX_DEPLOYMENT_TARGET").unwrap_or("15.0")
+}
+
 fn stamp_bundle_version(info_path: &Path) -> Result<()> {
-    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+    for (key, value) in [
+        ("CFBundleShortVersionString", env!("CARGO_PKG_VERSION")),
+        ("CFBundleVersion", env!("CARGO_PKG_VERSION")),
+        ("LSMinimumSystemVersion", macos_deployment_target()),
+    ] {
         let status = Command::new("plutil")
-            .args(["-replace", key, "-string", env!("CARGO_PKG_VERSION")])
+            .args(["-replace", key, "-string", value])
             .arg(info_path)
             .status()
             .with_context(|| format!("set {key} in {}", info_path.display()))?;
@@ -1886,12 +1873,9 @@ fn sync_bundle_branding(
 fn prepare_native_self_test_bundle(bundle: &Path, root: &Path) -> Result<PathBuf> {
     let contents = root.join("MFB Native Self Test.app/Contents");
     fs::create_dir_all(contents.join("MacOS")).context("create background self-test bundle")?;
-    let executable = contents.join("MacOS/Modern Format Boost");
-    fs::copy(
-        bundle.join("Contents/MacOS/Modern Format Boost"),
-        &executable,
-    )
-    .context("copy native host for background validation")?;
+    let executable = contents.join("MacOS/Pemia");
+    fs::copy(bundle.join("Contents/MacOS/Pemia"), &executable)
+        .context("copy native host for background validation")?;
     std::os::unix::fs::symlink(
         fs::canonicalize(bundle.join("Contents/Resources"))?,
         contents.join("Resources"),
@@ -1992,7 +1976,7 @@ fn compile_localized_catalogs(native_dir: &Path, resources_dir: &Path) -> Result
 }
 
 /// Compile the Swift native host and assemble the macOS .app bundle at
-/// `target/release/bundle/macos/Modern Format Boost.app`.
+/// `target/release/bundle/macos/Pemia.app`.
 ///
 /// This replaces the former `crates/gui/src-macos/build.sh` shell script.
 fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
@@ -2025,8 +2009,8 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         style.cyan, style.reset
     );
     let swift_src = native_dir.join("main.swift");
-    let host_binary = macos_dir.join("Modern Format Boost");
-    let target_triple = format!("{arch}-apple-macos13.0");
+    let host_binary = macos_dir.join("Pemia");
+    let target_triple = format!("{arch}-apple-macos{}", macos_deployment_target());
     let status = Command::new("xcrun")
         .args([
             "swiftc",
@@ -2383,7 +2367,7 @@ fn should_terminate_process_identity(
     cmd_joined: &str,
     belongs_to_project: bool,
 ) -> bool {
-    if name == "Modern Format Boost" || name.contains("Modern Format Boost") {
+    if name == "Pemia" || name.contains("Pemia") {
         return true;
     }
     belongs_to_project && process_name_matches_project_tool(name, cmd_joined)
@@ -2963,7 +2947,7 @@ mod tests {
         let quiet_all = Args::try_parse_from(["smart_build", "--quiet", "--all"])?;
         let contents = native_app_bundle_path(root).join("Contents");
         fs::create_dir_all(contents.join("MacOS"))?;
-        fs::write(contents.join("MacOS/Modern Format Boost"), b"partial")?;
+        fs::write(contents.join("MacOS/Pemia"), b"partial")?;
         assert!(gui_needs_rebuild(root));
         assert!(!quiet_can_skip(&quiet_gui, root, &targets));
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
@@ -2972,11 +2956,8 @@ mod tests {
         assert!(!gui_needs_rebuild(root));
         assert!(!quiet_can_skip(&quiet_gui, root, &targets));
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
-        let published = root.join("Modern Format Boost.app/Contents");
-        for file in [
-            "MacOS/Modern Format Boost",
-            "Resources/native-build-complete.txt",
-        ] {
+        let published = root.join("Pemia.app/Contents");
+        for file in ["MacOS/Pemia", "Resources/native-build-complete.txt"] {
             let destination = published.join(file);
             fs::create_dir_all(destination.parent().unwrap())?;
             fs::copy(contents.join(file), destination)?;
@@ -3010,11 +2991,11 @@ mod tests {
     fn completed_native_assembly_can_retry_publication_without_rebuild() -> Result<()> {
         let root = tempfile::tempdir()?;
         let assembled = native_app_bundle_path(root.path()).join("Contents");
-        let published = root.path().join("Modern Format Boost.app/Contents");
+        let published = root.path().join("Pemia.app/Contents");
         for dir in [&assembled, &published] {
             fs::create_dir_all(dir.join("MacOS"))?;
             fs::create_dir_all(dir.join("Resources"))?;
-            fs::write(dir.join("MacOS/Modern Format Boost"), b"host")?;
+            fs::write(dir.join("MacOS/Pemia"), b"host")?;
         }
         let marker = "Resources/native-build-complete.txt";
         fs::write(assembled.join(marker), b"1\n")?;
@@ -3031,14 +3012,11 @@ mod tests {
         let root = tempfile::tempdir()?;
         let project = root.path();
         let assembled = native_app_bundle_path(project).join("Contents");
-        let published = project.join("Modern Format Boost.app/Contents");
+        let published = project.join("Pemia.app/Contents");
         for directory in [&assembled, &published] {
             fs::create_dir_all(directory.join("MacOS"))?;
             fs::create_dir_all(directory.join("Resources"))?;
-            fs::write(
-                directory.join("MacOS/Modern Format Boost"),
-                b"same native host",
-            )?;
+            fs::write(directory.join("MacOS/Pemia"), b"same native host")?;
         }
         let marker = "Resources/native-build-complete.txt";
         fs::write(assembled.join(marker), b"1\n")?;
@@ -3059,19 +3037,16 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn app_publication_rolls_back_on_failed_verification_and_retains_previous_on_success()
-    -> Result<()> {
+    fn app_publication_rolls_back_and_releases_its_private_staging_copy() -> Result<()> {
         let root = tempfile::tempdir()?;
         let staged = root.path().join("staged.app");
         let live = root.path().join("live.app");
-        let backups = root.path().join("backups");
         for (path, content) in [(&staged, "new"), (&live, "old")] {
             fs::create_dir(path)?;
             fs::write(path.join("fixture"), content)?;
         }
 
-        let style = Style::current();
-        let failed = publish_app_bundle(&staged, &live, &backups, &style, |bundle| {
+        let failed = publish_app_bundle(&staged, &live, |bundle| {
             assert_eq!(fs::read_to_string(bundle.join("fixture"))?, "new");
             anyhow::bail!("synthetic signature rejection")
         });
@@ -3083,21 +3058,12 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(live.join("fixture"))?, "old");
         assert_eq!(fs::read_to_string(staged.join("fixture"))?, "new");
-        assert!(fs::read_dir(&backups)?.next().is_none());
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
 
-        publish_app_bundle(&staged, &live, &backups, &style, |_| Ok(()))?;
+        publish_app_bundle(&staged, &live, |_| Ok(()))?;
         assert_eq!(fs::read_to_string(live.join("fixture"))?, "new");
-        assert!(!staged.exists());
-        let mut backups = fs::read_dir(backups)?;
-        let backup = backups
-            .next()
-            .context("previous App backup missing")??
-            .path();
-        assert_eq!(
-            fs::read_to_string(backup.join("Modern Format Boost.app/fixture"))?,
-            "old"
-        );
-        assert!(backups.next().is_none());
+        assert_eq!(fs::read_to_string(staged.join("fixture"))?, "old");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
         Ok(())
     }
 
@@ -3286,10 +3252,7 @@ mod tests {
         let contents = source.join("Contents");
         fs::create_dir_all(contents.join("MacOS"))?;
         fs::create_dir(contents.join("Resources"))?;
-        fs::write(
-            contents.join("MacOS/Modern Format Boost"),
-            b"native host fixture",
-        )?;
+        fs::write(contents.join("MacOS/Pemia"), b"native host fixture")?;
         fs::write(contents.join("Resources/img"), b"shared worker fixture")?;
         let production_info = include_bytes!("../../../gui/src-macos/Info.plist");
         fs::write(contents.join("Info.plist"), production_info)?;
@@ -3368,7 +3331,7 @@ mod tests {
             include_str!("../../../gui/src-macos/PhotosImportHelper-Info.plist"),
         )?;
         for (name, display_name, icon) in [
-            ("Modern Format Boost", None, "icon"),
+            ("Pemia", None, "icon"),
             ("MFB & <Next>", Some("MFB Next"), "next.icns"),
         ] {
             let mut parent = serde_json::json!({
@@ -3443,36 +3406,27 @@ mod tests {
                 .join("release")
                 .join("bundle")
                 .join("macos")
-                .join("Modern Format Boost.app")
+                .join("Pemia.app")
         );
     }
 
     #[test]
-    fn native_app_bundle_copies_license_resources() -> Result<()> {
+    fn native_app_bundle_copies_required_resources() -> Result<()> {
         let tempdir = tempfile::tempdir()?;
         let root = tempdir.path();
-        fs::create_dir_all(root.join("docs"))?;
-        fs::create_dir_all(root.join("Resources"))?;
-        fs::write(root.join("docs/LICENSES.json"), r#"{"licenses":[]}"#)?;
-        fs::write(root.join("docs/THIRD_PARTY_NOTICES.txt"), "Native notices")?;
-        fs::write(root.join("LICENSE"), "Project license")?;
+        let resources = root.join("Resources");
+        fs::create_dir(&resources)?;
+        for &(source, name) in NATIVE_APP_BUNDLE_RESOURCES {
+            let path = root.join(source);
+            fs::create_dir_all(path.parent().context("fixture resource parent")?)?;
+            fs::write(path, name)?;
+        }
 
-        assert!(sync_native_app_bundle_resources(
-            root,
-            &root.join("Resources")
-        )?);
-        assert_eq!(
-            fs::read_to_string(root.join("Resources/LICENSES.json"))?,
-            r#"{"licenses":[]}"#
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("Resources/LICENSE"))?,
-            "Project license"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("Resources/THIRD_PARTY_NOTICES.txt"))?,
-            "Native notices"
-        );
+        assert!(sync_native_app_bundle_resources(root, &resources)?);
+        for &(_, name) in NATIVE_APP_BUNDLE_RESOURCES {
+            assert_eq!(fs::read_to_string(resources.join(name))?, name);
+        }
+        assert!(!sync_native_app_bundle_resources(root, &resources)?);
         Ok(())
     }
 
@@ -3488,7 +3442,7 @@ mod tests {
         let bundle_binary = native_app_bundle_path(root)
             .join("Contents")
             .join("MacOS")
-            .join("Modern Format Boost");
+            .join("Pemia");
         fs::create_dir_all(bundle_binary.parent().unwrap())?;
         fs::write(&bundle_binary, "app")?;
         let resources = native_app_bundle_path(root).join("Contents/Resources");

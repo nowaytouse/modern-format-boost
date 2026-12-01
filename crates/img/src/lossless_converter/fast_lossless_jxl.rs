@@ -222,7 +222,7 @@ pub fn verify_fast_lossless_jxl_pixels(source: &Path, output: &Path) -> Result<(
 /// Compare complete file sizes after final metadata delivery; an empty file is never eligible.
 #[must_use]
 pub const fn fast_lossless_jxl_fits(source_bytes: u64, finalized_bytes: u64) -> bool {
-    finalized_bytes > 0 && finalized_bytes <= source_bytes
+    finalized_bytes > 0 && finalized_bytes < source_bytes
 }
 
 /// Encode the authoritative input raster at fixed d=0, exploring only compression effort.
@@ -284,6 +284,22 @@ pub fn encode_fast_lossless_jxl(
             };
             space = Some(format!("{model}_{intent}_SRG"));
         }
+        // A PAM carries no color declarations. Restore supported CICP spaces
+        // when orienting a tagged PNG. The final codestream must still match.
+        if space.is_none()
+            && pixels.color().has_color()
+            && let Some(cicp) = raster.color.coding_independent_code_points
+            && cicp.matrix_coefficients == 0
+            && cicp.is_video_full_range_image
+        {
+            space = match (cicp.color_primaries, cicp.transfer_function) {
+                (1, 13) => Some("sRGB".to_owned()),
+                (12, 13) => Some("DisplayP3".to_owned()),
+                (9, 16) => Some("Rec2100PQ".to_owned()),
+                (9, 18) => Some("Rec2100HLG".to_owned()),
+                _ => None,
+            };
+        }
         let mut file = scratch(".pam")?;
         pixels.write_to(&mut file, image::ImageFormat::Pnm)?;
         pam = Some(file);
@@ -341,8 +357,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_file_tie_prefers_jxl() {
-        assert!(fast_lossless_jxl_fits(42, 42));
+    fn complete_file_requires_at_least_one_byte_saved() {
+        assert!(!fast_lossless_jxl_fits(42, 42));
         assert!(fast_lossless_jxl_fits(42, 41));
         assert!(!fast_lossless_jxl_fits(42, 43));
         assert!(!fast_lossless_jxl_fits(0, 0));
@@ -438,6 +454,34 @@ mod tests {
         verify_fast_lossless_jxl_pixels(&source, &candidate)?;
         // Exactly the same visible samples, but the baseline has another profile.
         assert!(verify_fast_lossless_jxl_pixels(&source, &reference).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses cjxl, djxl, pngcheck and exiftool"]
+    fn rotated_cicp_png_preserves_color_and_samples() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.png");
+        let output = dir.path().join("candidate.jxl");
+        let mut png = png::Encoder::new(File::create(&source)?, 2, 1);
+        png.set_color(png::ColorType::Rgb);
+        let mut writer = png.write_header()?;
+        writer.write_chunk(png::chunk::cICP, &[12, 13, 0, 1])?;
+        writer.write_image_data(&[90, 31, 22, 15, 70, 202])?;
+        writer.finish()?;
+        let set_orientation = foundation::ExiftoolBuilder::new()
+            .arg("-IFD0:Orientation#=6")
+            .overwrite_original()
+            .input(&source)
+            .build()
+            .output()?;
+        ensure!(
+            set_orientation.status.success(),
+            "fixture orientation write failed"
+        );
+        assert_eq!(read_exif_orientation(&source)?, 6);
+        encode_fast_lossless_jxl(&source, &output, &ConvertOptions::default())?;
+        verify_fast_lossless_jxl_pixels(&source, &output)?;
         Ok(())
     }
 

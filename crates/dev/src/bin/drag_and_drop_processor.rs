@@ -1,24 +1,19 @@
-//! Modern Format Boost - Drag/Drop Processor (Rust primary;
-//! `drag_and_drop_processor.py` retained as compat reference). PTY/process
-//! streaming, watch mode, interactive TUI menu, handoff preserve — parity with
-//! Python launcher.
+//! Private GUI worker for media processing, verification and session archival.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use dev::app::session::{AppSession, RunContext, processor_history_counts};
 use dev::app::worker::{CollectedChildError, LaunchCommand, WorkerAdmissionStopped, WorkerSession};
 use dev::infra::drag_drop::{
-    ContentScan, FastImgAction, FastImgIndependentVerificationUnavailable,
-    IntegrityUnavailableReason, OutputCleanupOutcome, OutputCleanupReceipt,
-    PhotosQuarantineBlocked, ProcessingFilter, ScanRoute, acquire_global_lock,
-    adjacent_output_for_target, build_size_comparison_summary, confirm_in_place,
-    create_directory_structure, delete_fast_img_shortest_path_output_dir,
-    exact_fast_img_photos_cleanup_recovery, fast_img_cleanup_checkpoint_digest,
-    fast_img_partial_cleanup_verified, fast_img_partial_delivery_presentation,
-    fast_img_reported_output_bytes, fast_img_retained_file_names, fast_img_retained_only_verified,
-    fast_img_session_size_metrics, observe_historical_fast_img_outputs,
-    recover_fast_img_shortest_path_output_dir, run_unified_verification, safety_check,
-    scan_content, sync_non_media_files,
+    ContentScan, FastImgIndependentVerificationUnavailable, IntegrityUnavailableReason,
+    OutputCleanupOutcome, OutputCleanupReceipt, PhotosQuarantineBlocked, ProcessingFilter,
+    ScanRoute, acquire_global_lock, build_size_comparison_summary,
+    delete_fast_img_shortest_path_output_dir, exact_fast_img_photos_cleanup_recovery,
+    fast_img_cleanup_checkpoint_digest, fast_img_partial_cleanup_verified,
+    fast_img_partial_delivery_presentation, fast_img_reported_output_bytes,
+    fast_img_retained_file_names, fast_img_retained_only_verified, fast_img_session_size_metrics,
+    observe_historical_fast_img_outputs, recover_fast_img_shortest_path_output_dir,
+    run_unified_verification, safety_check, scan_content, sync_non_media_files,
 };
 use dev::infra::elapsed_spinner::{print_elapsed, update_terminal_title};
 use dev::infra::fastmode_paths::{
@@ -26,15 +21,12 @@ use dev::infra::fastmode_paths::{
 };
 use dev::infra::process_stream::ProcessorStats;
 use dev::infra::rich_panel::{
-    CompletedWithFileFailures, PipelineSummary, RuntimeDashboard, clear_screen, draw_banner,
-    draw_separator, pause_before_gui_exit, print_menu_hint, print_menu_row,
+    CompletedWithFileFailures, PipelineSummary, RuntimeDashboard, draw_banner, draw_separator,
     print_pipeline_failure_panel, print_runtime_panel, print_summary_report,
 };
 use dev::infra::signal_handlers::install_signal_handlers;
-use dev::infra::terminal_input::{
-    NavKey, drain_stdin, read_nav_key, resize_terminal_for_gui, validate_drag_drop_path,
-};
-use dev::infra::ui_tokens::{colors_enabled, pick_symbol};
+
+use dev::infra::ui_tokens::pick_symbol;
 use dev::infra::watch_mode::{is_watch_trigger_ext, watch_directory_with_debounce};
 
 use dev::infra::system_checks::{
@@ -43,8 +35,7 @@ use dev::infra::system_checks::{
 use dev::media::scope::format_bytes;
 
 use dev::media::scope::{
-    HANDOFF_PRESERVE_PHASE_POST_IMG_VID, PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner,
-    extract_routed_video_paths_from_audit, preserve_handoff_gaps,
+    PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner, extract_routed_video_paths_from_audit,
     report_handoff_preserve_gaps_from_paths,
 };
 use foundation::BatchErrorMode;
@@ -84,7 +75,7 @@ enum LaunchMode {
 #[command(
     name = "drag_and_drop_processor",
     version,
-    about = "Modern Format Boost CLI-first drag/drop launcher"
+    about = "Pemia private desktop processing worker"
 )]
 struct Args {
     #[arg(value_name = "INPUT")]
@@ -357,10 +348,7 @@ fn project_root() -> Result<PathBuf> {
         };
         dir = parent;
     }
-    bail!(
-        "cannot locate Modern Format Boost workspace root from {}",
-        cwd.display()
-    )
+    bail!("cannot locate Pemia workspace root from {}", cwd.display())
 }
 
 fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
@@ -557,15 +545,13 @@ fn verify_database_mandatory(project_root: &Path) -> Result<()> {
             "{} MANDATORY DATABASE CONNECTION FAILED",
             pick_symbol("❌", "[ERROR]")
         );
-        eprintln!(
-            "  Modern Format Boost requires a PostgreSQL backend for full forensic accuracy."
-        );
+        eprintln!("  Pemia requires a PostgreSQL backend for full forensic accuracy.");
         eprintln!();
         eprintln!("  HOW TO FIX:");
         eprintln!("  1. Ensure PostgreSQL is running locally.");
         eprintln!("  2. Run the private setup helper:");
         eprintln!("       rust-script crates/dev/src/bin/setup_private_db.rs");
-        eprintln!("  3. Or create: ~/.modern_format_boost/local_env.json");
+        eprintln!("  3. Or create: ~/.pemia/local_env.json");
         eprintln!("     with: {{\"MFB_PG_CONNSTR\": \"postgresql://user:pass@localhost/db\"}}");
         if !diag.trim().is_empty() {
             eprintln!("  Diagnostic: {}", diag.trim());
@@ -713,7 +699,7 @@ impl Args {
 
     fn delivery_strategy(&self) -> Option<&str> {
         if self.mode == LaunchMode::FastVid {
-            Some(self.strategy.as_deref().unwrap_or("gif"))
+            Some(self.strategy.as_deref().unwrap_or("apple-vid"))
         } else {
             self.strategy.as_deref()
         }
@@ -727,14 +713,20 @@ fn validate_media_options(args: &Args) -> Result<()> {
             "Fast VID requires one original file or input folder"
         );
         anyhow::ensure!(
-            matches!(args.strategy.as_deref(), None | Some("gif" | "hevc-mov"))
-                && !args.archive
+            matches!(
+                args.strategy.as_deref(),
+                None | Some("gif" | "hevc-mov" | "apple-vid" | "distribution-vid")
+            ) && !args.archive
                 && !args.in_place
                 && !args.force
                 && !args.images_only
                 && !args.ultimate
                 && !args.watch,
             "Fast VID requires a GIF or HEVC MOV strategy and does not accept conversion, watch or in-place switches"
+        );
+        anyhow::ensure!(
+            args.strategy.as_deref() != Some("distribution-vid") || !args.shortest_path,
+            "Distribution VID delivers local files; Photos requires the Apple archive profile"
         );
         anyhow::ensure!(
             !args.keeps_vid_originals_in_place()
@@ -759,7 +751,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
                 && args.inputs.len() == 1
                 && matches!(
                     args.delivery_strategy(),
-                    Some("jxl" | "avif" | "gif" | "hevc-mov")
+                    Some("jxl" | "avif" | "gif" | "hevc-mov" | "apple-vid")
                 ),
             "Photos cleanup recovery requires one saved source and its Photos delivery strategy"
         );
@@ -955,6 +947,44 @@ fn reconcile_scheduled_worker_inventory(
     }
 }
 
+/// Fast VID uses the shared image worker for its animation and Photos delivery paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResultMedia {
+    Img,
+    Vid,
+}
+
+impl ResultMedia {
+    const fn checkpoint(mode: &LaunchMode) -> Self {
+        match mode {
+            LaunchMode::FastVid => Self::Vid,
+            _ => Self::Img,
+        }
+    }
+
+    fn for_command(mode: &LaunchMode, command: &LaunchCommand) -> Option<Self> {
+        match command.pipeline_label() {
+            "IMG" => Some(Self::checkpoint(mode)),
+            "VID" => Some(Self::Vid),
+            _ => None,
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Img => "img",
+            Self::Vid => "vid",
+        }
+    }
+
+    fn record(self, summary: &mut PipelineSummary, stats: &ProcessorStats) {
+        match self {
+            Self::Img => summary.add_image_stats(stats),
+            Self::Vid => summary.add_video_stats(stats),
+        }
+    }
+}
+
 fn run_scheduled_workers(
     commands: Vec<LaunchCommand>,
     args: &Args,
@@ -968,7 +998,8 @@ fn run_scheduled_workers(
     let mut first_error = None;
     for command in commands {
         update_terminal_title(started.elapsed());
-        draw_separator(&command_phase_label(&command.program));
+        let media = ResultMedia::for_command(&args.mode, &command);
+        draw_separator(&command_phase_label(&command.program, media));
         let pipeline = command.pipeline_label();
         let command_error_mode = match pipeline {
             "IMG" => image_error_mode,
@@ -982,7 +1013,7 @@ fn run_scheduled_workers(
                 } else {
                     reconcile_scheduled_worker_inventory(&command, &mut stats)
                 };
-                print_batch_result(&command, &stats, dry_run);
+                print_batch_result(media, &stats, dry_run);
                 let child_exit_code = stats.exit_code;
                 let child_failed = stats.failed;
                 let child_counts_complete = stats.counts_complete();
@@ -991,18 +1022,13 @@ fn run_scheduled_workers(
                 // have been rechecked. A crash or early return has no complete terminal counts.
                 let completed_gif_inspection = !dry_run
                     && args.keeps_vid_originals_in_place()
-                    && pipeline == "IMG"
+                    && media == Some(ResultMedia::Vid)
                     && child_counts_complete
-                    && stats.succeeded == 0
                     && child_pending == Some(0)
                     && child_exit_code == 1
                     && child_failed > 0;
-                let is_img = pipeline == "IMG";
-                let is_vid = pipeline == "VID";
-                if is_img {
-                    summary.add_image_stats(&stats);
-                } else if is_vid {
-                    summary.add_video_stats(&stats);
+                if let Some(media) = media {
+                    media.record(summary, &stats);
                 } else if summary.img.total() == 0 {
                     summary.img = stats.clone();
                 } else {
@@ -1010,7 +1036,7 @@ fn run_scheduled_workers(
                 }
                 inventory?;
                 if !dry_run
-                    && (is_img || is_vid)
+                    && media.is_some()
                     && command.args.first().is_some_and(|action| action == "run")
                     && child_pending.is_some_and(|pending| pending > 0)
                 {
@@ -1061,28 +1087,24 @@ fn run_scheduled_workers(
                     if let Err(error) = reconcile_scheduled_worker_inventory(&command, &mut stats) {
                         eprintln!("[WARN] {error:#}");
                     }
-                    print_batch_result(&command, &stats, dry_run);
-                    match pipeline {
-                        "IMG" => summary.add_image_stats(&stats),
-                        "VID" => summary.add_video_stats(&stats),
-                        _ => {}
+                    print_batch_result(media, &stats, dry_run);
+                    if let Some(media) = media {
+                        media.record(summary, &stats);
                     }
                     return Err(err);
                 }
                 if err.is::<WorkerAdmissionStopped>() {
                     return Err(err);
                 }
-                print_batch_launch_error(&command, dry_run);
-                if pipeline == "IMG" {
-                    summary.add_image_stats(&ProcessorStats {
-                        exit_code: 2,
-                        ..ProcessorStats::default()
-                    });
-                } else if pipeline == "VID" {
-                    summary.add_video_stats(&ProcessorStats {
-                        exit_code: 2,
-                        ..ProcessorStats::default()
-                    });
+                print_batch_launch_error(media, dry_run);
+                if let Some(media) = media {
+                    media.record(
+                        summary,
+                        &ProcessorStats {
+                            exit_code: 2,
+                            ..ProcessorStats::default()
+                        },
+                    );
                 }
                 if drag_drop_error_should_abort(command_error_mode, &err) {
                     return Err(err);
@@ -1165,22 +1187,19 @@ impl std::fmt::Display for FastImgPartialDelivery {
 }
 impl std::error::Error for FastImgPartialDelivery {}
 
-fn print_batch_result(command: &LaunchCommand, stats: &ProcessorStats, dry_run: bool) {
-    if !dry_run && matches!(command.pipeline_label(), "IMG" | "VID") {
-        println!(
-            "{}",
-            batch_result_line(&command.pipeline_label().to_ascii_lowercase(), stats)
-        );
+fn print_batch_result(media: Option<ResultMedia>, stats: &ProcessorStats, dry_run: bool) {
+    if !dry_run && let Some(media) = media {
+        println!("{}", batch_result_line(media.key(), stats));
     }
 }
 
-fn print_batch_launch_error(command: &LaunchCommand, dry_run: bool) {
-    if !dry_run && matches!(command.pipeline_label(), "IMG" | "VID") {
+fn print_batch_launch_error(media: Option<ResultMedia>, dry_run: bool) {
+    if !dry_run && let Some(media) = media {
         println!(
             "MFB_BATCH_RESULT={}",
             serde_json::json!({
                 "schema_version": 1,
-                "media": command.pipeline_label().to_ascii_lowercase(),
+                "media": media.key(),
                 "succeeded": null,
                 "skipped": null,
                 "ignored": null,
@@ -1216,7 +1235,15 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
             .is_dir()
     {
         // All workers, verification and history must share the same chosen directory.
-        bound.output = Some(adjacent_output_dir(args));
+        let base = foundation::pipeline::verification::local_delivery_output_base(&args.inputs[0])?;
+        let parent = base.parent().context("local output has no parent")?;
+        let source_name = args.inputs[0]
+            .file_name()
+            .context("select a named source directory")?;
+        bound.output = Some(unique_adjacent_output(
+            &parent.join(source_name),
+            "optimized",
+        ));
     }
     Ok(bound)
 }
@@ -2225,11 +2252,16 @@ fn fast_img_cleanup_recovery_for_run(
     args: &Args,
 ) -> Result<Option<foundation::pipeline::verification::WorkingCopyMarker>> {
     if args.recover_photos_cleanup {
-        let ([source], Some(output), Some(strategy @ ("jxl" | "avif" | "gif" | "hevc-mov"))) = (
+        let (
+            [source],
+            Some(output),
+            Some(strategy @ ("jxl" | "avif" | "gif" | "hevc-mov" | "apple-vid")),
+        ) = (
             args.inputs.as_slice(),
             args.output.as_deref(),
             args.delivery_strategy(),
-        ) else {
+        )
+        else {
             bail!("Photos cleanup recovery requires exact saved source, output and strategy");
         };
         anyhow::ensure!(
@@ -2422,12 +2454,13 @@ fn run_fast_img_task(
             })
             .transpose()?
     };
+    let media = ResultMedia::for_command(&args.mode, &command);
     let stats = command.run_collecting(args.dry_run, Some(session), false);
     match &stats {
         Ok(_) => {}
         Err(error) if error.downcast_ref::<CollectedChildError>().is_some() => {
             print_batch_result(
-                &command,
+                media,
                 &error
                     .downcast_ref::<CollectedChildError>()
                     .expect("checked")
@@ -2436,7 +2469,7 @@ fn run_fast_img_task(
             );
         }
         Err(error) if error.is::<WorkerAdmissionStopped>() => {}
-        Err(_) => print_batch_launch_error(&command, args.dry_run),
+        Err(_) => print_batch_launch_error(media, args.dry_run),
     }
     let stats = stats?;
     Ok(FastImgTaskOutcome {
@@ -2447,6 +2480,7 @@ fn run_fast_img_task(
 }
 
 fn finish_fast_img_retry_before_scan(
+    media: ResultMedia,
     session: &AppSession,
     retry: FastImgRetryBeforeScan,
     output_cursor: Option<i64>,
@@ -2454,7 +2488,7 @@ fn finish_fast_img_retry_before_scan(
 ) -> Result<()> {
     let stats = match &outcome {
         Ok(outcome) => {
-            println!("{}", batch_result_line("img", &outcome.stats));
+            println!("{}", batch_result_line(media.key(), &outcome.stats));
             &outcome.stats
         }
         Err(error) => match error.downcast_ref::<CollectedChildError>() {
@@ -2463,7 +2497,7 @@ fn finish_fast_img_retry_before_scan(
         },
     };
     let mut summary = PipelineSummary::default();
-    summary.add_image_stats(stats);
+    media.record(&mut summary, stats);
 
     let result = outcome.and_then(|FastImgTaskOutcome { stats, retry_request, .. }| {
         let text = dev::infra::history_store::read_fast_img_finalization_since(
@@ -2833,7 +2867,7 @@ fn plan_cli_invocations(
                     vec![
                         "fast-img".into(),
                         "--strategy".into(),
-                        args.delivery_strategy().unwrap_or("gif").into(),
+                        args.delivery_strategy().unwrap_or("apple-vid").into(),
                         "--recursive".into(),
                     ],
                 )?;
@@ -2942,7 +2976,7 @@ const fn mode_label(mode: &LaunchMode) -> &'static str {
         LaunchMode::Videos => "Videos/Animated",
         LaunchMode::FastImg => "Fast Image",
         LaunchMode::RestoreJpeg => "Restore Original JPEG",
-        LaunchMode::FastVid => "Fast Video · originals",
+        LaunchMode::FastVid => "VID",
         LaunchMode::Collect => "Collect Recovery Originals",
         LaunchMode::Compare => "Compare Backup",
         LaunchMode::MergeXmp => "Merge XMP",
@@ -2991,15 +3025,15 @@ fn build_runtime_dashboard(args: &Args) -> RuntimeDashboard {
     }
 }
 
-fn command_phase_label(program: &Path) -> String {
+fn command_phase_label(program: &Path, media: Option<ResultMedia>) -> String {
     let name = program
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("worker");
-    match name {
-        "img" => format!("Processing Images ({name})"),
-        "vid" => format!("Processing Videos ({name})"),
-        _ => format!("Processing ({name})"),
+    match media {
+        Some(ResultMedia::Img) => format!("Processing Images ({name})"),
+        Some(ResultMedia::Vid) => format!("Processing Videos ({name})"),
+        None => format!("Processing ({name})"),
     }
 }
 
@@ -3096,7 +3130,10 @@ fn run_with_history(
                 output: args.output.clone(),
                 backup: args.backup.clone(),
                 mode: if args.mode == LaunchMode::FastVid {
-                    format!("fast-vid-{}", args.delivery_strategy().unwrap_or("gif"))
+                    format!(
+                        "fast-vid-{}",
+                        args.delivery_strategy().unwrap_or("apple-vid")
+                    )
                 } else {
                     args.mode
                         .to_possible_value()
@@ -3173,7 +3210,13 @@ fn run_drag_drop_inner(
     if let Some(retry) = fast_img_retry_before_scan(args)? {
         let session = session.context("failed-only retry requires an application session")?;
         let outcome = run_fast_img_task(args, &root, session, Some(retry));
-        return finish_fast_img_retry_before_scan(session, retry, output_cursor, outcome);
+        return finish_fast_img_retry_before_scan(
+            ResultMedia::checkpoint(&args.mode),
+            session,
+            retry,
+            output_cursor,
+            outcome,
+        );
     }
 
     if !args.inputs.is_empty() {
@@ -3267,7 +3310,6 @@ fn run_drag_drop_inner(
     let mut first_error: Option<anyhow::Error> = None;
     let mut summary = PipelineSummary::default();
 
-    dev::infra::elapsed_spinner::resize_terminal(45, 223);
     dev::infra::elapsed_spinner::hide_cursor();
 
     let _cursor_guard = CursorGuard;
@@ -3296,7 +3338,7 @@ fn run_drag_drop_inner(
             draw_separator("Processing (restore-jpeg)");
             match command.run_collecting(false, session.map(|s| s as &dyn WorkerSession), false) {
                 Ok(stats) => {
-                    print_batch_result(&command, &stats, false);
+                    print_batch_result(Some(ResultMedia::Img), &stats, false);
                     summary.img = stats.clone();
                     if stats.exit_code != 0 {
                         if fail_fast {
@@ -3316,17 +3358,17 @@ fn run_drag_drop_inner(
                         .expect("checked")
                         .stats
                         .clone();
-                    print_batch_result(&command, &stats, false);
+                    print_batch_result(Some(ResultMedia::Img), &stats, false);
                     summary.img = stats;
                     first_error = Some(err);
                 }
                 Err(err) if err.is::<WorkerAdmissionStopped>() => return Err(err),
                 Err(err) if drag_drop_error_should_abort(error_mode, &err) => {
-                    print_batch_launch_error(&command, false);
+                    print_batch_launch_error(Some(ResultMedia::Img), false);
                     return Err(err);
                 }
                 Err(err) => {
-                    print_batch_launch_error(&command, false);
+                    print_batch_launch_error(Some(ResultMedia::Img), false);
                     first_error = Some(err);
                 }
             }
@@ -3372,13 +3414,14 @@ fn run_drag_drop_inner(
                 foundation::batch::fast_img_scope::FastImgInputScope::observe_selected_file(
                     target,
                 )?;
+            let media = ResultMedia::checkpoint(&args.mode);
             match run_fast_img_task(args, &root, session.expect("session"), None) {
                 Ok(FastImgTaskOutcome {
                     stats,
                     output,
                     retry_request,
                 }) => {
-                    summary.img = stats.clone();
+                    media.record(&mut summary, &stats);
                     let mut failed_sources_verified = None;
                     let mut retained_only_verified = false;
                     let mut quarantine_blocked = None;
@@ -3398,7 +3441,7 @@ fn run_drag_drop_inner(
                             )? {
                                 // The worker either referenced a completed attempt or freshly
                                 // reverified and finalized it. Neither creates new media work.
-                                println!("{}", batch_result_line("img", &stats));
+                                println!("{}", batch_result_line(media.key(), &stats));
                                 session.expect("session").finish_log(&summary, None)?;
                                 return Ok(());
                             }
@@ -3516,7 +3559,7 @@ fn run_drag_drop_inner(
                                 )
                             })
                     };
-                    println!("{}", batch_result_line("img", &summary.img));
+                    println!("{}", batch_result_line(media.key(), &stats));
                     match verified {
                         Err(error) => first_error = Some(error),
                         Ok(()) if only_worker_exit && retained_only_verified => {
@@ -3542,11 +3585,12 @@ fn run_drag_drop_inner(
                     }
                 }
                 Err(err) if err.downcast_ref::<CollectedChildError>().is_some() => {
-                    summary.img = err
-                        .downcast_ref::<CollectedChildError>()
-                        .expect("checked")
-                        .stats
-                        .clone();
+                    media.record(
+                        &mut summary,
+                        &err.downcast_ref::<CollectedChildError>()
+                            .expect("checked")
+                            .stats,
+                    );
                     first_error = Some(err);
                 }
                 Err(err) if drag_drop_error_should_abort(error_mode, &err) => return Err(err),
@@ -3796,594 +3840,9 @@ fn finalize_handoff_preservation(
         )?;
     }
 
-    let choice = read_choice("Preserve handoff gaps? (y/N): ")?;
-    let accepted = matches!(choice.to_lowercase().as_str(), "y" | "yes");
-    if !accepted {
-        session.append_line(session.session_audit(), "HANDOFF_PRESERVE_DECLINED")?;
-        println!("   Skipped handoff preserve.");
-        return Ok(());
-    }
-
-    let _transaction = foundation::batch_control::begin_transaction()?;
-    let mut audit_cb = |line: &str| {
-        let _ = session.append_line(session.session_audit(), line);
-    };
-    let preserved = preserve_handoff_gaps(
-        source_root,
-        optimized_root,
-        &routed,
-        Some(&candidates),
-        HANDOFF_PRESERVE_PHASE_POST_IMG_VID,
-        Some(&mut audit_cb),
-    )?;
-    println!(
-        "   {} Preserved {} handoff file(s)",
-        pick_symbol("✓", "[OK]"),
-        preserved.len()
-    );
+    // The GUI retains unresolved handoff sources until a user selects the matching media operation.
+    session.append_line(session.session_audit(), "HANDOFF_PRESERVE_SOURCE_RETAINED")?;
     Ok(())
-}
-
-fn read_choice(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    io::stdout().flush().context("flush stdout")?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line).context("read stdin")?;
-    Ok(line.trim().to_string())
-}
-
-fn prompt_for_input() -> Result<Option<PathBuf>> {
-    let cyan = if colors_enabled() { "\x1b[0;36m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    println!(
-        "\n{cyan}Please drag and drop a folder or file into this terminal window and press \
-         Enter.{reset}"
-    );
-    drain_stdin();
-    let path = read_choice(&format!("{cyan} > {reset}"))?;
-    if path.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(validate_drag_drop_path(&path)?))
-}
-
-fn wait_enter() {
-    let cyan = if colors_enabled() { "\x1b[0;36m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    let _ = read_choice(&format!("\n{cyan}Press Enter to return to menu...{reset}"));
-}
-
-fn execute_menu_quick_pick(
-    choice: usize,
-    session: &AppSession,
-    dir_lock: &mut Option<DirLock>,
-    target: &Path,
-    strategy: &str,
-    settings: &Args,
-) -> Result<()> {
-    let (cat, sub) = match choice {
-        1 => (0, 0),
-        2 => (0, 1),
-        3 => (0, 2),
-        4 => (1, 0),
-        5 => (1, 1),
-        6 => (1, 2),
-        7 => (2, 0),
-        8 => (2, 1),
-        9 => (2, 2),
-        _ => return Ok(()),
-    };
-    let _ = execute_menu_selection(
-        cat,
-        sub,
-        sub,
-        sub,
-        session,
-        dir_lock,
-        target,
-        ProcessingFilter::Both,
-        strategy,
-        settings,
-    )?;
-    Ok(())
-}
-
-fn execute_menu_selection(
-    selected: usize,
-    opt_sub: usize,
-    workspace_sub: usize,
-    maint_sub: usize,
-    session: &AppSession,
-    dir_lock: &mut Option<DirLock>,
-    target: &Path,
-    filter: ProcessingFilter,
-    strategy: &str,
-    settings: &Args,
-) -> Result<bool> {
-    anyhow::ensure!(
-        selected == 0 || settings.cache.is_empty(),
-        "cache policy settings require media processing mode"
-    );
-    let root = resolve_runtime_root()?;
-    match selected {
-        0 => {
-            let fastmode_count = if matches!(
-                filter,
-                ProcessingFilter::ImagesOnly | ProcessingFilter::VideosOnly
-            ) {
-                3
-            } else {
-                2
-            };
-            let actual = map_mode_sub_state(opt_sub, fastmode_count, filter);
-            if actual == 0 {
-                let output = adjacent_output_for_target(target);
-                create_directory_structure(target, &output, Some(session.session_audit()))?;
-                println!("\n{} ADJACENT MODE SELECTED", pick_symbol("✅", "[OK]"));
-                println!("   Output: {}", output.display());
-                let args = build_run_args(
-                    target,
-                    LaunchMode::Auto,
-                    Some(output),
-                    false,
-                    true,
-                    false,
-                    filter,
-                    None,
-                    settings,
-                );
-                run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-            } else if actual == 1 {
-                if !confirm_in_place()? {
-                    return Ok(false);
-                }
-                *dir_lock = Some(acquire_global_lock(target)?);
-                let args = build_run_args(
-                    target,
-                    LaunchMode::Auto,
-                    None,
-                    true,
-                    false,
-                    false,
-                    filter,
-                    None,
-                    settings,
-                );
-                run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-            } else if matches!(filter, ProcessingFilter::VideosOnly) {
-                let args = build_run_args(
-                    target,
-                    LaunchMode::FastVid,
-                    None,
-                    false,
-                    false,
-                    dev::infra::drag_drop::choose_gif_photos_import(strategy)?,
-                    filter,
-                    Some(strategy.to_owned()),
-                    settings,
-                );
-                run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-            } else {
-                let action = dev::infra::drag_drop::choose_fast_img_action(strategy)?;
-                let (mode, shortest) = match action {
-                    FastImgAction::RestoreJpeg => (LaunchMode::RestoreJpeg, false),
-                    FastImgAction::Normal => (LaunchMode::FastImg, false),
-                    FastImgAction::ShortestPath => (LaunchMode::FastImg, true),
-                };
-                let output = if matches!(action, FastImgAction::RestoreJpeg) {
-                    resolve_restore_jpeg_launch_output(target, None)?.0
-                } else {
-                    None
-                };
-                let args = build_run_args(
-                    target,
-                    mode,
-                    output,
-                    false,
-                    true,
-                    shortest,
-                    filter,
-                    Some(strategy.to_string()),
-                    settings,
-                );
-                validate_launcher_photos_working_copy_location(&args)?;
-                run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-            }
-        }
-        1 => {
-            let mode = match workspace_sub {
-                1 => LaunchMode::MergeXmp,
-                2 => LaunchMode::IcloudImport,
-                _ => LaunchMode::Collect,
-            };
-            let collecting_recovery_originals = mode == LaunchMode::Collect;
-            let mut args = build_run_args(
-                target,
-                mode,
-                None,
-                false,
-                false,
-                false,
-                ProcessingFilter::Both,
-                None,
-                settings,
-            );
-            if collecting_recovery_originals {
-                let Some(backup) = prompt_for_input()? else {
-                    return Ok(false);
-                };
-                args.backup = Some(backup);
-            }
-            run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-        }
-        _ => match maint_sub {
-            0 => {
-                let args = build_run_args(
-                    target,
-                    LaunchMode::Diagnostic,
-                    None,
-                    false,
-                    false,
-                    false,
-                    ProcessingFilter::Both,
-                    None,
-                    settings,
-                );
-                run_drag_drop(&args, Some(session), dir_lock.as_ref())?;
-            }
-            1 => {
-                let bin = cli_binary(&root, "cache_cleaner");
-                let status = Command::new(&bin).status()?;
-                if !status.success() {
-                    eprintln!("{}Cache cleaner failed.", pick_symbol("❌", "[ERROR]"));
-                }
-            }
-            _ => {
-                let bin = cli_binary(&root, "database_manager");
-                let status = Command::new(&bin).status()?;
-                if !status.success() {
-                    eprintln!("{}Database manager failed.", pick_symbol("❌", "[ERROR]"));
-                }
-            }
-        },
-    }
-    Ok(true)
-}
-
-const fn map_mode_sub_state(sub: usize, fastmode_count: usize, filter: ProcessingFilter) -> usize {
-    let _ = fastmode_count;
-    if matches!(
-        filter,
-        ProcessingFilter::ImagesOnly | ProcessingFilter::VideosOnly
-    ) {
-        match sub {
-            0 => 2,
-            2 => 0,
-            other => other,
-        }
-    } else {
-        sub
-    }
-}
-
-fn build_run_args(
-    target: &Path,
-    mode: LaunchMode,
-    output: Option<PathBuf>,
-    in_place: bool,
-    archive: bool,
-    shortest_path: bool,
-    filter: ProcessingFilter,
-    strategy: Option<String>,
-    settings: &Args,
-) -> Args {
-    let external_tool_snapshot = if mode_uses_external_tool_snapshot(&mode) {
-        settings.external_tool_snapshot
-    } else {
-        None
-    };
-    let ultimate = DRAG_DROP_CHILD_ULTIMATE && mode_supports_ultimate(&mode);
-    Args {
-        inputs: vec![target.to_path_buf()],
-        mode,
-        output,
-        backup: None,
-        archive,
-        shortest_path,
-        retry: false,
-        retry_failed: false,
-        retry_failed_parent: None,
-        recover_photos_cleanup: false,
-        force: false,
-        dry_run: false,
-        plan_json: false,
-        migrate_fast_img_state: false,
-        plain: false,
-        base_dir: None,
-        in_place,
-        resume: false,
-        no_resume: false,
-        ultimate,
-        verbose: DRAG_DROP_CHILD_VERBOSE,
-        watch: false,
-        images_only: matches!(filter, ProcessingFilter::ImagesOnly),
-        videos_only: matches!(filter, ProcessingFilter::VideosOnly),
-        strategy,
-        photos_album_id: None,
-        photos_folder_id: None,
-        img_config: None,
-        vid_config: None,
-        img_tools: Vec::new(),
-        vid_tools: Vec::new(),
-        performance: Default::default(),
-        cache: settings.cache.clone(),
-        external_tool_snapshot,
-        img_fallback_policy: None,
-        img_tool_policy: None,
-        img_jpeg_effort: None,
-        img_jpeg_effort_search: None,
-        img_jxl_distance: None,
-        img_jxl_effort: None,
-        img_jxl_effort_search: None,
-        img_quality_search: None,
-        img_avif_speed: None,
-        img_quality_heuristic: None,
-        img_allow_database: None,
-        img_allow_size_tolerance: None,
-        img_size_tolerance_bytes: None,
-        photos: Default::default(),
-        img_error_mode: None,
-        vid_error_mode: None,
-        vid_codec: None,
-        vid_force_ms_ssim_long: None,
-    }
-}
-
-fn interactive_menu(args: &Args, session: &mut AppSession) -> Result<()> {
-    let bold = if colors_enabled() { "\x1b[1m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    let filter = processing_filter(args);
-
-    let target = if args.inputs.is_empty() {
-        let Some(path) = prompt_for_input()? else {
-            return Ok(());
-        };
-        safety_check(&path)?;
-        session.set_project_label(&path);
-        path
-    } else {
-        args.inputs[0].clone()
-    };
-
-    let snapshot = probe_system_snapshot(&target);
-    print_runtime_panel(&RuntimeDashboard {
-        target_path: target.display().to_string(),
-        mode_label: "Interactive".to_string(),
-        target_type: target_type_label(args).to_string(),
-        output_path: None,
-        ultimate: args.ultimate,
-        watch: args.watch,
-        cpu_percent: snapshot.cpu_percent,
-        memory_percent: snapshot.memory_percent,
-        disk_free_gb: snapshot
-            .disk_free_bytes
-            .map(|bytes| foundation::numeric_cast::u64_to_f64(bytes) / (1024.0 * 1024.0 * 1024.0)),
-    });
-
-    let mut dir_lock = None;
-    let mut selected = 0usize;
-    let mut opt_sub = 0usize;
-    let mut workspace_sub = 0usize;
-    let mut maint_sub = 0usize;
-    let mut strategy = if filter == ProcessingFilter::VideosOnly {
-        "gif"
-    } else {
-        "jxl"
-    }
-    .to_string();
-    let fastmode_count = if matches!(
-        filter,
-        ProcessingFilter::ImagesOnly | ProcessingFilter::VideosOnly
-    ) {
-        3
-    } else {
-        2
-    };
-
-    loop {
-        clear_screen();
-        draw_banner(env!("CARGO_PKG_VERSION"));
-        println!("{bold}Select Operation Mode:{reset}\n");
-        println!("   Target: {}\n", target.display());
-
-        let (opt_title, opt_desc) = optimization_menu_labels(opt_sub, filter, &strategy);
-        print_menu_row(selected == 0, &opt_title, opt_desc);
-
-        let ws = [
-            (
-                "Tool: Collect Recovery Originals [Tab to Switch]",
-                "Copy only audited originals from an exact backup; never move source media.",
-            ),
-            (
-                "Tool: Merge XMP Attachments [Tab to Switch]",
-                "Merge XMP safely; JXL freezes JBRD boxes and appends a verified overlay.",
-            ),
-            (
-                "Tool: iCloud Photo Import [Tab to Switch]",
-                "Import processed assets into iCloud (osxphotos).",
-            ),
-        ];
-        print_menu_row(selected == 1, ws[workspace_sub].0, ws[workspace_sub].1);
-
-        let mt = [
-            (
-                "Tool: Diagnostic Analysis [Tab to Switch]",
-                "Analyze logs and verify output integrity.",
-            ),
-            (
-                "Tool: Cleanup Cache & Logs [Tab to Switch]",
-                "Clear analysis cache, session logs, and task progress.",
-            ),
-            (
-                "Tool: Database Manager [Tab to Switch]",
-                "Clean, train, backup and manage database.",
-            ),
-        ];
-        print_menu_row(selected == 2, mt[maint_sub].0, mt[maint_sub].1);
-
-        print_menu_hint();
-
-        // Show strategy hint when Fast Mode is selected
-        if selected == 0
-            && matches!(
-                filter,
-                ProcessingFilter::ImagesOnly | ProcessingFilter::VideosOnly
-            )
-            && map_mode_sub_state(opt_sub, fastmode_count, filter) == 2
-        {
-            let cyan = if colors_enabled() { "\x1b[36m" } else { "" };
-            let dim = if colors_enabled() { "\x1b[2m" } else { "" };
-            println!(
-                "\n   {cyan}Current Strategy: {}{reset}",
-                if strategy == "hevc-mov" {
-                    "HEVC MOV"
-                } else if strategy == "gif" {
-                    "GIF (Default)"
-                } else if strategy == "avif" {
-                    "AVIF (Meme Mode/表情包模式)"
-                } else {
-                    "JXL (Default)"
-                }
-            );
-            println!("   {dim}Press 'S' or Space to switch strategy{reset}\n");
-        }
-
-        let key = read_nav_key()?;
-        match key {
-            NavKey::Up | NavKey::Left => {
-                let menu_item_count = 3;
-                selected = (selected + menu_item_count - 1) % menu_item_count;
-            }
-            NavKey::Down | NavKey::Right => {
-                selected = (selected + 1) % 3;
-            }
-            NavKey::Tab => match selected {
-                0 => opt_sub = (opt_sub + 1) % fastmode_count,
-                1 => workspace_sub = (workspace_sub + 1) % 3,
-                _ => maint_sub = (maint_sub + 1) % 3,
-            },
-            NavKey::Char('s') | NavKey::Char('S') | NavKey::Char(' ') => {
-                // Toggle strategy when Fast Mode is selected
-                if selected == 0
-                    && matches!(
-                        filter,
-                        ProcessingFilter::ImagesOnly | ProcessingFilter::VideosOnly
-                    )
-                    && map_mode_sub_state(opt_sub, fastmode_count, filter) == 2
-                {
-                    strategy = if strategy == "gif" {
-                        "hevc-mov".to_string()
-                    } else if strategy == "hevc-mov" {
-                        "gif".to_string()
-                    } else if strategy == "jxl" {
-                        "avif".to_string()
-                    } else {
-                        "jxl".to_string()
-                    };
-                }
-            }
-            NavKey::Quit | NavKey::Char('0') => return Ok(()),
-            NavKey::Char(c @ '1'..='9') => {
-                let n = match c.to_digit(10) {
-                    Some(v) => v as usize,
-                    None => 0,
-                };
-                execute_menu_quick_pick(n, session, &mut dir_lock, &target, &strategy, args)?;
-                wait_enter();
-            }
-            NavKey::Enter => {
-                let _ = execute_menu_selection(
-                    selected,
-                    opt_sub,
-                    workspace_sub,
-                    maint_sub,
-                    session,
-                    &mut dir_lock,
-                    &target,
-                    filter,
-                    &strategy,
-                    args,
-                )?;
-                wait_enter();
-            }
-            NavKey::Unknown | NavKey::Char(_) => {}
-        }
-    }
-}
-
-fn optimization_menu_labels(
-    sub: usize,
-    filter: ProcessingFilter,
-    strategy: &str,
-) -> (String, &'static str) {
-    match filter {
-        ProcessingFilter::VideosOnly => match sub {
-            0 => (
-                format!(
-                    "Mode: Fast Video · {} Originals [Tab to Switch]",
-                    if strategy == "hevc-mov" {
-                        "HEVC MOV"
-                    } else {
-                        "GIF"
-                    }
-                ),
-                "Verify originals in place, or choose to import them into Photos.",
-            ),
-            1 => (
-                "Mode: In-Place Optimization [Tab to Switch]".to_string(),
-                "Replaces original files. Saves disk space.",
-            ),
-            _ => (
-                "Mode: Output to Adjacent Folder [Tab to Switch]".to_string(),
-                "Safe mode. Keeps originals untouched.",
-            ),
-        },
-        ProcessingFilter::ImagesOnly => match sub {
-            0 => (
-                format!(
-                    "Mode: Fast Image Mode ({}) [Tab to Switch]",
-                    if strategy == "avif" {
-                        "AVIF/Meme"
-                    } else {
-                        "JXL"
-                    }
-                ),
-                if strategy == "avif" {
-                    "AVIF quality exploration for Meme Mode."
-                } else {
-                    "Reversible JPEG and lossless stills to JXL, or restore an original JPEG."
-                },
-            ),
-            1 => (
-                "Mode: In-Place Optimization [Tab to Switch]".to_string(),
-                "Replaces original files. Saves disk space.",
-            ),
-            _ => (
-                "Mode: Output to Adjacent Folder [Tab to Switch]".to_string(),
-                "Safe mode. Keeps originals untouched.",
-            ),
-        },
-        ProcessingFilter::Both => match sub {
-            0 => (
-                "Mode: Output to Adjacent Folder [Tab to Switch]".to_string(),
-                "Safe mode. Keeps originals untouched.",
-            ),
-            _ => (
-                "Mode: In-Place Optimization [Tab to Switch]".to_string(),
-                "Replaces original files. Saves disk space.",
-            ),
-        },
-    }
 }
 
 const fn apply_mode_overrides(mut args: Args) -> Args {
@@ -4601,7 +4060,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     input.to_str().context("Fast IMG input path is not UTF-8")?;
     let strategy = args.delivery_strategy().unwrap_or("jxl");
     anyhow::ensure!(
-        matches!(strategy, "jxl" | "avif" | "gif" | "hevc-mov"),
+        matches!(strategy, "jxl" | "avif" | "gif" | "hevc-mov" | "apple-vid"),
         "unsupported Fast IMG strategy"
     );
     let metadata = match fs::symlink_metadata(input) {
@@ -4919,7 +4378,7 @@ fn migrate_fast_img_state(args: &Args) -> Result<serde_json::Value> {
     anyhow::ensure!(
         matches!(
             args.delivery_strategy().unwrap_or("jxl"),
-            "jxl" | "avif" | "gif" | "hevc-mov"
+            "jxl" | "avif" | "gif" | "hevc-mov" | "apple-vid"
         ),
         "unsupported Fast IMG strategy"
     );
@@ -4972,8 +4431,8 @@ fn start_leased_session<L>(
 }
 
 fn main() -> Result<std::process::ExitCode> {
-    use std::io::IsTerminal;
     let args = apply_mode_overrides(Args::parse());
+    foundation::entry_guard::require_gui_worker()?;
     if args.plan_json {
         #[cfg(unix)]
         isolate_preflight_process_group()?;
@@ -5017,7 +4476,6 @@ fn main() -> Result<std::process::ExitCode> {
             std::env::set_var("MODERN_FORMAT_DISABLE_STRICT_MEDIA_CONVERSION", "0");
         }
     }
-    resize_terminal_for_gui(35, 110);
     initialize_launcher_runtime(&args)?;
     install_signal_handlers()?;
     // Registration and final archival both write history, including in a dry run.
@@ -5031,33 +4489,28 @@ fn main() -> Result<std::process::ExitCode> {
     );
     let mut dir_lock = None;
 
-    // All entry paths share archival, including a failed interactive or watch run.
-    let mut run_result = if io::stdin().is_terminal() {
-        interactive_menu(&args, &mut session)
-    } else {
-        (|| {
-            if args.inputs.is_empty() {
-                return run_with_history(&args, Some(&session), || {
-                    bail!("at least one input path is required")
-                });
-            }
-            let setup_result: Result<()> = (|| {
-                session.set_project_label(&args.inputs[0]);
-                if args.in_place && !matches!(args.mode, LaunchMode::FastImg) {
-                    dir_lock = Some(acquire_global_lock(args.inputs.first().expect("input"))?);
-                }
-                Ok(())
-            })();
-            if let Err(error) = setup_result {
-                return run_with_history(&args, Some(&session), || Err(error));
-            }
-            run_drag_drop(&args, Some(&session), dir_lock.as_ref())?;
-            if args.watch {
-                run_watch_loop(&args, &session)?;
+    let mut run_result = (|| {
+        if args.inputs.is_empty() {
+            return run_with_history(&args, Some(&session), || {
+                bail!("at least one input path is required")
+            });
+        }
+        let setup_result: Result<()> = (|| {
+            session.set_project_label(&args.inputs[0]);
+            if args.in_place && !matches!(args.mode, LaunchMode::FastImg) {
+                dir_lock = Some(acquire_global_lock(args.inputs.first().expect("input"))?);
             }
             Ok(())
-        })()
-    };
+        })();
+        if let Err(error) = setup_result {
+            return run_with_history(&args, Some(&session), || Err(error));
+        }
+        run_drag_drop(&args, Some(&session), dir_lock.as_ref())?;
+        if args.watch {
+            run_watch_loop(&args, &session)?;
+        }
+        Ok(())
+    })();
 
     match session.archive() {
         Ok(Some(bundle)) => {
@@ -5110,7 +4563,6 @@ fn report_drag_drop_failure(result: &Result<()>) {
                 "[PARTIAL DELIVERY] {} file(s) delivered; {} file(s) failed. See the individual failure records and source cleanup receipts.",
                 outcome.delivered, outcome.failed
             );
-            pause_before_gui_exit();
             return;
         }
         if let Some(blocked) = PhotosQuarantineBlocked::from_error(err) {
@@ -5119,7 +4571,6 @@ fn report_drag_drop_failure(result: &Result<()>) {
                 serde_json::json!({"schema_version": 1, "quarantined": blocked.count})
             );
             println!("[WARN] {blocked}");
-            pause_before_gui_exit();
             return;
         }
         if let Some(failed) = completed_failures {
@@ -5131,7 +4582,6 @@ fn report_drag_drop_failure(result: &Result<()>) {
             eprintln!("{err:#}");
         }
         print_pipeline_failure_panel(completed_failures);
-        pause_before_gui_exit();
     }
 }
 
@@ -5480,7 +4930,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_vid_plans_original_gif_delivery_in_private_state() -> Result<()> {
+    fn fast_vid_defaults_to_unified_archive_in_private_state() -> Result<()> {
         if isolated_state_test() {
             return Ok(());
         }
@@ -5500,14 +4950,19 @@ mod tests {
             ])?;
             args.inputs.push(selection.to_path_buf());
             let plan = inspect_fast_img_retry_plan(&args)?;
-            assert_eq!(plan["strategy"], "gif");
+            assert_eq!(plan["strategy"], "apple-vid");
             assert_eq!(plan["photos"], true);
             assert_eq!(plan["decision"], "fresh");
             let (command, output) = fast_img_launch_command(&args, Path::new("/repo"), selection)?;
             assert_eq!(plan["proposed_output"].as_str(), output.to_str());
             assert!(!output.starts_with(input.path()));
             assert_eq!(command.args.first().map(String::as_str), Some("fast-img"));
-            assert!(command.args.windows(2).any(|p| p == ["--strategy", "gif"]));
+            assert!(
+                command
+                    .args
+                    .windows(2)
+                    .any(|p| p == ["--strategy", "apple-vid"])
+            );
             assert!(command.args.iter().any(|arg| arg == "--shortest-path"));
             assert!(command.args.iter().any(|arg| arg == "--no-resume"));
             assert!(!output.exists());
@@ -5526,7 +4981,7 @@ mod tests {
                 [
                     "fast-img",
                     "--strategy",
-                    "gif",
+                    "apple-vid",
                     "--recursive",
                     "--",
                     selection.to_str().unwrap()
@@ -5535,6 +4990,56 @@ mod tests {
             assert!(inspect_fast_img_retry_plan(&args).is_err());
         }
         assert!(source.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_vid_counts_and_phase_use_the_media_type_while_auditing_the_shared_worker() -> Result<()>
+    {
+        let input = tempfile::tempdir()?;
+        for (mode, strategy, photos, expected) in [
+            ("fast-vid", "distribution-vid", false, ResultMedia::Vid),
+            ("fast-vid", "apple-vid", true, ResultMedia::Vid),
+            ("fast-img", "jxl", false, ResultMedia::Img),
+        ] {
+            let mut args = Args::try_parse_from(["pemia", "--mode", mode, "--strategy", strategy])?;
+            args.inputs.push(input.path().to_owned());
+            args.shortest_path = photos;
+            let commands = plan_cli_invocations(&args, Path::new("/repo"), None)?;
+            let command = commands.first().context("expected a worker")?;
+            assert_eq!(command.pipeline_label(), "IMG");
+            let media = ResultMedia::for_command(&args.mode, command).context("expected media")?;
+            assert_eq!(media, expected);
+            let mut summary = PipelineSummary::default();
+            let stats = ProcessorStats {
+                succeeded: 1,
+                reported: [true; 4],
+                unprocessed: Some(0),
+                ..ProcessorStats::default()
+            };
+            media.record(&mut summary, &stats);
+            summary.fast_img_session_source_bytes = Some(100);
+            summary.fast_img_session_output_bytes = Some(65);
+            summary.fast_img_session_converted = Some(1);
+            let summary = dev::app::session::history_summary_payload(&summary);
+            let result = batch_result_line(media.key(), &stats);
+            let result: serde_json::Value =
+                serde_json::from_str(result.strip_prefix("MFB_BATCH_RESULT=").unwrap())?;
+            let (opposite, phase, size_scope) = if expected == ResultMedia::Vid {
+                ("img", "Processing Videos (img)", "converted_this_run")
+            } else {
+                (
+                    "vid",
+                    "Processing Images (img)",
+                    "fast_img_converted_this_run",
+                )
+            };
+            assert_eq!(result["media"], expected.key());
+            assert_eq!(command_phase_label(&command.program, Some(media)), phase);
+            assert_eq!(summary[expected.key()]["succeeded"], 1);
+            assert_eq!(summary[opposite]["active"], false);
+            assert_eq!(summary["size"]["scope"], size_scope);
+        }
         Ok(())
     }
 
@@ -8389,21 +7894,6 @@ mod tests {
         let mut args = Args::try_parse_from(["mfb", "--cache-ttl-seconds", "60"]).unwrap();
         args.mode = LaunchMode::RestoreJpeg;
         assert!(validate_media_options(&args).is_err());
-        let interactive = build_run_args(
-            Path::new("input"),
-            LaunchMode::Auto,
-            None,
-            false,
-            false,
-            false,
-            ProcessingFilter::Both,
-            None,
-            &args,
-        );
-        assert_eq!(
-            interactive.cache.cli_arguments(),
-            ["--cache-ttl-seconds", "60"]
-        );
         let default = Args::try_parse_from(["mfb"]).unwrap();
         for bin in ["img", "vid"] {
             let command =
@@ -8451,11 +7941,11 @@ mod tests {
     #[test]
     fn batch_results_preserve_unknown_and_failure_semantics() {
         assert_eq!(
-            command_phase_label(Path::new("/bin/img")),
+            command_phase_label(Path::new("/bin/img"), Some(ResultMedia::Img)),
             "Processing Images (img)"
         );
         assert_eq!(
-            command_phase_label(Path::new("/bin/vid")),
+            command_phase_label(Path::new("/bin/vid"), Some(ResultMedia::Vid)),
             "Processing Videos (vid)"
         );
         let stats = ProcessorStats {
@@ -8782,11 +8272,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn cli_binary_uses_packaged_binary_inside_macos_app_bundle() {
-        let resources = Path::new("/Applications/Modern Format Boost.app/Contents/Resources");
+        let resources = Path::new("/Applications/Pemia.app/Contents/Resources");
         assert!(is_app_bundle_resource_root(resources));
         assert_eq!(
             cli_binary(resources, "img"),
-            PathBuf::from("/Applications/Modern Format Boost.app/Contents/Resources/img")
+            PathBuf::from("/Applications/Pemia.app/Contents/Resources/img")
         );
     }
 
@@ -9962,6 +9452,7 @@ mod tests {
                         retry_request: None,
                     });
                 finish_fast_img_retry_before_scan(
+                    ResultMedia::checkpoint(&args.mode),
                     &session,
                     FastImgRetryBeforeScan::RecoverChild,
                     Some(cursor),

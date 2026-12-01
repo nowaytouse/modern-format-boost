@@ -37,7 +37,7 @@
     "mode": "adaptive"
   },
   "tools": {
-    "policy": "fallback",
+    "policy": "single",
     "paths": {}
   }
 }

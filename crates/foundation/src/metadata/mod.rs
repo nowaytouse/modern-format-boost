@@ -39,6 +39,14 @@ pub use delivery_policy::{
 };
 pub use exif::preserve_internal;
 
+// JXL has no PNG text chunks. Use writable XMP properties for equivalent data.
+const PNG_TO_XMP: &[(&str, &str)] = &[
+    ("PNG:CreationTime", "XMP-xmp:CreateDate"),
+    ("PNG:Software", "XMP-xmp:CreatorTool"),
+    ("PNG:Title", "XMP-dc:Title"),
+    ("PNG:Source", "XMP-dc:Source"),
+];
+
 pub(crate) const MICROSOFT_PHOTO_URI_WARNING: &str =
     "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto";
 

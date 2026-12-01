@@ -89,8 +89,8 @@ backend's exact relative-path or UUID identity rule.
 cargo test -p foundation configure_terminal_ux symbols_pick report --lib
 cargo test -p dev --test test_real_silent_fallbacks ui_ -- --test-threads=1
 cargo run --locked --release -p dev --bin smart_build -- --gui
-'target/release/bundle/macos/Modern Format Boost.app/Contents/MacOS/Modern Format Boost' --self-test
-otool -L 'target/release/bundle/macos/Modern Format Boost.app/Contents/MacOS/Modern Format Boost'
+'target/release/bundle/macos/Pemia.app/Contents/MacOS/Modern Format Boost' --self-test
+otool -L 'target/release/bundle/macos/Pemia.app/Contents/MacOS/Modern Format Boost'
 ```
 
 **Contract 100% (UI layer)** = all commands pass and every row in the compliance matrix has a passing test.

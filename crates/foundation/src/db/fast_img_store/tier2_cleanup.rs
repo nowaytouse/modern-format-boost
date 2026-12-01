@@ -72,7 +72,9 @@ fn asset_digest(marker: &WorkingCopyMarker, asset: &LibraryAssetRecord) -> Resul
     // attribute digest only when the receipt actually carries new evidence.
     let bytes = match &asset.gif_source_quarantine_blake3 {
         Some(digest) => canonical_bytes(&(
-            if marker.strategy == "hevc-mov" {
+            if marker.strategy == "apple-vid" {
+                "apple-vid-source-quarantine-v1"
+            } else if marker.strategy == "hevc-mov" {
                 "hevc-mov-source-quarantine-v1"
             } else {
                 "gif-source-quarantine-v1"
@@ -704,7 +706,7 @@ impl<'a> Tier2CleanupJournal<'a> {
     }
 }
 
-fn to_img_error(error: anyhow::Error) -> ImgQualityError {
+fn to_img_error(error: &anyhow::Error) -> ImgQualityError {
     ImgQualityError::AnalysisError(format!("{error:#}"))
 }
 
@@ -747,7 +749,7 @@ impl Tier2CleanupObserver for Tier2CleanupJournal<'_> {
                 SourceUnlinkEvent::Removed => self.record_unlink(source, &rel, entry_kind, hash)?,
             }
             Ok(())
-        })().map_err(to_img_error)
+        })().map_err(|error| to_img_error(&error))
     }
 
     fn observed_absent(
@@ -766,7 +768,7 @@ impl Tier2CleanupObserver for Tier2CleanupJournal<'_> {
             )?;
             inspect_absence(&self.marker.src_dir, &asset.rel_path, saved)
         })()
-        .map_err(to_img_error)
+        .map_err(|error| to_img_error(&error))
     }
 }
 

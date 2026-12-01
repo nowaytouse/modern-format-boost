@@ -179,11 +179,9 @@ impl DirectoryView {
                 if let Some(key) = super::xmp_candidate_key(&path) {
                     candidates.entry(key).or_default().push(path);
                 }
-            } else if include_aae {
-                if let Some(key) = super::aae_candidate_key(&path) {
-                    names.insert(entry.file_name());
-                    aae_candidates.entry(key).or_default().push(path);
-                }
+            } else if include_aae && let Some(key) = super::aae_candidate_key(&path) {
+                names.insert(entry.file_name());
+                aae_candidates.entry(key).or_default().push(path);
             }
         }
         let mut membership = blake3::Hasher::new();

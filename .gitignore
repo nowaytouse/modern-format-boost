@@ -91,9 +91,11 @@ photos_import_large_batch.rs
 *.eps
 !crates/gui/app-icon.png
 !crates/gui/src-macos/icon.svg
+!crates/gui/src-macos/icon-img.svg
+!crates/gui/src-macos/icon-vid.svg
 !crates/gui/src-tauri/icons/*.png
 !crates/gui/src-tauri/icons/*.ico
-!docs/assets/mfb-logo.png
+!docs/assets/pemia-logo.png
 
 # Video
 *.mp4
@@ -185,6 +187,9 @@ img_clippy.txt
 clippy_repetitions*.txt
 **/clippy_repetitions.txt
 check_errors.log
+
+# Local Pemia state
+.pemia/
 
 # Scratch / temporary training scripts and logs
 *.tmp

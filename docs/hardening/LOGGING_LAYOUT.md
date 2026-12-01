@@ -5,16 +5,18 @@
 Python SSOT: `crates/dev/scripts/mfb_log_paths.py`  
 Rust mirror: `foundation::logging::LogConfig::unified_log_dir()` and `progress_mode::set_default_run_log_file`.
 
+The native host selects GUI and file thresholds independently. The defaults are WARN and DEBUG. Audit receipts carry processing evidence even at a lower diagnostic verbosity. One structured event stays on one JSONL line, including across the 64 MiB rotation boundary. New installations use `~/.pemia`. Installations with existing journals use their recorded root to preserve resumability.
+
 ## Log root resolution
 
 | Priority | Source                        | Typical use                                       |
 | -------- | ----------------------------- | ------------------------------------------------- |
 | 1        | `MFB_LOG_DIR`                 | Session override, CI, manual                      |
 | 2        | `MFB_HOME_ROOT/logs`          | Tests, app bundle cache (`FROM_APP`)              |
-| 3        | `~/.modern_format_boost/logs` | Default for dev, drag-and-drop, training, img/vid |
+| 3        | `~/.pemia/logs` | Default for dev, drag-and-drop, training, img/vid |
 | 4        | System temp                   | Last resort when `$HOME` is unavailable (Rust)    |
 
-**Never** writes under `<repo>/logs` or `target/training_*`. If `MFB_LOG_DIR` (or an old shell export) still points at those paths, Python/Rust **coerce** to the persistent home log root and print a one-line stderr warning. If `MFB_HOME_ROOT` itself is mis-set to the workspace, Python/Rust reject `<repo>/logs` and fall back to `~/.modern_format_boost/logs` before using temp as a last resort.
+**Never** writes under `<repo>/logs` or `target/training_*`. If `MFB_LOG_DIR` (or an old shell export) still points at those paths, Python/Rust **coerce** to the persistent home log root and print a one-line stderr warning. If `MFB_HOME_ROOT` itself is mis-set to the workspace, Python/Rust reject `<repo>/logs` and fall back to `~/.pemia/logs` before using temp as a last resort.
 
 Every production script calling `guard_main()` runs `ensure_unified_log_dir()` (except under `PYTEST_CURRENT_TEST`). Subprocess env from `child_env_for_script()` always carries the coerced `MFB_LOG_DIR`.
 
@@ -55,7 +57,7 @@ Launcher (detached, `start_new_session`):
 
 ```bash
 MFB_INVOKER=direct python3 crates/dev/scripts/start_training_four.py
-# or ~/.modern_format_boost/bin/start_training_four.sh
+# or ~/.pemia/bin/start_training_four.sh
 ```
 
 On normal exit, `run_training.py` moves session files into `TrainingBundle_{stamp}/` under that lane (same policy as drag-and-drop `Bundle_*`: no giant merged log). `manifest.json` includes an `exit` block when `training_session_exit.json` was written.
@@ -63,8 +65,8 @@ On normal exit, `run_training.py` moves session files into `TrainingBundle_{stam
 If a lane dies with no `run_training_*.log` left, check **`training_session_audit.jsonl`** (heartbeats every 60s during scan) and **`training_session_exit.json`** (SIGTERM/SIGINT/atexit). **SIGKILL/OOM** leaves only the last heartbeat — no Python exit handler runs.
 
 ```bash
-tail -20 ~/.modern_format_boost/logs/loop_high/training_session_audit.jsonl
-cat ~/.modern_format_boost/logs/loop_high/training_session_exit.json
+tail -20 ~/.pemia/logs/loop_high/training_session_audit.jsonl
+cat ~/.pemia/logs/loop_high/training_session_exit.json
 ```
 
 Set `MFB_TRAINING_ARCHIVE_LOGS=0` to skip archival. Set `MFB_TRAINING_SESSION_STAMP` before launch so shell redirect and Rust replica audit share one stamp. Override heartbeat interval with `MFB_TRAINING_HEARTBEAT_SECS` (default 60).
@@ -108,9 +110,9 @@ Rust SSOT: `foundation::algorithm_runtime` (`loop_corpus_*`, `quality_corpus_*`,
 ## Verification
 
 ```bash
-# Default log root (~/.modern_format_boost/logs) or pass explicit paths:
+# Default log root (~/.pemia/logs) or pass explicit paths:
 python3 crates/dev/scripts/verify.py --verify /path/to/src /path/to/opt
-python3 crates/dev/scripts/verify.py ~/.modern_format_boost/logs/Bundle_*/ --verify src/ opt/
+python3 crates/dev/scripts/verify.py ~/.pemia/logs/Bundle_*/ --verify src/ opt/
 
 cargo run -p dev --bin verify_log_layout
 ```

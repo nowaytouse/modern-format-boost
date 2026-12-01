@@ -650,7 +650,7 @@ class TestFabricationGuards(unittest.TestCase):
 
         self.assertEqual(
             resolved,
-            Path(tmp_home) / ".modern_format_boost" / "logs",
+            Path(tmp_home) / ".pemia" / "logs",
         )
 
     def test_start_training_four_rejects_workspace_home_root_logs(self):
@@ -666,7 +666,7 @@ class TestFabricationGuards(unittest.TestCase):
 
         self.assertEqual(
             resolved,
-            Path(tmp_home) / ".modern_format_boost" / "logs",
+            Path(tmp_home) / ".pemia" / "logs",
         )
 
     def test_shell_wrapper_guard_ignores_codex_snapshot_wrapper(self):
@@ -732,7 +732,7 @@ class TestFabricationGuards(unittest.TestCase):
             self.assertTrue(
                 (
                     Path(tmp_home)
-                    / ".modern_format_boost"
+                    / ".pemia"
                     / "logs"
                     / "runtime_v1_verify_stack_20260607_183000.log"
                 ).is_file()

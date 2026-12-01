@@ -143,6 +143,21 @@ fn validate_command_strategy(command: &Commands) -> anyhow::Result<()> {
             "Fast VID originals do not take encoder options"
         );
     }
+    if let Commands::FastImg {
+        strategy,
+        shortest_path,
+        retry,
+        retry_failed,
+        delete_source,
+        ..
+    } = command
+        && strategy == "distribution-vid"
+    {
+        anyhow::ensure!(
+            !shortest_path && !retry && !retry_failed && !delete_source,
+            "Distribution VID delivers local copies and retains original files"
+        );
+    }
     if matches!(
         command,
         Commands::Run {
@@ -564,6 +579,9 @@ fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgTool
             strategy,
             ..
         } => {
+            if !shortest_path && matches!(strategy.as_str(), "apple-vid" | "distribution-vid") {
+                return Ok(None);
+            }
             let src = if *retry_failed {
                 fast_img_failed_retry_source_root(
                     input,
@@ -746,7 +764,10 @@ fn main_inner() -> anyhow::Result<()> {
     }
     let resolved = cli.policy.resolve(legacy_expert)?;
     if let Some(mut options) = FastImgRunOptions::for_command(&cli.command) {
-        if options.local_vid_original().is_some() {
+        if options
+            .local_vid_original()
+            .is_some_and(|original| original != FastVidOriginal::AppleVid)
+        {
             // This route only reads media. Skip delivery locks, tools, and persistent task state.
             resolved.emit_history_marker_if_session("img")?;
             foundation::infra::runtime_config::install(resolved.config)?;
@@ -2520,6 +2541,8 @@ mod conversion_result_adapter_tests {
     #[test]
     fn fast_lossless_pixel_delivery_rechecks_a_disguised_png_before_cleanup() -> anyhow::Result<()>
     {
+        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
+        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
         let _lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
             .expect("shared CLI environment");
@@ -2537,7 +2560,7 @@ mod conversion_result_adapter_tests {
                 .collect();
             encoder.write_header()?.write_image_data(&rgb)?;
         }
-        let plan = super::scan_fast_img_sources(vec![source.clone()], &root, "jxl")?;
+        let plan = super::scan_fast_img_sources(std::slice::from_ref(&source), &root, "jxl")?;
         assert_eq!(plan.source_files.as_slice(), std::slice::from_ref(&source));
         let job = super::FastImgTranscodeJob {
             source: source.clone(),
@@ -2560,8 +2583,6 @@ mod conversion_result_adapter_tests {
         );
         let exact = super::fast_img_verify_jxl_output(&source, &output)?;
 
-        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
-        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
         let mut marker = super::WorkingCopyMarker::new(root.clone(), working, 1);
         marker.encoded_count = 1;
         marker.blake3_log.insert(
@@ -2623,6 +2644,8 @@ mod conversion_result_adapter_tests {
     #[test]
     fn existing_reconstructible_jxl_delivers_smaller_verified_candidate_without_clobber()
     -> anyhow::Result<()> {
+        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
+        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
         let _env_lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
             .expect("shared CLI test environment lock");
@@ -2687,7 +2710,8 @@ mod conversion_result_adapter_tests {
             b"existing output must be retained"
         );
 
-        let inventory = super::scan_fast_img_sources(vec![input.clone()], root.as_path(), "jxl")?;
+        let inventory =
+            super::scan_fast_img_sources(std::slice::from_ref(&input), root.as_path(), "jxl")?;
         assert_eq!(
             inventory.source_files.as_slice(),
             std::slice::from_ref(&input)
@@ -2794,8 +2818,6 @@ mod conversion_result_adapter_tests {
         foundation::jxl_utils::verify_reconstructed_jpeg_bytes(&kept_output, &source)
             .map_err(anyhow::Error::msg)?;
 
-        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
-        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
         let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
         let mut marker = super::WorkingCopyMarker::new(kept_inputs.clone(), kept_outputs, 1);
         marker.encoded_count = 1;
@@ -4202,10 +4224,11 @@ fn fast_img_processing_contract(
         },
         "gif" => FastImgEncodingParameters::Gif,
         "hevc-mov" => FastImgEncodingParameters::HevcMov,
+        "apple-vid" => FastImgEncodingParameters::AppleVid,
         _ => anyhow::bail!("unsupported fast-img strategy for processing contract: {strategy}"),
     };
     let contract = FastImgProcessingContract {
-        schema: if matches!(strategy, "jxl" | "gif" | "hevc-mov") {
+        schema: if matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid") {
             2
         } else {
             1
@@ -5015,6 +5038,7 @@ fn fast_img_validate_processing_contract(
         FastImgEncodingParameters::Avif { .. } => "avif",
         FastImgEncodingParameters::Gif => "gif",
         FastImgEncodingParameters::HevcMov => "hevc-mov",
+        FastImgEncodingParameters::AppleVid => "apple-vid",
     };
     current
         .validate(current_strategy)
@@ -5523,7 +5547,7 @@ const fn fast_img_tier2_source_format(strategy: &str, format: FormatKind) -> boo
 
 #[cfg(test)]
 fn scan_fast_img_sources(
-    candidates: Vec<PathBuf>,
+    candidates: &[PathBuf],
     src_dir: &Path,
     strategy: &str,
 ) -> anyhow::Result<FastImgSourceInventory> {
@@ -6232,6 +6256,11 @@ fn run_fast_img_with_format_resolver(
     >,
 ) -> anyhow::Result<()> {
     foundation::batch_control::checkpoint()?;
+    if options.strategy == "distribution-vid"
+        || (options.strategy == "apple-vid" && !options.shortest_path.0)
+    {
+        return fast_vid_original::local_delivery(options);
+    }
     if let Some(original) = options.local_vid_original() {
         return fast_vid_original::verify_local(options, original);
     }
@@ -6263,6 +6292,7 @@ fn run_fast_img_with_format_resolver(
     let output_format_name = match strategy {
         "gif" => "GIF",
         "hevc-mov" => "HEVC MOV",
+        "apple-vid" => "GIF / HEVC MOV",
         "avif" => "AVIF",
         _ => "JXL",
     };
@@ -6510,6 +6540,20 @@ fn run_fast_img_with_format_resolver(
             .len()
             .saturating_sub(inventory.scan_failures.len());
     }
+    // Resume the immutable original-delivery plan. Animation imports carry independent
+    // source/library identity and are reconciled on a fresh selection, never added to a saved plan.
+    let animation_delivery =
+        if strategy == "apple-vid" && existing_marker.is_none() && failed_retry_context.is_none() {
+            fast_vid_original::archive_animations(
+                &src_dir,
+                &candidates,
+                &mut inventory.ignored,
+                None,
+                dry_run.0,
+            )?
+        } else {
+            fast_vid_original::ArchiveAnimations::default()
+        };
     inventory.ignored.emit_markers_from_environment()?;
     runtime_cli::check_tool_runtime_after_failure()?;
     if !dry_run.0
@@ -6631,6 +6675,9 @@ fn run_fast_img_with_format_resolver(
                     "All sources retained because {} original-format candidate(s) could not be admitted; no Photos import or cleanup was attempted",
                     modern_probe_failures.total
                 );
+                return Ok(());
+            }
+            if animation_delivery.total() > 0 {
                 return Ok(());
             }
             discovery_outcome = Some(fast_img_result::DiscoveryOutcome::NoEligibleSources);
@@ -6827,19 +6874,19 @@ fn run_fast_img_with_format_resolver(
                 write_marker_atomic(&marker)?;
             }
 
-            if resume_outputs != FastImgResumeOutputs::Verified {
+            if resume_outputs == FastImgResumeOutputs::Verified {
+                println!(
+                    "[RESUME  ] verified {} saved {output_format_name} output(s); continuing from {}",
+                    marker.blake3_log.len(),
+                    marker.stage.as_str()
+                );
+            } else {
                 fast_img_refresh_and_persist_marker_deliveries(
                     &mut marker,
                     &src_dir,
                     strategy,
                     refresh_jxl_metadata,
                 )?;
-            } else {
-                println!(
-                    "[RESUME  ] verified {} saved {output_format_name} output(s); continuing from {}",
-                    marker.blake3_log.len(),
-                    marker.stage.as_str()
-                );
             }
 
             if !encode_complete_or_later(&marker.stage) {
@@ -6943,6 +6990,7 @@ fn run_fast_img_with_format_resolver(
         &modern_lossy_candidates,
         &modern_probe_failures,
         ignored_count,
+        animation_delivery,
         discovery_outcome,
         execution,
     )
@@ -7039,6 +7087,11 @@ fn fast_img_delete_notice_message(
     src_dir: &Path,
     strategy: &str,
 ) -> String {
+    if strategy == "apple-vid" {
+        return format!(
+            "[NOTICE  ] VID will deliver {modern_lossy_count} verified GIF or HEVC MOV originals to Apple Photos. Source cleanup requires fresh Photos evidence."
+        );
+    }
     if strategy == "hevc-mov" {
         return format!(
             "[NOTICE  ] Fast VID will deliver {modern_lossy_count} HEVC MOV original(s) to Apple Photos without transcoding. Cleanup requires fresh verification of the original bytes."
@@ -7364,7 +7417,9 @@ enum AvifQualityExploreResult {
         selection: &'static str,
         search_scratch: Option<tempfile::TempDir>,
     },
-    /// The source cannot produce a verifiable AVIF at any permitted quality.
+    /// All verified attempts exceeded a size budget. The original stays eligible for retention.
+    SizeGoalUnmet,
+    /// A failed proof or encoder error left the search inconclusive.
     SourceUnavailable { reason: String },
 }
 
@@ -7763,12 +7818,28 @@ pub(crate) fn source_pure_media_size(path: &Path, format: FormatKind) -> anyhow:
 pub(crate) fn jxl_pure_bitstream_size(path: &Path) -> anyhow::Result<u64> {
     foundation::image::static_payload::jxl(path)
 }
-const fn avif_meme_candidate_fits_source(
-    candidate: &AvifMemeCandidate,
-    source_pure_media_size: u64,
-    policy: foundation::exploration_policy::SizePolicy,
-) -> bool {
-    policy.fits(candidate.pure_media_size, source_pure_media_size)
+#[derive(Clone, Copy)]
+struct AvifSourceSizes {
+    complete: u64,
+    payload: u64,
+}
+
+impl AvifSourceSizes {
+    fn measure(source: &Path, format: FormatKind) -> anyhow::Result<Self> {
+        Ok(Self {
+            complete: std::fs::metadata(source)?.len(),
+            payload: source_pure_media_size(source, format)?,
+        })
+    }
+
+    const fn fits(
+        self,
+        complete: u64,
+        payload: u64,
+        policy: foundation::exploration_policy::SizePolicy,
+    ) -> bool {
+        complete < self.complete && policy.fits(payload, self.payload)
+    }
 }
 
 type AvifMemeProbeOutcome = foundation::exploration_policy::ProbeOutcome<AvifMemeCandidate, String>;
@@ -7783,7 +7854,7 @@ fn probe_single_avif_quality(
     encoder_input: &Path,
     quality: u8,
     speed_domain: foundation::exploration_policy::AvifSpeedDomain,
-    source_pure_media_size: u64,
+    source_sizes: AvifSourceSizes,
     convert_options: &img::lossless_converter::ConvertOptions,
     metadata_retry: &mut img::lossless_converter::AvifencMetadataRetryState,
     reuse: Option<(&AvifProbeReuseContext, &mut Option<AvifProbeReuseProof>)>,
@@ -7851,7 +7922,11 @@ fn probe_single_avif_quality(
         convert_options.effective_allow_size_tolerance(),
         foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
     );
-    if avif_meme_candidate_fits_source(&candidate, source_pure_media_size, active_policy) {
+    if source_sizes.fits(
+        candidate.output_size,
+        candidate.pure_media_size,
+        active_policy,
+    ) {
         AvifMemeProbeOutcome::Fits(candidate)
     } else {
         AvifMemeProbeOutcome::Oversize(candidate)
@@ -7863,7 +7938,7 @@ fn probe_single_avif_quality(
 fn locate_avif_meme_quality(
     source: &Path,
     encoder_input: &Path,
-    source_pure_media_size: u64,
+    source_sizes: AvifSourceSizes,
     convert_options: &img::lossless_converter::ConvertOptions,
     metadata_retry: &mut img::lossless_converter::AvifencMetadataRetryState,
     reuse: Option<&AvifProbeReuseContext>,
@@ -7883,7 +7958,7 @@ fn locate_avif_meme_quality(
             encoder_input,
             quality,
             speed_domain,
-            source_pure_media_size,
+            source_sizes,
             convert_options,
             metadata_retry,
             reuse.map(|context| (context, &mut proof)),
@@ -7932,7 +8007,7 @@ fn explore_avif_meme_quality(
     metadata_retry: &mut img::lossless_converter::AvifencMetadataRetryState,
 ) -> AvifQualityExploreResult {
     const COARSE_STEP: u8 = 10;
-    let source_pure_media_size = match source_pure_media_size(source, format) {
+    let source_sizes = match AvifSourceSizes::measure(source, format) {
         Ok(size) => size,
         Err(error) => {
             return AvifQualityExploreResult::SourceUnavailable {
@@ -7983,7 +8058,7 @@ fn explore_avif_meme_quality(
                 encoder_input,
                 coarse_quality,
                 speed_domain,
-                source_pure_media_size,
+                source_sizes,
                 convert_options,
                 metadata_retry,
                 reuse
@@ -8034,7 +8109,7 @@ fn explore_avif_meme_quality(
                     if let Some(anchor) = locate_avif_meme_quality(
                         source,
                         encoder_input,
-                        source_pure_media_size,
+                        source_sizes,
                         convert_options,
                         metadata_retry,
                         reuse.as_ref(),
@@ -8085,7 +8160,7 @@ fn explore_avif_meme_quality(
             encoder_input,
             mid,
             speed_domain,
-            source_pure_media_size,
+            source_sizes,
             convert_options,
             metadata_retry,
             None,
@@ -8140,6 +8215,9 @@ fn explore_avif_meme_quality(
         };
     }
 
+    if evidence.lowest_oversize_quality.is_some() && evidence.failed_qualities.is_empty() {
+        return AvifQualityExploreResult::SizeGoalUnmet;
+    }
     AvifQualityExploreResult::SourceUnavailable {
         reason: format!(
             "no AVIF candidate passed the Meme Mode quality gate between Q{AVIF_MEME_MIN_QUALITY} and Q100{}",
@@ -8152,14 +8230,6 @@ fn explore_avif_meme_quality(
     }
 }
 
-const fn avif_lossless_candidate_fits_source(
-    candidate_pure_media_size: u64,
-    source_pure_media_size: u64,
-    policy: foundation::exploration_policy::SizePolicy,
-) -> bool {
-    policy.fits(candidate_pure_media_size, source_pure_media_size)
-}
-
 fn try_fast_img_lossless_avif(
     source: &Path,
     source_format: FormatKind,
@@ -8168,7 +8238,7 @@ fn try_fast_img_lossless_avif(
     options: &foundation::ConvertOptions,
     metadata_retry: &mut img::lossless_converter::AvifencMetadataRetryState,
 ) -> anyhow::Result<Option<(foundation::TaskResult, String, AvifEncoderInvocation)>> {
-    let source_pure_media_size = source_pure_media_size(source, source_format)?;
+    let source_sizes = AvifSourceSizes::measure(source, source_format)?;
     let speed = avif_meme_speed_domain().value();
     let probe =
         img::lossless_converter::convert_to_avif_verified_lossless_probe_from_encoder_input_with_speed_and_state_observed(
@@ -8205,13 +8275,10 @@ fn try_fast_img_lossless_avif(
         options.effective_allow_size_tolerance(),
         foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
     );
-    if !avif_lossless_candidate_fits_source(
-        candidate_pure_media_size,
-        source_pure_media_size,
-        active_policy,
-    ) {
+    if !source_sizes.fits(complete_file_size, candidate_pure_media_size, active_policy) {
         foundation::log_detail!(&format!(
-            "Meme Mode true-lossless AVIF is outside the active size policy: complete_file={complete_file_size}B pure_media={candidate_pure_media_size}B source_pure_media={source_pure_media_size}B; continuing with the configured quality mode"
+            "Meme Mode true-lossless AVIF is outside the active size policy: complete_file={complete_file_size}B pure_media={candidate_pure_media_size}B source_file={}B source_payload={}B; continuing with the configured quality mode",
+            source_sizes.complete, source_sizes.payload
         ));
         foundation::media_conversion_gate::delivery_remove_file_or_audit(
             "fast_img_lossless_probe_oversize_cleanup",
@@ -8231,7 +8298,8 @@ fn try_fast_img_lossless_avif(
         foundation::exploration_policy::ExplorationOutcome::LosslessTranscoded,
     );
     foundation::log_detail!(&format!(
-        "Meme Mode accepted true-lossless AVIF at speed={speed}: pure_media={candidate_pure_media_size}B < source={source_pure_media_size}B"
+        "Meme Mode accepted true-lossless AVIF at speed={speed}: pure_media={candidate_pure_media_size}B source_payload={}B",
+        source_sizes.payload
     ));
     Ok(Some((result, content_blake3, invocation)))
 }
@@ -8399,7 +8467,8 @@ fn fast_img_run_encode_job_inner(
             ));
         }
         let convert_options = foundation::ConvertOptions {
-            output_dir: Some(working_copy.to_path_buf()),
+            // The planned delivery has an explicit path. Skips keep the source in place.
+            output_dir: None,
             base_dir: Some(src_dir.to_path_buf()),
             flags: foundation::ConvertFlags::AVIF_PROGRESSIVE,
             ..Default::default()
@@ -8504,6 +8573,12 @@ fn fast_img_run_encode_job_inner(
                         avif_invocation = Some((content_blake3, invocation));
                         result
                     }
+                    AvifQualityExploreResult::SizeGoalUnmet => {
+                        return Ok(FastImgTranscodeOutcome::Skipped(fast_img_skipped_source_proof(
+                            job,
+                            "verified AVIF candidates exceeded the size budget; retained original".into(),
+                        )?));
+                    }
                     AvifQualityExploreResult::SourceUnavailable { reason } => {
                         anyhow::bail!(
                             "AVIF encoding/verification could not produce an eligible target output for {}; source retained: {reason}",
@@ -8516,7 +8591,8 @@ fn fast_img_run_encode_job_inner(
     } else {
         let source_format = foundation::image::format_detect::detect_true_format(&job.source)?;
         let options = LosslessConvertOptions {
-            output_dir: Some(working_copy.to_path_buf()),
+            // The planned delivery has an explicit path. Skips keep the source in place.
+            output_dir: None,
             base_dir: Some(src_dir.to_path_buf()),
             flags: LosslessConvertFlags::APPLE_COMPAT
                 | if matches!(source_format, FormatKind::Jpeg | FormatKind::Jxl) {
@@ -8770,6 +8846,11 @@ fn fast_img_publish_lossless_pixels(
             Some("verified lossless pixels (d=0)"),
             None,
         )),
+        Some(bytes) if bytes == source_bytes => Ok(foundation::TaskResult::skipped_size_unchanged(
+            &job.source,
+            source_bytes,
+            "JXL",
+        )),
         Some(bytes) if !fast_lossless_jxl_fits(source_bytes, bytes) => Ok(
             foundation::TaskResult::skipped_size_increase(&job.source, source_bytes, bytes),
         ),
@@ -8793,7 +8874,7 @@ fn fast_img_verify_lossless_pixel_delivery(
             std::fs::metadata(source)?.len(),
             std::fs::metadata(output)?.len()
         ),
-        "final lossless JXL exceeds its source size"
+        "final lossless JXL must be smaller than its source"
     );
     img::lossless_converter::verify_fast_lossless_jxl_pixels(source, output)?;
     foundation::image::orientation::verify_pixel_jxl_orientation_metadata(output)?;
@@ -8830,6 +8911,10 @@ fn fast_img_verify_jxl_output_with_profile(
         ));
     }
     if source_format == FormatKind::Jpeg {
+        anyhow::ensure!(
+            std::fs::metadata(output)?.len() < std::fs::metadata(source)?.len(),
+            "final reconstructed JPEG XL must be smaller than its source JPEG"
+        );
         if measure {
             let mut timings = FinalJxlVerificationTimings::default();
             let integrity =
@@ -9057,11 +9142,32 @@ fn fast_img_may_have_primary_photos_submission(marker: &WorkingCopyMarker) -> bo
     reached_import && history.is_none_or(|history| !history.complete_from_creation)
 }
 
+/// A conversion must shrink the complete file. Only a byte-identical original can tie.
+fn fast_img_saved_size_compatible(
+    source: &Path,
+    output_bytes: u64,
+    source_hash: &str,
+    output_hash: &str,
+) -> anyhow::Result<bool> {
+    let source_meta = match std::fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        // Completed cleanups are reconciled against their independent unlink journal.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(source_meta.is_file()
+        && (output_bytes < source_meta.len()
+            || (output_bytes == source_meta.len() && source_hash == output_hash)))
+}
+
 fn fast_img_check_reused_delivery(
+    source: &Path,
+    source_hash: &str,
     output: &Path,
     strategy: &str,
     marker_policy_ver: u32,
     expected_output_hash: &str,
+    already_submitted: bool,
 ) -> anyhow::Result<ReuseDecision> {
     let metadata = match std::fs::symlink_metadata(output) {
         Ok(m) => m,
@@ -9101,6 +9207,15 @@ fn fast_img_check_reused_delivery(
             reason: format!(
                 "{label} output BLAKE3 mismatch (recorded: {expected_output_hash}, actual: {actual_hash}); forcing clean re-encode"
             ),
+        });
+    }
+    if !fast_img_saved_size_compatible(source, metadata.len(), source_hash, &actual_hash)? {
+        anyhow::ensure!(
+            !already_submitted,
+            "saved conversion does not shrink the complete file after possible Photos submission; source, output and receipt retained"
+        );
+        return Ok(ReuseDecision::NeedsReencode {
+            reason: "saved conversion does not shrink the complete file".to_string(),
         });
     }
     if legacy_avif {
@@ -9144,6 +9259,7 @@ where
     F: Fn(&Path, &Path) -> anyhow::Result<String>,
 {
     let target_ext = if strategy == "avif" { "AVIF" } else { "JXL" };
+    let already_submitted = fast_img_may_have_primary_photos_submission(marker);
     let mut summary = RefreshSummary::default();
     let mut refreshed_output_changed = false;
     for (rel, entry) in &mut marker.blake3_log {
@@ -9163,10 +9279,13 @@ where
         .map_err(anyhow::Error::msg)?;
         let output = marker.working_copy.join(&out_rel);
         let mut decision = fast_img_check_reused_delivery(
+            &source,
+            &entry.src,
             &output,
             strategy,
             marker.metadata_policy_version,
             &entry.out,
+            already_submitted || entry.library_asset.is_some(),
         )?;
         if strategy == "avif" && matches!(decision, ReuseDecision::Reusable { .. }) {
             anyhow::ensure!(
@@ -9488,7 +9607,14 @@ fn fast_img_marker_outputs_current(marker: &WorkingCopyMarker) -> anyhow::Result
             return Ok(false);
         }
         let output_hash = calculate_blake3_hash(&output)?;
-        if output_hash != entry.out {
+        if output_hash != entry.out
+            || !fast_img_saved_size_compatible(
+                &marker.src_dir.join(rel),
+                output_metadata.len(),
+                &entry.src,
+                &output_hash,
+            )?
+        {
             return Ok(false);
         }
     }
@@ -9941,6 +10067,15 @@ fn fast_img_preflight_verified_source_deletion(
         let source = src_dir.join(fast_img_checked_rel_path(rel)?);
         if source.exists() {
             let source_hash = calculate_blake3_hash(&source)?;
+            anyhow::ensure!(
+                fast_img_saved_size_compatible(
+                    &source,
+                    output_metadata.len(),
+                    &source_hash,
+                    &output_hash
+                )?,
+                "source cleanup requires a smaller conversion or a byte-identical original"
+            );
             if source_hash != entry.src {
                 anyhow::bail!(
                     "fast-img source delete gate source hash drifted for {}",
@@ -13110,10 +13245,19 @@ impl FastImgEncodeContext<'_> {
                     .get(&rel_key)
                     .map_or("", |e| e.out.as_str());
                 match fast_img_check_reused_delivery(
+                    source,
+                    current_source_hashes
+                        .get(&rel_key)
+                        .context("missing source hash for resumed output")?,
                     &resume_out,
                     strategy,
                     marker.metadata_policy_version,
                     expected_hash,
+                    fast_img_may_have_primary_photos_submission(marker)
+                        || marker
+                            .blake3_log
+                            .get(&rel_key)
+                            .is_some_and(|entry| entry.library_asset.is_some()),
                 )? {
                     ReuseDecision::Reusable { hash } => {
                         if let Some(entry) = marker.blake3_log.get_mut(&rel_key) {
@@ -13267,7 +13411,7 @@ fn fast_img_apply_encode_results(
         src_dir,
         working_copy,
         failure_phase,
-        fast_img_execution_attempt()?,
+        fast_img_execution_attempt()?.as_ref(),
     )
 }
 
@@ -13278,13 +13422,13 @@ fn fast_img_apply_encode_results_at_attempt(
     src_dir: &Path,
     working_copy: &Path,
     failure_phase: FileFailurePhase,
-    attempt: Option<JpegExecutionAttempt>,
+    attempt: Option<&JpegExecutionAttempt>,
 ) -> anyhow::Result<()> {
     for result in results {
         use foundation::fast_img_store::{
             PrimaryResultObservation, write_marker_with_primary_result,
         };
-        let attempt = attempt.clone();
+        let attempt = attempt.cloned();
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -13304,7 +13448,7 @@ fn fast_img_apply_encode_results_at_attempt(
                     write_marker_with_primary_result(
                         marker,
                         &rel,
-                        PrimaryResultObservation {
+                        &PrimaryResultObservation {
                             attempt,
                             phase: failure_phase,
                             adopted_existing_jxl: false,
@@ -13385,7 +13529,7 @@ fn fast_img_apply_encode_results_at_attempt(
                         write_marker_with_primary_result(
                             marker,
                             &proof.rel_key,
-                            PrimaryResultObservation {
+                            &PrimaryResultObservation {
                                 attempt,
                                 phase: failure_phase,
                                 adopted_existing_jxl: proof.adopted_existing_jxl,
@@ -13412,7 +13556,7 @@ fn fast_img_apply_encode_results_at_attempt(
                     write_marker_with_primary_result(
                         marker,
                         &proof.rel_key,
-                        PrimaryResultObservation {
+                        &PrimaryResultObservation {
                             attempt,
                             phase: failure_phase,
                             adopted_existing_jxl: false,
@@ -13785,6 +13929,7 @@ fn fast_img_deliver_modern_lossy_static_tier(
         photos_library_path: marker.photos_library_path.clone(),
     };
     let mode = match FastVidOriginal::from_strategy(&marker.strategy) {
+        Some(FastVidOriginal::AppleVid) => foundation::fast_img::Tier2CleanupMode::AppleVid,
         Some(FastVidOriginal::AnimatedGif) => foundation::fast_img::Tier2CleanupMode::AnimatedGif,
         Some(FastVidOriginal::HevcMov) => foundation::fast_img::Tier2CleanupMode::HevcMov,
         None => foundation::fast_img::Tier2CleanupMode::Original,
@@ -17142,7 +17287,7 @@ mod fast_img_hardening_tests {
         std::fs::write(&existing, b"synthetic existing XMP")?;
         let existing_aae = input.join("WITH-COMPANION.aAe");
         std::fs::write(&existing_aae, b"synth AAE one")?;
-        let original = super::scan_fast_img_sources(vec![source.clone(), second], &input, "jxl")?;
+        let original = super::scan_fast_img_sources(&[source.clone(), second], &input, "jxl")?;
         let plan = original.admission_plan(&input)?;
         assert_eq!(
             plan["source.jpg"].xmp,
@@ -19865,15 +20010,15 @@ mod fast_img_hardening_tests {
             let source = sources.join(format!("{index}.jpg"));
             let output = outputs.join(format!("{index}.JXL"));
             image::RgbImage::from_pixel(4, 3, image::Rgb([20, 40, 60])).save(&source)?;
-            let encoded = std::process::Command::new(&encoder)
+            let process = std::process::Command::new(&encoder)
                 .args(["--lossless_jpeg=1", "--effort=1"])
                 .arg(&source)
                 .arg(&output)
                 .output()?;
             anyhow::ensure!(
-                encoded.status.success(),
+                process.status.success(),
                 "{}",
-                String::from_utf8_lossy(&encoded.stderr)
+                String::from_utf8_lossy(&process.stderr)
             );
             foundation::metadata::preserve_filesystem_for_delivery(&source, &output)?;
             let hash = calculate_blake3_hash(&output)?;
@@ -20519,7 +20664,9 @@ mod fast_img_hardening_tests {
         )?);
         assert!(validate_fast_img_marker_source_state(&marker, &source, 0, &primary).is_err());
         marker.encoded_count = 0;
-        marker.photos_imported_assets.push(Default::default());
+        marker
+            .photos_imported_assets
+            .push(LibraryAssetRecord::default());
         assert!(fast_img_marker_input_state_is_stale(
             &marker, &source, 0, &primary, "jxl"
         )?);
@@ -20731,7 +20878,7 @@ mod fast_img_hardening_tests {
         image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])).save(&still)?;
         std::fs::write(&motion, b"live-photo-motion-placeholder")?;
 
-        let inventory = super::scan_fast_img_sources(vec![still, motion], root.path(), "jxl")?;
+        let inventory = super::scan_fast_img_sources(&[still, motion], root.path(), "jxl")?;
 
         assert_eq!(inventory.source_files, Vec::<PathBuf>::new());
         assert_eq!(inventory.planned_encode_count, 0);
@@ -21103,6 +21250,44 @@ mod fast_img_hardening_tests {
     }
 
     #[test]
+    fn legacy_size_checkpoint_distinguishes_passthrough_and_retains_photos_receipts()
+    -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let source = root.path().join("source");
+        let output = root.path().join("saved-output");
+        std::fs::write(&source, b"aaaa")?;
+        let source_hash = foundation::common_utils::calculate_blake3_hash(&source)?;
+        for (payload, reusable) in [
+            (b"aaa".as_slice(), true),
+            (b"aaaa", true),
+            (b"bbbb", false),
+            (b"aaaaa", false),
+        ] {
+            std::fs::write(&output, payload)?;
+            let output_hash = foundation::common_utils::calculate_blake3_hash(&output)?;
+            let check = |submitted| {
+                super::fast_img_check_reused_delivery(
+                    &source,
+                    &source_hash,
+                    &output,
+                    "jxl",
+                    0,
+                    &output_hash,
+                    submitted,
+                )
+            };
+            assert_eq!(
+                matches!(check(false)?, super::ReuseDecision::Reusable { .. }),
+                reusable
+            );
+            assert_eq!(check(true).is_ok(), reusable);
+            assert_eq!(std::fs::read(&source)?, b"aaaa");
+            assert_eq!(std::fs::read(&output)?, payload);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fast_img_marker_outputs_current_accepts_recorded_skipped_sources() -> anyhow::Result<()> {
         let root = TempDir::new()?;
         let src_root = root.path().join("Photos");
@@ -21273,10 +21458,10 @@ mod fast_img_hardening_tests {
 
     #[test]
     fn tier2_cleanup_persists_completion_before_pruning_the_selected_root() -> anyhow::Result<()> {
+        use foundation::pipeline::verification::LibraryHandle;
         if isolated_failed_retry_test()? {
             return Ok(());
         }
-        use foundation::pipeline::verification::LibraryHandle;
 
         let root = TempDir::new()?;
         let _state = fast_img_marker_state_test_env(root.path());
@@ -22396,16 +22581,10 @@ exit 1
         assert_eq!(std::fs::read_to_string(&probes)?, expected);
 
         std::fs::write(&probes, "")?;
-        let payload_size = super::source_pure_media_size(&source, FormatKind::Jpeg)?;
+        let sizes = super::AvifSourceSizes::measure(&source, FormatKind::Jpeg)?;
         assert!(
             super::locate_avif_meme_quality(
-                &source,
-                &source,
-                payload_size,
-                &options,
-                &mut retry,
-                None,
-                false,
+                &source, &source, sizes, &options, &mut retry, None, false,
             )
             .is_none()
         );
@@ -22737,11 +22916,11 @@ esac
             .ignore_icc(true)
             .input(&jpeg)
             .output(&expected);
-        let encoded = encoder.build().output()?;
+        let process = encoder.build().output()?;
         assert!(
-            encoded.status.success(),
+            process.status.success(),
             "{}",
-            String::from_utf8_lossy(&encoded.stderr)
+            String::from_utf8_lossy(&process.stderr)
         );
         assert_eq!(
             foundation::fast_img::avif_codec_feature_hash(&delivered)?,
@@ -22830,11 +23009,11 @@ esac
             .arg("--progressive")
             .input(&plain)
             .output(&old_output);
-        let encoded = avif.build().output()?;
+        let process = avif.build().output()?;
         assert!(
-            encoded.status.success(),
+            process.status.success(),
             "{}",
-            String::from_utf8_lossy(&encoded.stderr)
+            String::from_utf8_lossy(&process.stderr)
         );
         let policy = foundation::runtime_config::AvifMetadataPolicy::Clear;
         foundation::fast_img::verify_final_avif_delivery_integrity(&plain, &old_output, policy)?;
@@ -22881,21 +23060,15 @@ esac
 
     #[test]
     fn fast_img_lossless_meme_candidate_uses_the_same_strict_size_policy() {
-        assert!(super::avif_lossless_candidate_fits_source(
-            999,
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller
-        ));
-        assert!(!super::avif_lossless_candidate_fits_source(
-            1_000,
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller
-        ));
-        assert!(!super::avif_lossless_candidate_fits_source(
-            1_001,
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller
-        ));
+        use foundation::exploration_policy::SizePolicy::StrictlySmaller;
+        let source = super::AvifSourceSizes {
+            complete: 1_500,
+            payload: 1_000,
+        };
+        assert!(source.fits(1_499, 999, StrictlySmaller));
+        assert!(!source.fits(1_500, 999, StrictlySmaller));
+        assert!(!source.fits(1_499, 1_000, StrictlySmaller));
+        assert!(!source.fits(1_499, 1_001, StrictlySmaller));
     }
 
     #[test]
@@ -23034,34 +23207,15 @@ esac
     }
 
     #[test]
-    fn meme_avif_strict_policy_uses_pure_media_payload() {
-        let q100 = super::AvifMemeCandidate {
-            speed_domain: super::avif_meme_speed_domain(),
-            quality: 100,
-            temp_path: std::path::PathBuf::from("q100.avif"),
-            output_size: 1_300,
-            pure_media_size: 900,
-            content_blake3: "q100".to_string(),
-            invocation: synthetic_avif_invocation(100),
+    fn meme_avif_search_rejects_container_growth_even_if_payload_shrinks() {
+        let source = super::AvifSourceSizes {
+            complete: 1_300,
+            payload: 950,
         };
-        assert!(super::avif_meme_candidate_fits_source(
-            &q100,
-            950,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller
-        ));
-        assert!(!super::avif_meme_candidate_fits_source(
-            &q100,
-            899,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller
-        ));
-        assert!(
-            !super::avif_meme_candidate_fits_source(
-                &q100,
-                900,
-                foundation::exploration_policy::SizePolicy::StrictlySmaller
-            ),
-            "strict Meme size policy must reject an equal pure-media payload"
-        );
+        let strict = foundation::exploration_policy::SizePolicy::StrictlySmaller;
+        assert!(source.fits(1_299, 900, strict));
+        assert!(!source.fits(1_300, 900, strict));
+        assert!(!source.fits(1_301, 900, strict));
     }
 
     #[test]
@@ -23313,7 +23467,15 @@ esac
             let source_hash = foundation::common_utils::calculate_blake3_hash(&source)?;
             assert_eq!(
                 matches!(
-                    super::fast_img_check_reused_delivery(&source, "avif", 3, &source_hash)?,
+                    super::fast_img_check_reused_delivery(
+                        &source,
+                        &source_hash,
+                        &source,
+                        "avif",
+                        3,
+                        &source_hash,
+                        false,
+                    )?,
                     super::ReuseDecision::Reusable { .. }
                 ),
                 progressive
@@ -23608,9 +23770,12 @@ esac
 
         let res = super::fast_img_check_reused_delivery(
             &output,
+            &hash,
+            &output,
             "avif",
             super::FAST_IMG_AVIF_CLEAN_POLICY_VERSION,
             &hash,
+            false,
         )?;
 
         match res {
@@ -23640,10 +23805,13 @@ esac
         std::fs::write(&output, b"tampered_avif_data")?;
 
         let res = super::fast_img_check_reused_delivery(
+            &source,
+            "recorded source",
             &output,
             "avif",
             super::FAST_IMG_AVIF_CLEAN_POLICY_VERSION,
             "expected_recorded_hash_A",
+            false,
         )?;
         assert!(matches!(res, super::ReuseDecision::NeedsReencode { .. }));
 

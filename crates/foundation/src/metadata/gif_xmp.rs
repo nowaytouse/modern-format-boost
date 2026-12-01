@@ -155,9 +155,9 @@ mod tests {
             crate::media_meta_utils::scan_gif_headers_from_bytes(&merged_bytes, |s| spans.push(s))?;
         assert_eq!(scan.frame_count, 2);
         assert_eq!(spans.len(), 1);
-        let span = &spans[0];
+        let xmp = &spans[0];
         assert_eq!(
-            [&merged_bytes[..span.start], &merged_bytes[span.end..]].concat(),
+            [&merged_bytes[..xmp.start], &merged_bytes[xmp.end..]].concat(),
             raw
         );
         let readback = Command::new("exiftool")

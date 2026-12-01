@@ -459,7 +459,7 @@ static CURRENT_LOG_LEVEL: OnceLock<Level> = OnceLock::new();
 
 static LOG_FILE_INCLUDES_PROGRESS: OnceLock<bool> = OnceLock::new();
 
-pub const DEFAULT_MAX_LOG_FILE_SIZE_BYTES: u64 = 30 * 1024 * 1024;
+pub const DEFAULT_MAX_LOG_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_LOG_FILES: usize = 64;
 
 /// When true (`MFB_LOG_PROGRESS=1`), `mfb::progress` events are written to
@@ -493,8 +493,7 @@ fn log_layer_accepts_metadata(metadata: &tracing::Metadata<'_>) -> bool {
 }
 
 fn terminal_layer_accepts_metadata(metadata: &tracing::Metadata<'_>) -> bool {
-    metadata.level() <= &tracing::Level::INFO
-        && !matches!(metadata.target(), "mfb::ui" | "mfb::tool_output")
+    !matches!(metadata.target(), "mfb::ui" | "mfb::tool_output")
         && (metadata.target() != "mfb::report"
             || metadata.fields().field("metadata_category").is_some())
 }
@@ -665,90 +664,6 @@ pub fn strip_ansi_str(s: &str) -> String {
 }
 
 /// Strip ANSI escape sequences (e.g. `\x1b[92m`) so log files are plain text,
-/// not raw codes.
-fn strip_ansi_bytes(buf: &[u8]) -> Vec<u8> {
-    let Ok(s) = std::str::from_utf8(buf) else {
-        return buf.to_vec();
-    };
-    let mut result = String::new();
-    let mut in_escape = false;
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c == 'm' || c.is_ascii_alphabetic() {
-                in_escape = false;
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    result.into_bytes()
-}
-
-/// Wraps a writer and strips ANSI from each line before writing (so log files
-/// are readable, not raw `\x1b[92m`).
-struct StripAnsiWriter<W: Write + Send> {
-    buffer: Vec<u8>,
-    inner: Mutex<W>,
-}
-
-impl<W: Write + Send> StripAnsiWriter<W> {
-    const fn new(inner: W) -> Self {
-        Self {
-            buffer: Vec::new(),
-            inner: Mutex::new(inner),
-        }
-    }
-
-    fn flush_buffer(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
-        let stripped = strip_ansi_bytes(&self.buffer);
-        self.buffer.clear();
-        let mut w = self
-            .inner
-            .lock()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        w.write_all(&stripped)?;
-        drop(w);
-        Ok(())
-    }
-}
-
-impl<W: Write + Send> Write for StripAnsiWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.buffer.extend_from_slice(buf);
-        // Flush complete lines (ending with \n) so we strip and write them.
-        while let Some(i) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=i).collect();
-            let stripped = strip_ansi_bytes(&line);
-            let mut w = self
-                .inner
-                .lock()
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            w.write_all(&stripped)?;
-            drop(w);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_buffer()?;
-        let mut w = self
-            .inner
-            .lock()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        w.flush()?;
-        drop(w);
-        Ok(())
-    }
-}
-
-// Safe: buffer is process-local; inner is Mutex<W> and W: Send.
-unsafe impl<W: Write + Send> Send for StripAnsiWriter<W> {}
-
 /// A writer that rotates files based on size and optionally limits the total
 /// number of files.
 struct SizeRotatingAppender {
@@ -841,6 +756,19 @@ impl Write for SizeRotatingAppender {
                 io::ErrorKind::InvalidInput,
                 "log max_file_size must be greater than zero",
             ));
+        }
+
+        // fmt writes one JSON event per buffer. Rotate between events so each shard is valid JSONL.
+        if self.extension == "jsonl" {
+            self.open_current_file()?;
+            let size = crate::numeric_cast::usize_to_u64(buf.len());
+            if self.current_size > 0 && self.current_size.saturating_add(size) > self.max_file_size
+            {
+                self.rotate()?;
+            }
+            self.open_current_file()?.write_all(buf)?;
+            self.current_size = self.current_size.saturating_add(size);
+            return Ok(buf.len());
         }
 
         let mut written_total = 0_usize;
@@ -1020,12 +948,12 @@ fn persistent_log_dir() -> PathBuf {
     }
 }
 
-/// Logging configuration. Default: TRACE level, unified log directory, 30 MiB
+/// Logging configuration. Default: DEBUG level, unified log directory, 64 MiB
 /// per log file, and the newest 64 files per program.
 #[derive(Debug, Clone)]
 pub struct LogConfig {
     pub log_dir: PathBuf,
-    /// Max size per log file (bytes). Default = 30 MiB.
+    /// Max size per log file (bytes). Default = 64 MiB.
     pub max_file_size: u64,
     /// Max number of log files to keep in `log_dir`; older ones are deleted.
     /// Default = 64 files per program.
@@ -1040,7 +968,7 @@ impl Default for LogConfig {
             log_dir: Self::unified_log_dir(),
             max_file_size: DEFAULT_MAX_LOG_FILE_SIZE_BYTES,
             max_files: DEFAULT_MAX_LOG_FILES,
-            level: Level::TRACE,
+            level: Level::DEBUG,
         }
     }
 }
@@ -1050,7 +978,7 @@ impl LogConfig {
     ///
     /// 1. `MFB_LOG_DIR` — explicit override (session, CI)
     /// 2. `MFB_HOME_ROOT/logs` — state root (tests, `FROM_APP` cache layout)
-    /// 3. `~/.modern_format_boost/logs` — default persistent user location
+    /// 3. `~/.pemia/logs` — default persistent user location
     /// 4. System temp — last resort
     ///
     /// Never uses `<workspace>/logs` or `target/training_*`.
@@ -1119,7 +1047,16 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
         console::set_colors_enabled_stderr(true);
     }
 
-    if CURRENT_LOG_LEVEL.set(config.level).is_err() {
+    let read_level = |name: &str, default: Level| -> Result<Level> {
+        match std::env::var(name) {
+            Ok(value) => value.parse().with_context(|| format!("invalid {name}")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).context("read log level"),
+        }
+    };
+    let file_level = read_level("PEMIA_FILE_LOG_LEVEL", config.level)?;
+    let gui_level = read_level("PEMIA_GUI_LOG_LEVEL", Level::WARN)?;
+    if CURRENT_LOG_LEVEL.set(file_level).is_err() {
         crate::progress_mode::emit_stderr(&format!(
             "{} [Logging] log level was already initialized earlier; keeping previous level",
             crate::media_conversion_gate::ui_icon_pick(symbols::WARNING, symbols::plain::WARNING)
@@ -1131,14 +1068,6 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
             config.log_dir.display()
         )
     })?;
-
-    let file_appender = SizeRotatingAppender::new(
-        config.log_dir.clone(),
-        program_name,
-        config.max_file_size,
-        "log",
-    );
-    let file_writer = Mutex::new(StripAnsiWriter::new(file_appender));
 
     // Structured JSON audit log
     let json_appender = SizeRotatingAppender::new(
@@ -1153,25 +1082,16 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
     // RUST_LOG overrides when set.
     let registry_filter = crate::media_conversion_gate::tracing_registry_env_filter_or_config(
         program_name,
-        config.level,
-    );
+        file_level.max(gui_level),
+    )?;
 
-    // Temp file + run log: all events that pass the registry filter (level and
-    // targets). StripAnsiWriter strips \x1b[...m so log files are plain text.
-    let file_layer = fmt::layer()
-        .with_writer(file_writer)
-        .event_format(FileFormatter)
-        .with_filter(FilterFn::new(|m: &tracing::Metadata| {
-            log_layer_accepts_metadata(m)
-        }));
-
-    // Run log: same as file_layer — when forwarder is set, receives every tracing
-    // event.
+    // The session transcript and structured events share one file-level setting.
     let run_log_layer = fmt::layer()
         .with_writer(RunLogMaker)
         .event_format(FileFormatter)
-        .with_filter(FilterFn::new(|m: &tracing::Metadata| {
-            log_layer_accepts_metadata(m)
+        .with_filter(FilterFn::new(move |m: &tracing::Metadata| {
+            (m.target() == "mfb::audit" || *m.level() <= file_level)
+                && log_layer_accepts_metadata(m)
         }));
 
     // Stderr (terminal): filtered for display — exclude DEBUG level, no
@@ -1179,7 +1099,9 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
     let stderr_layer = fmt::layer()
         .with_writer(io::stderr)
         .event_format(ModernFormatter)
-        .with_filter(FilterFn::new(terminal_layer_accepts_metadata));
+        .with_filter(FilterFn::new(move |m: &tracing::Metadata| {
+            *m.level() <= gui_level && terminal_layer_accepts_metadata(m)
+        }));
 
     let json_layer = fmt::layer()
         .json()
@@ -1189,13 +1111,13 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
         .with_thread_ids(true)
         .with_thread_names(true)
         .with_span_list(true)
-        .with_filter(FilterFn::new(|m: &tracing::Metadata| {
-            log_layer_accepts_metadata(m)
+        .with_filter(FilterFn::new(move |m: &tracing::Metadata| {
+            (m.target() == "mfb::audit" || *m.level() <= file_level)
+                && log_layer_accepts_metadata(m)
         }));
 
     tracing_subscriber::registry()
         .with(registry_filter)
-        .with(file_layer)
         .with(run_log_layer)
         .with(stderr_layer)
         .with(json_layer)
@@ -1206,7 +1128,7 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
         program_name,
         config.max_file_size,
         config.max_files,
-        config.level,
+        file_level,
         std::env::consts::OS,
     );
     // Note: We don't call append_stats_to_line here to avoid potential circular
@@ -1666,9 +1588,9 @@ mod tests {
     #[test]
     fn test_log_config_default() {
         let config = LogConfig::default();
-        assert_eq!(config.max_file_size, 30 * 1024 * 1024);
+        assert_eq!(config.max_file_size, DEFAULT_MAX_LOG_FILE_SIZE_BYTES);
         assert_eq!(config.max_files, DEFAULT_MAX_LOG_FILES);
-        assert_eq!(config.level, Level::TRACE);
+        assert_eq!(config.level, Level::DEBUG);
     }
 
     #[test]
@@ -1956,7 +1878,7 @@ mod tests {
         fs::write(workspace.join("Cargo.toml"), "").unwrap_or_else(|e| panic!("error: {e:?}"));
         let home = temp_dir.path().join("home");
         fs::create_dir_all(&home).unwrap_or_else(|e| panic!("error: {e:?}"));
-        let expected = home.join(".modern_format_boost").join("logs");
+        let expected = home.join(".pemia").join("logs");
         let _log_guard = RemovedEnvGuard::remove(crate::constants::ENV_MFB_LOG_DIR);
         let _home_root_guard = crate::common_utils::EnvGuard::set(
             crate::constants::ENV_MFB_HOME_ROOT,
@@ -2151,6 +2073,24 @@ mod tests {
             .collect();
 
         assert!(files.len() >= 2);
+    }
+
+    #[test]
+    fn json_shards_preserve_whole_records_including_oversized_events() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let mut writer = SizeRotatingAppender::new(dir.path().to_owned(), "records", 12, "jsonl");
+        for value in ["one", "larger than the shard", "three"] {
+            writer.write_all(format!("{}\n", serde_json::to_string(value)?).as_bytes())?;
+        }
+        writer.flush()?;
+        let mut values = Vec::new();
+        for entry in fs::read_dir(dir.path())? {
+            let contents = fs::read_to_string(entry?.path())?;
+            values.push(serde_json::from_str::<String>(&contents)?);
+        }
+        values.sort();
+        assert_eq!(values, ["larger than the shard", "one", "three"]);
+        Ok(())
     }
 
     #[test]

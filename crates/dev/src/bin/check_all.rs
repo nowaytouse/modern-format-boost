@@ -678,7 +678,7 @@ fn check_bundle_metadata(repo_root: &Path, version: &str, hard_fail: bool) -> Re
     {
         println!("Checking macOS App bundle metadata...");
         let plist_path = repo_root
-            .join("Modern Format Boost.app")
+            .join("Pemia.app")
             .join("Contents")
             .join("Info.plist");
         if !plist_path.is_file() {
@@ -688,9 +688,8 @@ fn check_bundle_metadata(repo_root: &Path, version: &str, hard_fail: bool) -> Re
         let plist_content = fs::read_to_string(&plist_path).context("read Info.plist")?;
         let bundle_exec = parse_plist_string_key(&plist_content, "CFBundleExecutable");
         let mut version_errors = plist_version_errors(&plist_content, version, "app bundle plist");
-        let helper_path = repo_root.join(
-            "Modern Format Boost.app/Contents/Helpers/MFB Photos Import.app/Contents/Info.plist",
-        );
+        let helper_path =
+            repo_root.join("Pemia.app/Contents/Helpers/MFB Photos Import.app/Contents/Info.plist");
         if helper_path.is_file() {
             let helper_content = fs::read_to_string(&helper_path)
                 .context("read bundled PhotosImportHelper-Info.plist")?;
@@ -723,7 +722,7 @@ fn check_bundle_metadata(repo_root: &Path, version: &str, hard_fail: bool) -> Re
             }
         }
         let binary_path = repo_root
-            .join("Modern Format Boost.app")
+            .join("Pemia.app")
             .join("Contents")
             .join("MacOS")
             .join("Modern Format Boost");

@@ -355,12 +355,12 @@ fn write_closure_cycle2(
 fn default_log_dir(repo_root: &Path) -> PathBuf {
     // Mirror mfb_log_paths.persistent_log_dir()
     std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".modern_format_boost/logs"))
+        .map(|h| PathBuf::from(h).join(".pemia/logs"))
         .unwrap_or_else(|_| repo_root.join("logs"))
 }
 
 fn log_root_display(_repo_root: &Path, stamp: &str) -> String {
-    format!("~/.modern_format_boost/logs/*/run_training_{stamp}.log")
+    format!("~/.pemia/logs/*/run_training_{stamp}.log")
 }
 
 fn chrono_now_date() -> String {

@@ -573,10 +573,10 @@ mod tests {
 
     #[test]
     fn jpeg_scratch_inventory_is_bounded_read_only_and_rejects_unowned_entries() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         if crate::common_utils::isolated_test_process() {
             return Ok(());
         }
-        use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let state = root.join("state");

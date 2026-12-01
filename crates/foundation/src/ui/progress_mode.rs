@@ -455,7 +455,7 @@ pub fn has_log_file() -> bool {
 /// directory.
 ///
 /// Timestamped filename ensures each run gets a unique file
-/// (e.g. `~/.modern_format_boost/logs/img_run_20260526_143000.log`).
+/// (e.g. `~/.pemia/logs/img_run_20260526_143000.log`).
 /// Call at Run startup so quality and progress are always written without
 /// requiring `--log-file`. Set the default log file for the current process.
 ///

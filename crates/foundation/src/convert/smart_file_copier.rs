@@ -468,6 +468,16 @@ pub fn copy_on_skip_or_fail(
 ) -> Result<Option<PathBuf>> {
     match output_dir {
         None => Ok(None),
+        // Adjacent delivery already retains the source and its sidecars in place.
+        Some(out_dir)
+            if source.parent() == Some(out_dir) && base_dir.is_none_or(|b| b == out_dir) =>
+        {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(source)?.is_file(),
+                "retained input must be a regular file"
+            );
+            Ok(None)
+        }
         Some(out_dir) => match smart_copy_with_structure(source, out_dir, base_dir, verbose) {
             Ok(dest) => {
                 // Retained originals carry the same edit-history obligation as
@@ -509,6 +519,16 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn adjacent_skip_keeps_original_in_place() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("original.png");
+        fs::write(&source, b"synthetic original")?;
+        assert!(copy_on_skip_or_fail(&source, Some(dir.path()), None, false)?.is_none());
+        assert_eq!(fs::read(source)?, b"synthetic original");
+        Ok(())
+    }
 
     #[test]
     fn test_smart_copy_preserves_structure() {

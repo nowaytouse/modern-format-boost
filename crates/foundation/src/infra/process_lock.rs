@@ -745,10 +745,10 @@ mod tests {
     #[cfg(unix)]
     #[serial_test::serial]
     fn mfb_root_rejects_non_unicode_override_instead_of_using_home() {
+        use std::os::unix::ffi::OsStringExt;
         if crate::common_utils::isolated_test_process() {
             return;
         }
-        use std::os::unix::ffi::OsStringExt;
         let temp = TempDir::new().unwrap();
         let home = temp.path().join("home");
         fs::create_dir(&home).unwrap();

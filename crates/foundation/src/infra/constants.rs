@@ -3514,7 +3514,7 @@ pub const ENV_DEBUG: &str = "IMGQUALITY_DEBUG";
 pub const ENV_MFB_HOME_ROOT: &str = "MFB_HOME_ROOT";
 /// Default dot-directory under `$HOME` for persistent MFB state (logs, cache
 /// layout).
-pub const MFB_DEFAULT_HOME_DIRNAME: &str = ".modern_format_boost";
+pub const MFB_DEFAULT_HOME_DIRNAME: &str = ".pemia";
 pub const ENV_MFB_PROGRESS_DIR: &str = "MFB_PROGRESS_DIR";
 pub const ENV_MFB_LOG_DIR: &str = "MFB_LOG_DIR";
 /// Include ``mfb::progress`` tracing and run-log progress lines in forensic log

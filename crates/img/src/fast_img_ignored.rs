@@ -174,6 +174,20 @@ impl IgnoredInventory {
         self.items.len()
     }
 
+    pub fn take_vid_animations(&mut self, mut select: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        self.items.retain(|item| {
+            let path = Path::new(&item.absolute_path);
+            if item.reason == IgnoredReason::OutsideCurrentPolicyScope && select(path) {
+                paths.push(path.to_path_buf());
+                false
+            } else {
+                true
+            }
+        });
+        paths
+    }
+
     pub fn emit_markers_from_environment(&self) -> Result<()> {
         let run_id = environment_identity("MFB_RUN_ID")?;
         let invocation_id = environment_identity("MFB_INVOCATION_ID")?;
@@ -369,7 +383,7 @@ mod tests {
         let source = directory.path().join("notes.txt");
         std::fs::write(&source, b"synthetic text header only\n")?;
 
-        let scan = super::super::scan_fast_img_sources(vec![source], directory.path(), "jxl")?;
+        let scan = super::super::scan_fast_img_sources(&[source], directory.path(), "jxl")?;
 
         assert_eq!(scan.ignored.count(), 1);
         assert_eq!(scan.ignored.items[0].source_path, "notes.txt");

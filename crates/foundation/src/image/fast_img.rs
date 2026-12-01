@@ -1484,14 +1484,17 @@ fn refresh_tier2_quarantine_receipts_with(
             )
             .map_err(ImgQualityError::AnalysisError)?;
             let source = marker.src_dir.join(relative);
-            let mark_proof = if matches!(marker.strategy.as_str(), "gif" | "hevc-mov")
+            let mark_proof = if matches!(marker.strategy.as_str(), "gif" | "hevc-mov" | "apple-vid")
                 && asset.xmp_sidecar_blake3.is_none()
                 && asset
                     .library_blake3
                     .as_ref()
                     .is_none_or(|hash| hash == &asset.blake3)
             {
-                if marker.strategy == "hevc-mov" {
+                if marker.strategy == "hevc-mov"
+                    || (marker.strategy == "apple-vid"
+                        && !crate::media_meta_utils::is_verified_gif(&source)?)
+                {
                     if !crate::ffprobe::is_hevc_quicktime_mov(&source)
                         .map_err(std::io::Error::other)?
                     {
@@ -1826,7 +1829,10 @@ fn reverify_modern_lossy_static_photos_custody_with(
                 )));
             }
             let expected_library_blake3 = crate::fast_img_store::tier2_library_hash(asset)?;
-            if matches!(mode, Tier2CleanupMode::AnimatedGif) {
+            let mixed = matches!(mode, Tier2CleanupMode::AppleVid);
+            if matches!(mode, Tier2CleanupMode::AnimatedGif)
+                || (mixed && crate::media_meta_utils::is_verified_gif(&probe.path)?)
+            {
                 verify_animated_gif_source(&probe.path, expected_library_blake3).map_err(
                     |error| {
                         ImgQualityError::AnalysisError(format!(
@@ -1836,7 +1842,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
                     },
                 )?;
             } else {
-                if matches!(mode, Tier2CleanupMode::HevcMov) {
+                if mixed || matches!(mode, Tier2CleanupMode::HevcMov) {
                     require_hevc_mov(&probe.path).map_err(|error| {
                         ImgQualityError::AnalysisError(format!(
                             "MOV Photos original is not verified HEVC for {}: {error}",
@@ -2099,6 +2105,8 @@ pub fn delete_verified_modern_lossy_static_sources_observed(
 /// Select the original-format custody proof required before cleanup.
 #[derive(Clone, Copy)]
 pub enum Tier2CleanupMode {
+    /// Require fresh animated GIF or HEVC MOV evidence for each Photos original.
+    AppleVid,
     /// Preserve the existing original-format custody policy.
     Original,
     /// Require the hash-bound Photos original to be an animated GIF.
@@ -3492,6 +3500,8 @@ fn import_modern_lossy_static_tier_with_checkpoint(
     bound_library: Option<&Path>,
     mut checkpoint: Option<&mut WorkingCopyMarker>,
 ) -> Result<Tier2ImportReport> {
+    use crate::delivery_codec_strategy::FastVidOriginal;
+    use crate::delivery_codec_strategy::FastVidOriginal::{AnimatedGif, AppleVid, HevcMov};
     let _photos_import_lock = acquire_photos_import_lock()?;
     let selected = selected_photos_library(bound_library)?;
     if candidates.is_empty() {
@@ -3518,28 +3528,20 @@ fn import_modern_lossy_static_tier_with_checkpoint(
     let original_format = checkpoint.as_deref().and_then(|marker| {
         crate::delivery_codec_strategy::FastVidOriginal::from_strategy(&marker.strategy)
     });
-    let gif_originals = matches!(
-        original_format,
-        Some(crate::delivery_codec_strategy::FastVidOriginal::AnimatedGif)
-    );
-    let mov_originals = matches!(
-        original_format,
-        Some(crate::delivery_codec_strategy::FastVidOriginal::HevcMov)
-    );
     let previous = previous_tier2_preparation_submissions(checkpoint.as_deref());
     let admissions = checkpoint
         .as_deref()
         .map(crate::fast_img_store::read_admission_plan)
         .transpose()?
         .flatten();
-    let gif_names = if let Some(original) = original_format.filter(|_| {
+    let (gif_names, mov_names) = if let Some(original) = original_format.filter(|_| {
         checkpoint
             .as_deref()
             .and_then(|marker| marker.processing_contract.as_ref())
             .is_some_and(|contract| contract.schema == 2)
     }) {
         // Use the complete saved inventory so that removing a sibling cannot rename a pending import.
-        let sources = admissions.as_ref().map_or_else(
+        let sources: Vec<&str> = admissions.as_ref().map_or_else(
             || {
                 base_candidates
                     .iter()
@@ -3548,15 +3550,19 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             },
             |plan| plan.keys().map(String::as_str).collect(),
         );
-        corrected_original_import_names(
-            src_dir,
-            sources,
-            original.format().canonical_extension().ok_or_else(|| {
-                ImgQualityError::AnalysisError("Original format lacks a canonical extension".into())
-            })?,
-        )?
+        let gifs = if matches!(original, AnimatedGif | AppleVid) {
+            corrected_original_import_names(src_dir, sources.clone(), "gif")?
+        } else {
+            BTreeMap::new()
+        };
+        let movs = if matches!(original, HevcMov | AppleVid) {
+            corrected_original_import_names(src_dir, sources, "mov")?
+        } else {
+            BTreeMap::new()
+        };
+        (gifs, movs)
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
 
     for (index, mut candidate) in base_candidates.into_iter().enumerate() {
@@ -3626,7 +3632,21 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Ok(observed)
         });
-        let gif_name = gif_names.get(&candidate.rel_path).map(String::as_str);
+        let gif_originals = match original_format {
+            Some(FastVidOriginal::AnimatedGif) => true,
+            Some(FastVidOriginal::AppleVid) => {
+                crate::media_meta_utils::is_verified_gif(&candidate.path)?
+            }
+            _ => false,
+        };
+        let mov_originals = original_format.is_some() && !gif_originals;
+        let gif_name = if mov_originals {
+            &mov_names
+        } else {
+            &gif_names
+        }
+        .get(&candidate.rel_path)
+        .map(String::as_str);
         if mov_originals || (gif_originals && !matches!(traced_xmp, Ok(Some(_)))) {
             let transport = traced_xmp.and_then(|xmp| {
                 if mov_originals && xmp.is_some() {
@@ -4211,6 +4231,87 @@ fn apply_tier2_enriched_delivery_proofs(
             "tier-2 sidecar metadata delivered inside the verified Photos original"
         );
     }
+    Ok(())
+}
+
+/// Deliver a playback-verified GIF with its own durable Photos submission identity.
+/// The modern animation remains the authority for the source bytes and is always retained.
+pub fn import_verified_animation(
+    root: &Path,
+    source_rel: &str,
+    source_hash: &str,
+    gif: &Path,
+    library: Option<&Path>,
+) -> anyhow::Result<()> {
+    let _lock = acquire_photos_import_lock()?;
+    let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
+    let selected = selected_photos_library(library)?;
+    #[cfg(target_os = "macos")]
+    let observed = native_checkpoint::discover_open_databases(selected.as_deref())?;
+    #[cfg(not(target_os = "macos"))]
+    let observed = active_photos_library_databases()?;
+    let active = active_photos_library_from_databases(&observed)?;
+    if let Some(bound) = &selected {
+        require_selected_photos_database(bound, &observed)?;
+    }
+    let selected = Some(active);
+    let source = root.join(source_rel);
+    crate::pipeline::verification::verify_regular_file_blake3(&source, source_hash)?;
+    require_animated_gif(gif)?;
+    let delivery_hash = crate::common_utils::calculate_blake3_hash(gif)?;
+    #[cfg(target_os = "macos")]
+    clear_generated_import_quarantine(gif, &delivery_hash)?;
+    let candidate = PhotosImportCandidate {
+        path: gif.to_path_buf(),
+        rel_path: source_rel.to_owned(),
+        album_name: photos_import_album_name(root, source_rel),
+        blake3: delivery_hash.clone(),
+    };
+    let candidates = std::slice::from_ref(&candidate);
+    validate_photos_import_candidates(candidates)?;
+    #[cfg(target_os = "macos")]
+    let mut marker = native_checkpoint::candidate_marker(
+        root,
+        &(
+            "vid-animation-gif-v1",
+            source_rel,
+            source_hash,
+            &candidate.album_name,
+        ),
+        selected.as_deref(),
+    )?;
+    #[cfg(target_os = "macos")]
+    let native = native_checkpoint::try_import_originals(
+        &mut marker,
+        candidates,
+        &BTreeMap::new(),
+        selected.as_deref(),
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let native: Option<LibraryHandle> = None;
+    let handle = match native {
+        Some(handle) => handle,
+        None => import_or_reconcile_modern_lossy_static_candidates(
+            candidates,
+            selected.as_deref(),
+            #[cfg(target_os = "macos")]
+            Some(&mut marker),
+            #[cfg(not(target_os = "macos"))]
+            None,
+            &BTreeMap::new(),
+        )?,
+    };
+    let [asset] = handle.imported_assets.as_slice() else {
+        anyhow::bail!("expected one verified Photos animation");
+    };
+    anyhow::ensure!(
+        handle.import_error_count == 0
+            && asset.rel_path == source_rel
+            && asset.blake3 == delivery_hash,
+        "Photos GIF receipt did not match the verified animation"
+    );
+    reverify_modern_lossy_static_photos_custody(&handle)?;
+    crate::pipeline::verification::verify_regular_file_blake3(&source, source_hash)?;
     Ok(())
 }
 
@@ -5728,15 +5829,20 @@ where
     Ok(Some(recovered_assets))
 }
 
+#[derive(Clone, Copy)]
+struct PhotosBatchPosition {
+    window_start: usize,
+    batch_number: usize,
+    batch_count: usize,
+}
+
 fn import_photos_batch_with_recovery<Q, P, R>(
     marker: &mut WorkingCopyMarker,
     batch_entries: &[PhotosImportPendingEntry],
     transport_entries: &[PhotosImportPendingEntry],
     permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
     fail_fast: bool,
-    window_start: usize,
-    batch_number: usize,
-    batch_count: usize,
+    position: PhotosBatchPosition,
     mut query_assets: Q,
     mut is_quarantined: P,
     reconcile_imports: &mut impl FnMut(&[(PathBuf, String)]) -> Result<String>,
@@ -5816,7 +5922,7 @@ where
         return Err(err);
     }
     tracing::warn!(
-        target: "photos_import", window_start, batch_number, batch_count, %err,
+        target: "photos_import", window_start = position.window_start, batch_number = position.batch_number, batch_count = position.batch_count, %err,
         "Armed Photos request did not produce an accepted response; checking its exact original"
     );
     match reconcile_photos_batch_after_session_failure(
@@ -6389,9 +6495,11 @@ where
                             std::slice::from_ref(transport),
                             Some(permit),
                             fail_fast,
-                            window.start,
-                            batch_number,
-                            batch_count,
+                            PhotosBatchPosition {
+                                window_start: window.start,
+                                batch_number,
+                                batch_count,
+                            },
                             &mut *query_assets,
                             &mut *is_quarantined,
                             reconcile_imports,
@@ -14761,9 +14869,11 @@ end mfbResolveAlbumComponent
                 &pending,
                 None,
                 fail_fast,
-                0,
-                1,
-                1,
+                super::PhotosBatchPosition {
+                    window_start: 0,
+                    batch_number: 1,
+                    batch_count: 1,
+                },
                 &mut |_ids: &[String]| {
                     queries += 1;
                     Ok(Vec::new())
@@ -14859,9 +14969,11 @@ end mfbResolveAlbumComponent
                 &transport,
                 permit,
                 fail_fast,
-                0,
-                1,
-                1,
+                super::PhotosBatchPosition {
+                    window_start: 0,
+                    batch_number: 1,
+                    batch_count: 1,
+                },
                 &mut |ids: &[String]| {
                     assert_eq!(ids, ["UUID-A"]);
                     assert!(crate::common_utils::verification_cache_disabled());
@@ -15203,9 +15315,11 @@ end mfbResolveAlbumComponent
             &pending,
             first_permit,
             false,
-            0,
-            1,
-            1,
+            super::PhotosBatchPosition {
+                window_start: 0,
+                batch_number: 1,
+                batch_count: 1,
+            },
             &mut |_: &[String]| panic!("unsent media cannot have a UUID"),
             &mut |_: &Path| Ok(false),
             &mut |_| panic!("unsent media must not reconcile"),
@@ -15238,9 +15352,11 @@ end mfbResolveAlbumComponent
             &pending,
             permit,
             false,
-            0,
-            1,
-            1,
+            super::PhotosBatchPosition {
+                window_start: 0,
+                batch_number: 1,
+                batch_count: 1,
+            },
             &mut |_: &[String]| panic!("receipt verification follows the successful runner"),
             &mut |_: &Path| Ok(false),
             &mut |_| panic!("successful runner must not reconcile"),

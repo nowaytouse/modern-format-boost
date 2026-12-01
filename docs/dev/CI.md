@@ -1,6 +1,6 @@
 # CI execution scope
 
-**Temporary desktop-only policy:** Linux quality, security-audit, and deep-audit jobs are paused, as is the gated automatic nightly release. Workflow validation and the macOS dispatch2 check remain active. The stable publishing job is paused pending macOS SBOM validation; its macOS build remains available. The standalone nightly workflow retains its macOS build and publishing path. GitHub-managed Dependabot and Dependency Graph are unaffected. The execution scopes below describe the retained configuration for when paused jobs are restored; skipped jobs do not pass their gates.
+**Temporary desktop-only policy:** Linux quality, security-audit, and deep-audit jobs are paused, as is the gated automatic nightly release. Workflow validation and the macOS dispatch2 check remain active. Version tags build the native Pemia app and publish its archive with a CycloneDX inventory for each workspace crate. The standalone nightly workflow retains its macOS build and publishing path. GitHub-managed Dependabot and Dependency Graph are unaffected. The execution scopes below describe the retained configuration for when paused jobs are restored; skipped jobs do not pass their gates.
 
 The quality workflow currently runs workflow validation and, when code checks are selected, the macOS dispatch2 check. Linux quality, security-audit and deep-audit jobs are paused. Their skipped results do not pass release gates. GitHub-managed Dependabot and Dependency Graph remain unaffected.
 
@@ -11,7 +11,7 @@ The quality workflow currently runs workflow validation and, when code checks ar
 | Sunday, 03:17 UTC | Workflow validation and macOS dispatch2; Linux audits and the gated nightly snapshot are paused. |
 | Manual run | Workflow validation and macOS dispatch2; Linux audits and the gated nightly snapshot are paused, including when `full_audit` is enabled. |
 
-In Shanghai time, scheduled checks start at 11:17, subject to runner availability. The default branch is `nightly`. Docs-only pushes retain the existing path exclusion; pull requests still receive their checks. The standalone nightly workflow retains its macOS build and publish path. The stable release workflow retains its macOS build, but publishing is paused pending validation of SBOM generation on macOS.
+In Shanghai time, scheduled checks start at 11:17, subject to runner availability. The default branch is `nightly`. Docs-only pushes retain the existing path exclusion; pull requests still receive their checks. The standalone nightly workflow retains its macOS build and publish path. The release workflow uses Smart Build, checks the bundle signature and exercises IMG and VID with generated local media before publication. Hosted macOS builds use ad-hoc signing.
 
 The following paragraphs describe retained Linux configuration for a future resumption; those checks are currently paused.
 

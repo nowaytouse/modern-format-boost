@@ -491,10 +491,10 @@ mod tests {
 
     #[test]
     fn native_photo_helper_lock_subprocess() {
+        use std::os::fd::AsRawFd;
         let Some(path) = std::env::var_os(TEST_NATIVE_PATH_ENV) else {
             return;
         };
-        use std::os::fd::AsRawFd;
 
         let file = open_lock_file(Path::new(&path)).expect("open native writer lock in helper");
         assert!(try_native_writer_lock(file.as_raw_fd()).expect("lock native writer file"));

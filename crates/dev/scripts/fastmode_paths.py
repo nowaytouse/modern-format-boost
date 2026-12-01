@@ -10,7 +10,7 @@ import os
 import tempfile
 from pathlib import Path
 
-MFB_DEFAULT_HOME_DIRNAME = ".modern_format_boost"
+MFB_DEFAULT_HOME_DIRNAME = ".pemia"
 FAST_IMG_FORCE_SMART_BUILD = False
 
 

@@ -148,16 +148,17 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
         let mut atom = [0u8; 8];
         file.read_exact(&mut atom)?;
         let mut size = u64::from(u32::from_be_bytes([atom[0], atom[1], atom[2], atom[3]]));
-        let mut header_len = 8;
-        if size == 1 {
+        let header_len = if size == 1 {
             if length.saturating_sub(offset) < 16 {
                 break;
             }
             let mut extended = [0u8; 8];
             file.read_exact(&mut extended)?;
             size = u64::from_be_bytes(extended);
-            header_len = 16;
-        }
+            16
+        } else {
+            8
+        };
         if &atom[4..] == b"ftyp" {
             if length.saturating_sub(offset) < header_len + 4 {
                 break;

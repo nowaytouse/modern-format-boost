@@ -23,47 +23,7 @@ lower-priority values. Unknown fields, invalid types, unsupported versions and
 out-of-range settings stop startup with an error. `--no-config` skips files,
 but environment settings and explicit flags still apply.
 
-```sh
-img config show --effective
-img config validate
-vid config show --effective
-vid config validate
-vid --config /path/to/video.json config show --effective
-vid run /path/to/videos --codec av1
-img run /path/to/images --error-mode log-and-continue
-vid --error-mode fail-fast config show --effective
-vid --tool 'ffmpeg=/path/to/tool dir/ffmpeg=custom' config show --effective
-img --tool cjxl=/absolute/path/cjxl config validate
-img config path
-img config init ./preferences.json
-img --config /path/to/preferences.json config show --effective
-img run /path/to/images --allow-database --quality-heuristic
-img fast-img /path/to/images --jpeg-effort-search adaptive --jpeg-effort 8
-img run /path/to/images --jxl-effort 8
-img run /path/to/images --jxl-effort 8 --jxl-distance 0.4
-img fast-img /path/to/images --jpeg-effort-search adaptive --jpeg-effort 11
-img run /path/to/images --jpeg-effort-search full
-img fast-img /path/to/images --jpeg-effort-search full
-img fast-img /path/to/images --strategy avif --avif-speed 6
-img --avif-speed 0 config show --effective
-img fast-img /path/to/images --fallback-policy same-semantics --tool-policy single
-img fast-img /path/to/images --shortest-path --photos-backend native \
-  --photos-import-root Archive --photos-album-name Family \
-  --preserve-folder-structure=false --photos-native-batch-size 250 \
-  --photos-verification-batch-size 500 --photos-adaptive-batching
-```
-
-`config show` prints JSON containing `config` and a `sources` map. It does not
-initialize databases, acquire media locks or process files. Media runs also
-log the resolved configuration. Booleans accept a bare enable flag or an
-explicit `=false`, so a saved opt-in can be disabled for one run.
-`config validate` checks the same effective policy. IMG's `config path` reports the
-user/project/explicit paths and precedence without loading potentially invalid
-files. `config init PATH` atomically creates default JSON at an explicit path;
-an existing file is never replaced. Relative targets are resolved to an absolute
-path before temporary-file creation; the parent must exist. Missing parents,
-empty targets and path-resolution failures are reported without selecting a
-fallback destination. These commands do not access Photos.
+In Pemia, the native host resolves the selected profile and settings and passes the effective values to its private workers. Inspect the captured settings in Processing History to check what a particular run used. Developer fixture invocations below describe the internal protocol.
 
 ## Policy Fields
 
@@ -613,7 +573,7 @@ remain subject to macOS behavior.
 | `img.avif_metadata_policy` | `clear` | Explicit private Fast AVIF removable-metadata policy; currently the only supported value. Does not change standard JXL preservation or authorize source/sidecar deletion. |
 | `img.fallback_policy` | `strict` | `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
 | `vid.codec` | `hevc` | Standard video-run output codec, `hevc` or `av1`. VID `--codec` overrides the file and marks its source CLI. |
-| `tools.policy` | `fallback` | `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
+| `tools.policy` | `single` | `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
 | `tools.paths` | `{}` | Tool-name to absolute executable-path overrides, also accepted as repeated `--tool NAME=PATH` flags. Existing tool health checks still apply. |
 | `performance.mode` | `adaptive` | Shared IMG/VID memory-aware scheduling. `relaxed`, `balanced`, and `tight` request fixed tiers without removing memory safety caps. `--performance` overrides JSON; legacy `MFB_PERF_TIER` remains lower priority. |
 | `photos.backend` | `native` | Requires PhotoKit with a proven target library. `auto` opts into observable AppleScript fallback before import intent; `applescript` explicitly selects compatibility. `photokit` is an alias for `native`. |
@@ -1857,7 +1817,7 @@ returns to that window; there is no debug-window menu item or normal shortcut.
 If macOS delivers an ordinary reopen to a debug instance, it routes the request
 back to the normal window role instead of presenting the debug window.
 Development tools may explicitly start a separate native debug instance with
-`open -n "/path/to/Modern Format Boost.app" --args --debug-window`.
+`open -n "/path/to/Pemia.app" --args --debug-window`.
 There can be one normal main window and one debug main window;
 Settings, History and other child panels do not consume another main-window
 slot. Starting the same role again brings its existing window forward. Role

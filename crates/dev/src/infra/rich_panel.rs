@@ -3,7 +3,7 @@
 
 use crate::infra::process_stream::ProcessorStats;
 use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 
 const BRAND: &str = "\x1b[38;5;39m"; // ~#43a0ff
 const DIM: &str = "\x1b[2m";
@@ -661,27 +661,6 @@ fn render_pipeline_failure_panel(colored: bool, completed_failures: Option<usize
         )
     } else {
         format!("[{heading}] {detail}\n")
-    }
-}
-
-/// Hold terminal open after GUI/double-click failures (mirrors Python keypress
-/// wait).
-pub fn pause_before_gui_exit() {
-    let gui = match std::env::var("MFB_GUI_LAUNCH") {
-        Ok(v) => !v.trim().is_empty() && v != "0",
-        Err(err) => {
-            let _ = err;
-            false
-        }
-    };
-    if gui && io::stdin().is_terminal() {
-        let _ = write!(
-            io::stdout(),
-            "\nPress Enter to exit and close this window..."
-        );
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
     }
 }
 

@@ -6731,13 +6731,15 @@ pub fn delivery_absolute_output_path_or_dot(output: &Path, context: &str) -> Pat
 
 /// Tracing registry filter: honor `RUST_LOG` when valid; audited fallback to
 /// config level.
-#[must_use]
+///
+/// # Errors
+/// Returns an error if the required audit directive cannot be parsed.
 pub fn tracing_registry_env_filter_or_config(
     program_name: &str,
     config_level: tracing::Level,
-) -> tracing_subscriber::EnvFilter {
+) -> anyhow::Result<tracing_subscriber::EnvFilter> {
     use tracing_subscriber::EnvFilter;
-    EnvFilter::try_from_default_env().unwrap_or_else(|err| {
+    let registry = EnvFilter::try_from_default_env().unwrap_or_else(|err| {
         if std::env::var_os("RUST_LOG").is_some() {
             delivery_logging_path_audit(
                 "rust_log_parse",
@@ -6748,9 +6750,10 @@ pub fn tracing_registry_env_filter_or_config(
             );
         }
         EnvFilter::new(format!(
-            "{program_name}={config_level},foundation={config_level}"
+            "{config_level},{program_name}={config_level},foundation={config_level}"
         ))
-    })
+    });
+    Ok(registry.add_directive("mfb::audit=info".parse()?))
 }
 
 /// OS system temp directory — gate-internal SSOT for `std::env::temp_dir()`

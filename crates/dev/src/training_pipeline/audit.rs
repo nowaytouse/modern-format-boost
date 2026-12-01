@@ -196,8 +196,8 @@ fn cache_base_dir() -> PathBuf {
         .or_else(|| optional_env("HOME"))
         .unwrap_or_else(|| ".".to_string());
     let mut path = PathBuf::from(base);
-    if path.file_name().and_then(|n| n.to_str()) != Some(".modern_format_boost") {
-        path.push(".modern_format_boost");
+    if path.file_name().and_then(|n| n.to_str()) != Some(".pemia") {
+        path.push(".pemia");
     }
     path.join("cache")
 }

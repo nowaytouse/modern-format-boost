@@ -19,7 +19,7 @@ fn writes_default_connection_string_to_local_json() -> Result<()> {
 #[test]
 fn keeps_existing_json_connection_when_input_is_empty() -> Result<()> {
     let repo = temp_git_repo()?;
-    let conf_dir = repo.path().join(".modern_format_boost");
+    let conf_dir = repo.path().join(".pemia");
     std::fs::create_dir_all(&conf_dir)?;
     std::fs::write(
         conf_dir.join("local_env.json"),
@@ -34,7 +34,7 @@ fn keeps_existing_json_connection_when_input_is_empty() -> Result<()> {
 #[test]
 fn imports_legacy_shell_connection_when_json_is_missing() -> Result<()> {
     let repo = temp_git_repo()?;
-    let conf_dir = repo.path().join(".modern_format_boost");
+    let conf_dir = repo.path().join(".pemia");
     std::fs::create_dir_all(&conf_dir)?;
     std::fs::write(
         conf_dir.join("local_env.sh"),
@@ -61,12 +61,7 @@ fn eof_cancels_without_writing_default_config() -> Result<()> {
 
     run_setup(repo.path(), "")?;
 
-    assert!(
-        !repo
-            .path()
-            .join(".modern_format_boost/local_env.json")
-            .exists()
-    );
+    assert!(!repo.path().join(".pemia/local_env.json").exists());
     Ok(())
 }
 
@@ -92,7 +87,7 @@ fn run_setup(repo: &std::path::Path, stdin: &str) -> Result<()> {
     };
     let mut child = Command::new(bin)
         .current_dir(repo)
-        .env("MFB_HOME_ROOT", repo.join(".modern_format_boost"))
+        .env("MFB_HOME_ROOT", repo.join(".pemia"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -118,7 +113,7 @@ fn run_setup(repo: &std::path::Path, stdin: &str) -> Result<()> {
 }
 
 fn assert_connstr(repo: &std::path::Path, expected: &str) -> Result<()> {
-    let config_path = repo.join(".modern_format_boost/local_env.json");
+    let config_path = repo.join(".pemia/local_env.json");
     let data: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
     assert_eq!(
         data.get("MFB_PG_CONNSTR").and_then(Value::as_str),
@@ -128,7 +123,7 @@ fn assert_connstr(repo: &std::path::Path, expected: &str) -> Result<()> {
 }
 
 fn assert_private_mode(repo: &std::path::Path) -> Result<()> {
-    let config_path = repo.join(".modern_format_boost/local_env.json");
+    let config_path = repo.join(".pemia/local_env.json");
     let mode = std::fs::metadata(&config_path)?.permissions();
     #[cfg(unix)]
     {

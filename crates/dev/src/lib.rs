@@ -26,7 +26,6 @@ pub mod infra {
     pub mod signal_handlers;
     pub mod sqlite_backup;
     pub mod system_checks;
-    pub mod terminal_input;
     pub mod training_scan;
     pub mod training_session_audit;
     pub mod ui_tokens;

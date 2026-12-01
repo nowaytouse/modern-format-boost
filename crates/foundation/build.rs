@@ -28,11 +28,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
         let home_root = std::env::var("MFB_HOME_ROOT")
             .map(std::path::PathBuf::from)
-            .or_else(|_| {
-                std::env::var("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join(".modern_format_boost"))
-            })
-            .unwrap_or_else(|_| std::env::temp_dir().join(".modern_format_boost"));
+            .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".pemia")))
+            .unwrap_or_else(|_| std::env::temp_dir().join(".pemia"));
         let tmp_lib = home_root.join(".tmp_lib");
         if tmp_lib.exists() {
             println!("cargo:rustc-link-search=native={}", tmp_lib.display());

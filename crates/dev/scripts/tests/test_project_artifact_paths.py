@@ -40,7 +40,7 @@ class TestProjectArtifactPaths(unittest.TestCase):
             root = Path(temp_dir)
             app_dylib = (
                 root
-                / "Modern Format Boost.app"
+                / "Pemia.app"
                 / "Contents"
                 / "Frameworks"
                 / mfb_dylib.rust_dylib_filename()
@@ -65,10 +65,10 @@ class TestProjectArtifactPaths(unittest.TestCase):
             root = Path(temp_dir)
             lib_name = mfb_dylib.rust_dylib_filename()
             app_dylib = (
-                root / "Modern Format Boost.app" / "Contents" / "Frameworks" / lib_name
+                root / "Pemia.app" / "Contents" / "Frameworks" / lib_name
             )
             release_dylib = root / "target" / "release" / lib_name
-            artifact_dir = root / ".modern_format_boost" / "artifacts"
+            artifact_dir = root / ".pemia" / "artifacts"
             app_dylib.parent.mkdir(parents=True)
             release_dylib.parent.mkdir(parents=True)
             app_dylib.touch()
@@ -79,7 +79,7 @@ class TestProjectArtifactPaths(unittest.TestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {"MFB_HOME_ROOT": str(root / ".modern_format_boost")},
+                    {"MFB_HOME_ROOT": str(root / ".pemia")},
                     clear=False,
                 ),
                 patch.object(mfb_dylib, "ROOT", root),

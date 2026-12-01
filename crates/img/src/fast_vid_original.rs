@@ -33,15 +33,23 @@ pub(super) fn validate_selection(input: &Path) -> Result<()> {
 }
 
 enum OriginalProbe {
-    Eligible,
+    Eligible(foundation::image::format_detect::FormatKind),
     Ignored(IgnoredReason),
 }
 
 fn probe_original(original: FastVidOriginal, path: &Path) -> Result<OriginalProbe> {
     match original {
+        FastVidOriginal::AppleVid => match probe_original(FastVidOriginal::AnimatedGif, path)? {
+            OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope) => {
+                probe_original(FastVidOriginal::HevcMov, path)
+            }
+            result => Ok(result),
+        },
         FastVidOriginal::AnimatedGif => foundation::media_meta_utils::gif_motion(path)
             .map(|motion| match motion {
-                GifMotion::Animated => OriginalProbe::Eligible,
+                GifMotion::Animated => {
+                    OriginalProbe::Eligible(foundation::image::format_detect::FormatKind::Gif)
+                }
                 GifMotion::Still => OriginalProbe::Ignored(IgnoredReason::StaticGif),
                 GifMotion::NotGif => {
                     OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope)
@@ -51,7 +59,7 @@ fn probe_original(original: FastVidOriginal, path: &Path) -> Result<OriginalProb
         FastVidOriginal::HevcMov => foundation::ffprobe::validate_hevc_quicktime_mov(path)
             .map(|valid| {
                 if valid {
-                    OriginalProbe::Eligible
+                    OriginalProbe::Eligible(foundation::image::format_detect::FormatKind::Mov)
                 } else {
                     OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope)
                 }
@@ -75,6 +83,176 @@ fn inspect_originals<'a>(
     }
     progress.finish();
     Ok(())
+}
+
+/// Apply the local archive or distribution profile to one immutable input inventory.
+pub(super) fn local_delivery(options: FastImgRunOptions<'_>) -> Result<()> {
+    use foundation::image::vid_delivery::{deliver_local, target};
+    validate_selection(options.input)?;
+    let distribution = options.strategy == "distribution-vid";
+    let scope = FastImgInputScope::observe(options.input, options.recursive.0)?;
+    anyhow::ensure!(
+        options
+            .planned_scope
+            .is_none_or(|expected| expected == scope.token()),
+        "VID selection changed after preview"
+    );
+    let root = scope.src_root.clone();
+    let (observed, witness) = scope.into_scan();
+    let selection = options.input.canonicalize()?;
+    let beside = std::env::var_os("PEMIA_OUTPUT_NEXT_TO_SOURCE").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    let mut default_name = selection
+        .file_name()
+        .context("select a media folder below the volume root")?
+        .to_os_string();
+    default_name.push("_optimized");
+    let default_root = selection.with_file_name(default_name);
+    let mut counts = (0, 0, 0);
+    let mut ignored = Vec::new();
+    witness.verify_unchanged()?;
+    inspect_originals(&observed, |source| {
+        let path = source.path();
+        let result = (|| -> Result<Option<bool>> {
+            source.verify_regular_file_unchanged()?;
+            if !distribution
+                && matches!(
+                    probe_original(FastVidOriginal::AppleVid, path)?,
+                    OriginalProbe::Eligible(_)
+                )
+            {
+                return Ok(Some(false));
+            }
+            let Some(kind) = target(path, distribution)? else {
+                return Ok(None);
+            };
+            if options.dry_run.0 {
+                return Ok(Some(false));
+            }
+            let relative = path.strip_prefix(&root)?;
+            let output = if beside {
+                path.to_owned()
+            } else {
+                default_root.join(relative)
+            }
+            .with_extension(kind.extension());
+            Ok(Some(deliver_local(path, &output, kind)?))
+        })();
+        match result {
+            Ok(Some(true)) => counts.0 += 1,
+            Ok(Some(false)) => counts.1 += 1,
+            Ok(None) => ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope)),
+            Err(error) => {
+                counts.2 += 1;
+                report_failure(
+                    path,
+                    &fast_img_relative_key(path, &root, "VID").map_err(anyhow::Error::msg)?,
+                    &error.to_string(),
+                );
+            }
+        }
+        Ok(())
+    })?;
+    let ignored = IgnoredInventory::new(
+        &root,
+        ignored,
+        observed.len() - counts.0 - counts.1 - counts.2,
+    )?;
+    ignored.emit_markers_from_environment()?;
+    super::fast_img_result::print_processor_counts(
+        counts.0,
+        counts.1,
+        counts.2,
+        ignored.count(),
+        0,
+    );
+    if counts.2 > 0 {
+        return Err(super::fast_img_result::FileFailures::originals(counts.2).into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ArchiveAnimations {
+    pub(super) delivered: usize,
+    pub(super) retained: usize,
+    pub(super) failed: usize,
+}
+
+impl ArchiveAnimations {
+    pub(super) const fn total(&self) -> usize {
+        self.delivered + self.retained + self.failed
+    }
+}
+
+pub(super) fn archive_animations(
+    root: &Path,
+    candidates: &[AdmittedImageFile],
+    ignored: &mut IgnoredInventory,
+    selected_library: Option<&Path>,
+    dry_run: bool,
+) -> Result<ArchiveAnimations> {
+    use foundation::image::vid_delivery::{Target, deliver_local, target};
+    let observed = candidates
+        .iter()
+        .map(|entry| (entry.path(), entry))
+        .collect::<BTreeMap<_, _>>();
+    let mut outcomes = ArchiveAnimations::default();
+    let mut errors = BTreeMap::new();
+    let animations = ignored.take_vid_animations(|path| match target(path, false) {
+        Ok(Some(Target::Gif)) => true,
+        Ok(_) => false,
+        Err(e) => {
+            errors.insert(path.to_owned(), e);
+            true
+        }
+    });
+    for path in animations {
+        foundation::batch_control::checkpoint()?;
+        let rel =
+            fast_img_relative_key(&path, root, "VID animation").map_err(anyhow::Error::msg)?;
+        let result = (|| -> Result<bool> {
+            if let Some(error) = errors.remove(&path) {
+                return Err(error);
+            }
+            let source = observed
+                .get(path.as_path())
+                .context("VID source not in selected inventory")?;
+            source.verify_regular_file_unchanged()?;
+            if dry_run {
+                return Ok(false);
+            }
+            let hash = source.content_blake3()?;
+            let stage = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            let output = stage
+                .path()
+                .join(path.file_name().context("missing VID filename")?)
+                .with_extension("gif");
+            if !deliver_local(&path, &output, Target::Gif)? {
+                return Ok(false);
+            }
+            foundation::image::fast_img::import_verified_animation(
+                root,
+                &rel,
+                &hash,
+                &output,
+                selected_library,
+            )?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => {
+                outcomes.delivered += 1;
+                tracing::info!(path = %rel, "GIF verified in Photos; modern animation retained");
+            }
+            Ok(false) => outcomes.retained += 1,
+            Err(error) => {
+                outcomes.failed += 1;
+                report_failure(&path, &rel, &format!("{error:#}"));
+            }
+        }
+    }
+    Ok(outcomes)
 }
 
 pub(super) fn verify_local(
@@ -103,7 +281,7 @@ pub(super) fn verify_local(
         let rel =
             fast_img_relative_key(path, &root, "Fast VID original").map_err(anyhow::Error::msg)?;
         match probe_original(original, path) {
-            Ok(OriginalProbe::Eligible) => {
+            Ok(OriginalProbe::Eligible(_)) => {
                 skipped += 1;
                 println!(
                     "[SKIP    ]   {}: {label} original retained in place",
@@ -197,6 +375,7 @@ pub(super) fn scan_originals(
                 ignored.push((
                     path.to_owned(),
                     match original {
+                        FastVidOriginal::AppleVid => IgnoredReason::OutsideCurrentPolicyScope,
                         FastVidOriginal::AnimatedGif => IgnoredReason::OutsideSavedGifTask,
                         FastVidOriginal::HevcMov => IgnoredReason::OutsideSavedMovTask,
                     },
@@ -207,10 +386,10 @@ pub(super) fn scan_originals(
         }
         match probe_original(original, path) {
             Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
-            Ok(OriginalProbe::Eligible) if live_photos.is_live(path)? => {
+            Ok(OriginalProbe::Eligible(_)) if live_photos.is_live(path)? => {
                 ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
             }
-            Ok(OriginalProbe::Eligible) => verified.push(source),
+            Ok(OriginalProbe::Eligible(format)) => verified.push((source, format)),
             Err(error) => {
                 let rel = fast_img_relative_key(path, root, "Fast VID original")
                     .map_err(anyhow::Error::msg)?;
@@ -221,11 +400,11 @@ pub(super) fn scan_originals(
     })?;
     let paths: Vec<_> = verified
         .iter()
-        .map(|source| source.path().to_owned())
+        .map(|(source, _)| source.path().to_owned())
         .collect();
     let sidecars = XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
     let mut originals = Vec::with_capacity(verified.len());
-    for source in verified {
+    for (source, format) in verified {
         foundation::batch_control::checkpoint()?;
         let path = source.path();
         let rel =
@@ -237,7 +416,7 @@ pub(super) fn scan_originals(
             );
             if let Some(xmp) = sidecars.find(path)? {
                 anyhow::ensure!(
-                    original == FastVidOriginal::AnimatedGif,
+                    format == foundation::image::format_detect::FormatKind::Gif,
                     "HEVC MOV has an external XMP companion; original and companion retained together"
                 );
                 foundation::metadata::validate_xmp_sidecar(&xmp)?;
@@ -248,7 +427,7 @@ pub(super) fn scan_originals(
             Ok(blake3) => originals.push(ModernLossyStaticCandidate {
                 path: path.to_owned(),
                 rel_path: rel,
-                format: original.format(),
+                format,
                 blake3,
             }),
             Err(error) => record_failure(&mut failures, source, &rel, &error.to_string()),

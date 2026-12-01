@@ -14,7 +14,7 @@ env:
   RUST_TOOLCHAIN: nightly
   RELEASE_TARGET: aarch64-apple-darwin
   RELEASE_ARTIFACT_NAME: macos-arm64
-  MIGRATED_RUST_BINS: "backfill_directory_scores cache_cleaner check_all collect_optimized create_live_photo database_manager generate_test_media icloud_import install_deps mfb_rust_toolchain normalize_stale_embed_measurement_slots post_training_closure run_training sandbox_validate session_audit setup_private_db start_training_four training_pipeline delivery_heatmap corpus_thresholds smart_build"
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
 
 jobs:
   build:
@@ -96,43 +96,96 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/libstdcxx-fix
-          ln -sf /usr/lib/libc++.1.dylib /tmp/libstdcxx-fix/libstdc++.dylib
-          echo "LIBRARY_PATH=/tmp/libstdcxx-fix${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+          mkdir -p target/.tmp_lib
+          SDK_PATH=$(xcrun --show-sdk-path)
+          ln -sf "${SDK_PATH}/usr/lib/libc++.tbd" target/.tmp_lib/libstdc++.tbd
+          ln -sf "${SDK_PATH}/usr/lib/libc++.tbd" target/.tmp_lib/libstdc++.dylib
+          echo "LIBRARY_PATH=$(pwd)/target/.tmp_lib${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Build release binaries
-        shell: bash
+      - name: Build and verify the native app
+        env:
+          CODESIGN_IDENTITY: "-"
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$RELEASE_TARGET" \
-            -p vid -p img --features "img/system-gmp,vid/system-gmp,foundation/system-gmp"
-          DEV_BIN_ARGS=()
-          for bin in ${MIGRATED_RUST_BINS}; do
-            DEV_BIN_ARGS+=(--bin "${bin}")
-          done
-          cargo build --locked --release --target "$RELEASE_TARGET" -p dev "${DEV_BIN_ARGS[@]}"
+          cargo run --locked --release -p dev --bin smart_build -- --gui
+          codesign --verify --deep --strict Pemia.app
+          ARCHIVE="Pemia-${GITHUB_REF_NAME}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent Pemia.app "$ARCHIVE"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
-      - name: Package artifacts
-        shell: bash
+      - name: Exercise packaged IMG and VID with local synthetic media
+        timeout-minutes: 5
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          workers = Path("Pemia.app/Contents/Resources").resolve()
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
+              root = Path(scratch)
+              state = str(root / "state")
+              env = dict(os.environ, MFB_HOME_ROOT=state, PEMIA_HOME_ROOT=state,
+                         MFB_INVOKER="test-harness", MFB_RUN_ID="release-smoke")
+
+              def process(worker, args, *, succeeded, skipped, ignored):
+                  result = subprocess.run([workers / worker, *args], cwd=root,
+                                          env=dict(env, MFB_INVOCATION_ID=worker),
+                                          text=True, capture_output=True, timeout=90)
+                  print(result.stdout, flush=True)
+                  if result.returncode:
+                      raise RuntimeError(f"{worker} exited {result.returncode}\n{result.stderr}")
+                  counts = re.findall(r"^(Succeeded|Skipped|Ignored|Failed|Unprocessed): (\d+)$",
+                                      result.stdout, re.MULTILINE)
+                  expected = {"Succeeded": succeeded, "Skipped": skipped, "Ignored": ignored,
+                              "Failed": 0, "Unprocessed": 0}
+                  if len(counts) != len(expected) or {k: int(v) for k, v in counts} != expected:
+                      raise RuntimeError(f"{worker} outcome mismatch: {counts}")
+                  return result.stdout
+
+              still = root / "still.jpg"
+              subprocess.run(["magick", "-size", "448x320", "pattern:checkerboard",
+                              "-sampling-factor", "4:4:4", "-quality", "92", still], check=True)
+              original = still.read_bytes()
+              output = root / "output"
+              output.mkdir()
+              process("img", ["run", still, "--no-config", "--output", output],
+                      succeeded=1, skipped=0, ignored=0)
+              (jxl,) = output.iterdir()
+              if jxl.suffix.lower() != ".jxl" or not 0 < jxl.stat().st_size < len(original):
+                  raise RuntimeError("IMG did not deliver a smaller JPEG XL")
+              restored = root / "restored.jpg"
+              subprocess.run(["djxl", jxl, restored], check=True)
+              if still.read_bytes() != original or restored.read_bytes() != original:
+                  raise RuntimeError("JPEG source or its reconstruction differs")
+
+              selection = root / "motion"
+              selection.mkdir()
+              moving, static = selection / "moving.mp4", selection / "single.gif"
+              subprocess.run(["magick", "-size", "16x16", "-delay", "10", "xc:red", "xc:blue",
+                              "-loop", "0", f"GIF:{moving}"], check=True)
+              subprocess.run(["magick", "-size", "16x16", "xc:red", static], check=True)
+              originals = {p.name: p.read_bytes() for p in selection.iterdir()}
+              report = process("vid", ["fast-vid", "--strategy", "apple-vid", "--no-config",
+                                       "--", selection], succeeded=0, skipped=1, ignored=1)
+              (entry,) = [json.loads(line.removeprefix("MFB_FAST_IMG_IGNORED="))
+                          for line in report.splitlines() if line.startswith("MFB_FAST_IMG_IGNORED=")]
+              if entry["source_path"] != static.name or entry["invocation_id"] != "vid":
+                  raise RuntimeError("VID did not attribute its ignored receipt to the static GIF")
+              if originals != {p.name: p.read_bytes() for p in selection.iterdir()}:
+                  raise RuntimeError("VID changed the synthetic originals")
+
+      - name: Build and verify the FluxDown worker
+        env:
+          ARCHS: arm64
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          ARCHIVE="ModernFormatBoost-${TAG}-${RELEASE_ARTIFACT_NAME}.zip"
-          mkdir -p dist
-          for bin in vid img; do
-            cp "target/${RELEASE_TARGET}/release/${bin}" dist/
-          done
-          for bin in ${MIGRATED_RUST_BINS}; do
-            cp "target/${RELEASE_TARGET}/release/${bin}" dist/
-          done
-          mkdir -p dist/crates/dev/scripts
-          cp crates/dev/scripts/{quality_regression_model.py,loop_intent_clustering.py,fastmode_paths.py} \
-            dist/crates/dev/scripts/
-          cp README.md LICENSE dist/
-          mkdir -p dist/docs
-          cp docs/{LICENSING.md,LICENSES.json,THIRD_PARTY_NOTICES.txt} dist/docs/
-          (cd dist && zip -r "../${ARCHIVE}" .)
-          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+          bash integrations/media-router/build-macos.sh "$RUNNER_TEMP/pemia-media-router"
+          "$RUNNER_TEMP/pemia-media-router" --self-test
+          ditto -c -k --keepParent "$RUNNER_TEMP/pemia-media-router" Pemia-FluxDown-macos-arm64.zip
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -157,7 +210,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-arm64
-          path: ModernFormatBoost-*-macos-arm64.zip
+          path: Pemia-*-macos-arm64.zip
           if-no-files-found: error
 
       - name: Upload cosign signatures
@@ -165,13 +218,12 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-arm64-cosign
-          path: ModernFormatBoost-*-macos-arm64.zip.sig
+          path: Pemia-*-macos-arm64.zip.sig
           if-no-files-found: error
 
   release:
     name: Publish Release
     needs: build
-    if: ${{ false && github.event_name != '' }} # Paused: SBOM generation has not been validated on macOS.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -195,21 +247,16 @@ jobs:
       - name: Generate workspace SBOM (CycloneDX)
         run: |
           set -euo pipefail
-          cargo install cargo-cyclonedx --locked
-          cargo cyclonedx --workspace --format json --override-filename sbom
-          mv sbom.json release-assets/sbom.cdx.json
-
-      - name: Stage release assets
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          mkdir -p release-staged
-          cp release-assets/*.zip release-staged/
-          cp release-assets/sbom.cdx.json release-staged/
-          for sig in release-assets/*.zip.sig; do
-            cp "$sig" release-staged/
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo cyclonedx --format json --all --target aarch64-apple-darwin --override-filename pemia-bom
+          for member in foundation img vid dev; do
+            report="crates/$member/pemia-bom.json"
+            jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$report" > /dev/null
+            jq --arg root "path+file://$GITHUB_WORKSPACE/" \
+              'walk(if type == "string" then (if startswith($root) then "./" + ltrimstr($root) else . end) else . end)' \
+              "$report" > "release-assets/$member.cdx.json"
+            jq -e '[.. | strings | select(startswith("path+file://"))] | length == 0' "release-assets/$member.cdx.json" > /dev/null
           done
-          ls -lh release-staged/
 
       - name: Extract version changelog
         run: |
@@ -234,6 +281,6 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body_path: /tmp/release_notes.md
-          files: release-staged/*
+          files: release-assets/*
           fail_on_unmatched_files: true
           token: ${{ secrets.GITHUB_TOKEN }}

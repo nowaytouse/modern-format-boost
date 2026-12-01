@@ -12444,7 +12444,7 @@ fn media_conversion_unified_log_layout_m160() {
 
     let layout = read_hardening_doc(&root, "LOGGING_LAYOUT.md"); // audited: contract test assertion path; panic/expect is test-only failure signal
     assert!(
-        layout.contains("~/.modern_format_boost/logs"),
+        layout.contains("~/.pemia/logs"),
         "LOGGING_LAYOUT must document home log root (M160)"
     );
 }
@@ -18705,9 +18705,7 @@ fn obsolete_blocking_exit_guard_is_not_present() {
         "terminal_exit_guard.py reintroduces blocking GUI exit confirmation"
     );
     assert!(
-        !root
-            .join("crates/.modern_format_boost/.tmp_lib/libstdc++.tbd")
-            .exists(),
+        !root.join("crates/.pemia/.tmp_lib/libstdc++.tbd").exists(),
         "tracked .tmp_lib stubs are CI scratch artifacts, not source"
     );
 }

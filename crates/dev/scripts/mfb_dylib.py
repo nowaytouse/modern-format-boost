@@ -1,6 +1,6 @@
 """Stable ``foundation`` dylib for training lanes (``python_api`` ctypes).
 
-Copies ``target/release`` → ``.modern_format_boost/artifacts/`` when missing or
+Copies ``target/release`` → ``.pemia/artifacts/`` when missing or
 stale so lane workers never keep running an old build after ``cargo rustc -p
 foundation``.
 """
@@ -55,7 +55,7 @@ def app_bundle_dylib_path() -> Path | None:
             if res.is_file():
                 return res
 
-    app_bundle = ROOT / "Modern Format Boost.app"
+    app_bundle = ROOT / "Pemia.app"
     if app_bundle.is_dir():
         fw = app_bundle / "Contents" / "Frameworks" / lib_name
         res = app_bundle / "Contents" / "Resources" / lib_name

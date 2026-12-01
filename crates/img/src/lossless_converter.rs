@@ -217,6 +217,16 @@ fn commit_with_size_check(
                     ));
                 }
             }
+            if let Some(skipped) = foundation::conversion::check_complete_image_savings(
+                input,
+                candidate,
+                input_size,
+                options,
+                format_label,
+            )? {
+                rejected = Some(skipped);
+                return Ok(false);
+            }
             if !options.compress() && !options.require_output_delivery() {
                 return Ok(true);
             }
@@ -590,49 +600,14 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         )
         .is_ok()
         {
-            // ImageMagick fallback succeeded — finalize directly
-            let _output_size = match fs::metadata(temp_output) {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    cleanup_temp_output(temp_output, input);
-                    return FallbackResult::Finalized(Err(anyhow::anyhow!(
-                        "read ImageMagick fallback output metadata: {e}"
-                    )
-                    .into()));
-                }
-            };
-            if let Err(e) = verify_jxl_health(temp_output) {
-                cleanup_temp_output(temp_output, input);
-                return FallbackResult::Finalized(Err(e));
-            }
-            match foundation::conversion::commit_temp_to_output_with_metadata(
+            return FallbackResult::Finalized(finalize_fallback_jxl(
+                input,
                 temp_output,
                 output,
-                options.force(),
-                Some(input),
-            ) {
-                Ok(true) => {
-                    return FallbackResult::Finalized(
-                        finalize_task(
-                            input,
-                            output,
-                            input_size,
-                            LABEL_JXL,
-                            Some("(grayscale ICC fix)"),
-                            options,
-                        )
-                        .map_err(ImgQualityError::IoError),
-                    );
-                }
-                Ok(false) => {
-                    return FallbackResult::Finalized(
-                        TaskResult::skipped_exists(input, output).map_err(ImgQualityError::from),
-                    );
-                }
-                Err(e) => {
-                    return FallbackResult::Finalized(Err(ImgQualityError::IoError(e)));
-                }
-            }
+                input_size,
+                options,
+                "(grayscale ICC fix)",
+            ));
         }
     }
 
@@ -3706,6 +3681,15 @@ fn validate_normalized_png(path: &Path, tool: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct AvifEncodeEvidence<'a> {
+    invocation: Option<&'a mut Option<AvifEncoderInvocation>>,
+    reuse: Option<(
+        &'a jxl_probe_identity::JxlProbeIdentity,
+        &'a mut Option<String>,
+    )>,
+}
+
 fn run_avifenc_with_malformed_xmp_retry(
     input: &Path,
     temp_output: &Path,
@@ -3716,8 +3700,10 @@ fn run_avifenc_with_malformed_xmp_retry(
     operation: &str,
     metadata_retry: &mut AvifencMetadataRetryState,
     progressive: bool,
-    mut invocation: Option<&mut Option<AvifEncoderInvocation>>,
-    reuse: Option<(&jxl_probe_identity::JxlProbeIdentity, &mut Option<String>)>,
+    AvifEncodeEvidence {
+        mut invocation,
+        reuse,
+    }: AvifEncodeEvidence<'_>,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
     let mut command = build_avifenc_command(
         input,
@@ -3954,8 +3940,7 @@ pub fn convert_to_avif_from_encoder_input_with_speed_and_state(
         "official avifenc encode",
         metadata_retry,
         options.avif_progressive(),
-        None,
-        None,
+        AvifEncodeEvidence::default(),
     );
 
     match result {
@@ -4243,10 +4228,12 @@ fn avif_quality_probe(
         "official avifenc quality probe",
         metadata_retry,
         options.avif_progressive(),
-        invocation.as_deref_mut(),
-        reuse
-            .as_ref()
-            .map(|reuse| (reuse.identity, &mut direct_key)),
+        AvifEncodeEvidence {
+            invocation: invocation.as_deref_mut(),
+            reuse: reuse
+                .as_ref()
+                .map(|reuse| (reuse.identity, &mut direct_key)),
+        },
     );
 
     match result {
@@ -4633,8 +4620,10 @@ fn verified_avif_lossless_probe(
         "official avifenc lossless Meme probe",
         metadata_retry,
         options.avif_progressive(),
-        invocation,
-        None,
+        AvifEncodeEvidence {
+            invocation,
+            reuse: None,
+        },
     );
     match result {
         Ok(output) if output.status.success() => {
@@ -4755,6 +4744,7 @@ pub fn finalize_meme_avif_probe_at(
         return Err(error);
     }
 
+    let mut rejected = None;
     if !foundation::conversion::commit_temp_to_output_with_metadata_checked(
         temp_output,
         &output,
@@ -4777,9 +4767,27 @@ pub fn finalize_meme_avif_probe_at(
                     output.display()
                 ))
             })?;
-            Ok(true)
+            // An already-compatible AVIF can be staged unchanged for Photos. Prove the
+            // entire file is identical before admitting an equal-size delivery.
+            if fs::metadata(candidate)?.len() == input_size
+                && foundation::image::format_detect::detect_regular_file_format(source)
+                    .map_err(std::io::Error::other)?
+                    == foundation::image::format_detect::FormatKind::Avif
+                && foundation::common_utils::calculate_blake3_hash(source)
+                    .map_err(std::io::Error::other)?
+                    == expected_content_blake3
+            {
+                return Ok(true);
+            }
+            rejected = foundation::conversion::check_complete_image_savings(
+                source, candidate, input_size, options, LABEL_AVIF,
+            )?;
+            Ok(rejected.is_none())
         },
     )? {
+        if let Some(skipped) = rejected {
+            return Ok(skipped);
+        }
         return Ok(TaskResult::skipped_exists(source, &output)?);
     }
 
@@ -5263,8 +5271,7 @@ pub fn convert_to_avif_lossless(input: &Path, options: &ConvertOptions) -> Resul
         "official avifenc lossless encode",
         &mut metadata_retry,
         options.avif_progressive(),
-        None,
-        None,
+        AvifEncodeEvidence::default(),
     );
 
     match result {
@@ -7617,8 +7624,10 @@ exit 1
             "synthetic AVIF metadata retry",
             &mut AvifencMetadataRetryState::default(),
             true,
-            Some(&mut invocation),
-            None,
+            super::AvifEncodeEvidence {
+                invocation: Some(&mut invocation),
+                reuse: None,
+            },
         )?;
         assert!(output_status.status.success(), "{}", output_status.stderr);
         let receipt = invocation.expect("successful retry must be observed");
@@ -7729,7 +7738,8 @@ exit 1
     }
 
     #[test]
-    fn finalize_meme_avif_probe_accepts_larger_verified_candidate() -> anyhow::Result<()> {
+    fn finalize_meme_avif_probe_requires_smaller_complete_candidate_and_clear_metadata()
+    -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let output_dir = root.path().join("out");
         std::fs::create_dir(&output_dir)?;
@@ -7770,6 +7780,26 @@ exit 1
         };
 
         let content_blake3 = foundation::common_utils::calculate_blake3_hash(&candidate)?;
+        let saved_candidate = fs::read(&candidate)?;
+        let oversized = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &content_blake3,
+            &options,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )?;
+        assert!(oversized.skipped && oversized.output_path.is_none());
+        assert!(source.is_file());
+        // Exercise the successful transaction and subsequent rejected overwrite as well.
+        image::RgbImage::from_fn(256, 128, |x, y| {
+            image::Rgb([
+                x.to_le_bytes()[0],
+                y.to_le_bytes()[0],
+                (x ^ y).to_le_bytes()[0],
+            ])
+        })
+        .save(&source)?;
+        fs::write(&candidate, saved_candidate)?;
         let result = finalize_meme_avif_probe(
             &source,
             &candidate,
@@ -7782,7 +7812,7 @@ exit 1
         assert!(
             result
                 .output_size
-                .is_some_and(|size| size > result.input_size)
+                .is_some_and(|size| size < result.input_size)
         );
         assert!(
             result
@@ -8234,7 +8264,7 @@ exit 1
             Command::new(magick)
                 .args([
                     "-size",
-                    "128x96",
+                    "512x384",
                     "gradient:#123456-#abcdef",
                     "-quality",
                     "57"
@@ -8556,7 +8586,7 @@ exit 1
     }
 
     #[test]
-    fn only_original_jpeg_bitstream_reconstruction_bypasses_size_gate() {
+    fn jpeg_bitstream_reconstruction_skips_payload_comparison_only() {
         let mut options = ConvertOptions::default();
         options.flags.set(ConvertFlags::COMPRESS, true);
         options.flags.set(ConvertFlags::FORCE, true);
@@ -8584,7 +8614,11 @@ exit 1
         }
         let root = tempdir()?;
         let source = root.path().join("unset-orientation.jpeg");
-        image::RgbImage::from_pixel(19, 11, image::Rgb([23, 47, 89])).save(&source)?;
+        image::RgbImage::from_fn(512, 256, |x, y| {
+            let value = ((x / 8 + y / 8) % 2).to_le_bytes()[0] * 200;
+            image::Rgb([value, 47, 89])
+        })
+        .save(&source)?;
         let exiftool = foundation::common_utils::resolve_tool_path("exiftool")
             .ok_or_else(|| anyhow::anyhow!("exiftool unavailable"))?;
         anyhow::ensure!(
@@ -10312,12 +10346,13 @@ exec "$0.real" "$@"
         let tmp = tempdir().expect("tempdir");
         let base = tmp.path().join("base.jpg");
         let src = tmp.path().join("ultrahdr.jpg");
-        image::RgbImage::from_fn(32, 32, |x, y| {
-            image::Rgb([
-                u8::try_from(x * 7).expect("fixture red channel fits in u8"),
-                u8::try_from(y * 7).expect("fixture green channel fits in u8"),
-                u8::try_from((x + y) * 3).expect("fixture blue channel fits in u8"),
-            ])
+        image::RgbImage::from_fn(512, 256, |x, y| {
+            let level = if ((x / 8) + (y / 8)) % 2 == 0 {
+                40
+            } else {
+                210
+            };
+            image::Rgb([level, level, level])
         })
         .save_with_format(&base, image::ImageFormat::Jpeg)
         .expect("write valid base JPEG");
@@ -10566,8 +10601,7 @@ exec "$0.real" "$@"
                 "synthetic_channel_regression",
                 &mut retry_state,
                 true,
-                None,
-                None,
+                super::AvifEncodeEvidence::default(),
             )
             .expect("run avifenc");
             assert!(

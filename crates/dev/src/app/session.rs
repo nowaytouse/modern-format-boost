@@ -189,11 +189,6 @@ impl AppSession {
                 std::env::set_var("MFB_SESSION_ID", &session.stamp);
                 std::env::set_var("MFB_LOG_DIR", session.log_dir.as_os_str());
             }
-            if std::env::var("RUST_LOG").map_or(true, |value| value.trim().is_empty()) {
-                unsafe {
-                    std::env::set_var("RUST_LOG", "trace");
-                }
-            }
         }
         session.append_line(&session.session_log, "SESSION_STARTED")?;
         session.append_line(&session.verbose_log, "SESSION_STARTED")?;
@@ -943,7 +938,7 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
             || summary.fast_img_session_output_bytes.is_some()))
     .then(|| {
         serde_json::json!({
-            "scope": "fast_img_converted_this_run",
+            "scope": if summary.has_video_stats() && !summary.has_image_stats() { "converted_this_run" } else { "fast_img_converted_this_run" },
             "input_bytes": summary.fast_img_session_source_bytes,
             "output_bytes": summary.fast_img_session_output_bytes,
         })

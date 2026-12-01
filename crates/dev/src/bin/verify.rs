@@ -162,7 +162,7 @@ struct Args {
     #[arg(
         long = "strategy",
         default_value = "jxl",
-        value_parser = ["jxl", "avif", "gif", "hevc-mov"],
+        value_parser = ["jxl", "avif", "gif", "hevc-mov", "apple-vid"],
         help = "Delivery strategy: jxl, avif, gif, or hevc-mov."
     )]
     strategy: String,
@@ -788,7 +788,7 @@ fn verify_vid_original_admissions(
                         src == admission.admitted_source_blake3
                             && receipt.is_none_or(|asset| {
                                 matches!(admission.aae, FailedRetrySidecar::Absent)
-                                    && (original == FastVidOriginal::AnimatedGif
+                                    && (original != FastVidOriginal::HevcMov
                                         || matches!(admission.xmp, FailedRetrySidecar::Absent))
                                     && asset.matches_original_xmp(match &admission.xmp {
                                         FailedRetrySidecar::Absent => None,
@@ -961,6 +961,7 @@ fn run_fast_img_delivery_check_for_scope(
     let (delivery_name, ext_name, count_label) = match strategy {
         "jxl" => ("FAST-IMG", "JXL", "FAST_IMG_JXL_ONLY_DELIVERY"),
         "avif" => ("FAST-IMG", "AVIF", "FAST_IMG_AVIF_MEME_DELIVERY"),
+        "apple-vid" => ("VID", "GIF / HEVC MOV", "APPLE_VID_ORIGINAL_DELIVERY"),
         "gif" => ("FAST-VID", "GIF", "FAST_VID_GIF_ORIGINAL_DELIVERY"),
         "hevc-mov" => (
             "FAST-VID",

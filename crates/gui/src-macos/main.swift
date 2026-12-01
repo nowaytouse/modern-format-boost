@@ -9,8 +9,86 @@ let isBackgroundSelfTest = CommandLine.arguments.contains("--self-test")
 private var isDebugWindow: Bool { ApplicationSession.current?.isDebug == true }
 private var guiPreferences: UserDefaults { ApplicationSession.activePreferences }
 private func nativeChildEnvironment() -> [String: String] {
-    ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
+    var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
+    environment["FROM_APP"] = "1"
+    return ResourcePreferences(preferences: guiPreferences).applying(to: environment)
 }
+
+private enum MediaTimeLimit: String, CaseIterable {
+    case ffmpeg, ffprobe
+    var preferenceKey: String { "PemiaTimeout." + rawValue }
+    var environmentKey: String { "MFB_" + rawValue.uppercased() + "_TIMEOUT_SECS" }
+    var labelKey: String { "settings.timeout." + rawValue }
+    var secondsRange: ClosedRange<Int> { self == .ffmpeg ? 30...1_209_600 : 5...600 }
+    var defaultSeconds: Int { self == .ffmpeg ? 7200 : 45 }
+
+    func parse(_ text: String) throws -> Int? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        guard let seconds = Int(value), secondsRange.contains(seconds) else {
+            throw HostError(message: localized("settings.timeout.invalid", localized(labelKey), secondsRange.lowerBound, secondsRange.upperBound))
+        }
+        return seconds
+    }
+}
+
+private struct ResourcePreferences {
+    static let lowMemoryKey = "PemiaLowMemory"
+    var lowMemory = false
+    var timeouts: [MediaTimeLimit: Int] = [:]
+
+    init() {}
+    init(preferences: UserDefaults) {
+        lowMemory = preferences.bool(forKey: Self.lowMemoryKey)
+        for limit in MediaTimeLimit.allCases {
+            let value = preferences.integer(forKey: limit.preferenceKey)
+            if limit.secondsRange.contains(value) { timeouts[limit] = value }
+        }
+    }
+    func save(to preferences: UserDefaults) {
+        preferences.set(lowMemory, forKey: Self.lowMemoryKey)
+        for limit in MediaTimeLimit.allCases { preferences.set(timeouts[limit], forKey: limit.preferenceKey) }
+    }
+    func applying(to inherited: [String: String]) -> [String: String] {
+        var environment = inherited
+        if lowMemory { environment["MFB_LOW_MEMORY"] = "1" }
+        for (limit, seconds) in timeouts { environment[limit.environmentKey] = String(seconds) }
+        return environment
+    }
+}
+
+private enum DeliveryProfile: String, CaseIterable {
+    case apple = "apple-archive", distribution = "local-distribution"
+    static let key = "PemiaDeliveryProfile"
+    static func saved(_ preferences: UserDefaults) -> Self {
+        preferences.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .apple
+    }
+    var title: String { localized("profile." + rawValue) }
+}
+
+private enum DiagnosticLevel: String, CaseIterable {
+    case error, warn, info, debug, trace
+    static let guiKey = "PemiaGuiLogLevel"
+    static let fileKey = "PemiaFileLogLevel"
+    static func saved(_ key: String, _ preferences: UserDefaults) -> Self {
+        preferences.string(forKey: key).flatMap(Self.init(rawValue:)) ?? (key == guiKey ? .warn : .debug)
+    }
+    func shows(_ line: String) -> Bool {
+        switch LogTone.classify(line) {
+        case .failure, .result, .stage: return true
+        case .warning: return self != .error
+        case .muted, .normal:
+            let prefix = LogTone.message(line).split(whereSeparator: \.isWhitespace).prefix(2)
+            if prefix.contains("TRC") || prefix.contains("TRACE") { return self == .trace }
+            if prefix.contains("DBG") || prefix.contains("DEBUG") { return self == .debug || self == .trace }
+            return self == .info || self == .debug || self == .trace
+        }
+    }
+}
+
+private let previewPreferenceKey = "PemiaDeveloperPreview"
+private let adjacentPreferenceKey = "PemiaSaveBesideSource"
+private let outputParentPreferenceKey = "PemiaLocalOutputParent"
 
 private let processorName = "drag_and_drop_processor"
 private let maxProcessLogChunkBytes = 64 * 1024
@@ -201,8 +279,7 @@ private var appVersion: String {
 }
 
 private var historyDirectory: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".modern_format_boost/logs", isDirectory: true)
+    ApplicationSession.productionStateRoot.appendingPathComponent("logs", isDirectory: true)
 }
 
 private func initialHistoryDirectory(
@@ -234,7 +311,7 @@ private func bundledLicenseText() throws -> String {
           let licenses = document["licenses"] as? [[String: Any]], !licenses.isEmpty else {
         throw HostError(message: localized("error.licenses_missing"))
     }
-    var sections = ["Modern Format Boost · \(appVersion)",
+    var sections = ["Pemia · \(appVersion)",
                     try String(contentsOf: project, encoding: .utf8),
                     try String(contentsOf: nativeNotices, encoding: .utf8)]
     for license in licenses {
@@ -369,6 +446,8 @@ private enum OperationMode: String, CaseIterable {
     case fastImgJxl
     case fastImgAvif
     case fastVid
+    case distributionVid
+    case legacyGif
     case fastVidMov
     case restoreJpeg
     case collect
@@ -387,7 +466,7 @@ private enum OperationMode: String, CaseIterable {
         switch self {
         case .adjacent: nil
         case .fastImgJxl, .fastImgAvif: "fast-img"
-        case .fastVid, .fastVidMov: "fast-vid"
+        case .fastVid, .distributionVid, .legacyGif, .fastVidMov: "fast-vid"
         case .restoreJpeg: "restore-jpeg"
         case .collect: "collect"
         case .compare: "compare"
@@ -403,7 +482,9 @@ private enum OperationMode: String, CaseIterable {
         switch self {
         case .fastImgJxl: "jxl"
         case .fastImgAvif: "avif"
-        case .fastVid: "gif"
+        case .fastVid: "apple-vid"
+        case .distributionVid: "distribution-vid"
+        case .legacyGif: "gif"
         case .fastVidMov: "hevc-mov"
         default: nil
         }
@@ -428,10 +509,10 @@ private enum OperationMode: String, CaseIterable {
         allCases.first { $0.strategy == strategy }
     }
 
-    var isFastVid: Bool { self == .fastVid || self == .fastVidMov }
+    var isFastVid: Bool { [Self.fastVid, .distributionVid, .legacyGif, .fastVidMov].contains(self) }
 
     var explicitStrategyArguments: [String] {
-        guard self != .fastVid, let strategy else { return [] }
+        guard let strategy else { return [] }
         return ["--strategy", strategy]
     }
 
@@ -454,7 +535,7 @@ private enum OperationMode: String, CaseIterable {
                 supportsArchive: true,
                 supportsRetry: true
             )
-        case .fastVid, .fastVidMov:
+        case .fastVid, .distributionVid, .legacyGif, .fastVidMov:
             OperationCapabilities(fixedProcessingMode: .videosOnly, supportsShortestPath: true, supportsResume: true, supportsRetry: true)
         case .restoreJpeg:
             OperationCapabilities(fixedProcessingMode: .imagesOnly)
@@ -507,7 +588,7 @@ struct FastImgCleanupRecoveryResult: Decodable, Equatable {
         guard value.schema_version == 1, validHistoryIdentity(value.run_id),
               [value.source_path, value.output_path].allSatisfy(validFastImgCleanupPath),
               !FastImgDeliveryReceipt.samePath(value.source_path, value.output_path),
-              ["jxl", "avif", "gif", "hevc-mov"].contains(value.strategy),
+              ["jxl", "avif", "gif", "hevc-mov", "apple-vid", "distribution-vid"].contains(value.strategy),
               FastImgFailedRetryAvailable.hash(value.checkpoint_blake3),
               ["removed", "already_absent", "residual", "failed", "verification_blocked"].contains(value.outcome),
               value.verified == (value.outcome != "verification_blocked") else {
@@ -554,6 +635,14 @@ private struct ProcessorRequest {
     var watch = false
     var photosContainer: PhotosAuditContainer?
     var mediaSettings = MediaSettings()
+    var saveBesideSource = false
+    var localOutputParent: String?
+    var outputEnvironment: [String: String] {
+        var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
+        // An empty parent explicitly selects the normal output next to the selected input.
+        result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath ? "" : (localOutputParent ?? "")
+        return result
+    }
 }
 
 private struct FastImgConflictPreview: Decodable {
@@ -933,7 +1022,7 @@ private enum JpegEffortSearchMode: String { case adaptive, full }
 
 private enum ToolPipeline: String, CaseIterable {
     case image, fastImage, video
-    var title: String { self == .image ? "IMG" : (self == .fastImage ? "Fast IMG" : "VID") }
+    var title: String { self == .image ? localized("media.images") : (self == .fastImage ? "IMG" : localized("media.videos")) }
     var preferenceKey: String { "MFBGuiToolPaths_\(rawValue)" }
 }
 
@@ -1194,6 +1283,7 @@ private struct MediaSettings {
     }
 
     private func argumentValue(for field: MediaSetting) -> String? {
+        if [.imgHeuristic, .fastHeuristic, .imgSizeTolerance, .imgSizeToleranceBytes].contains(field) { return nil }
         if field == .imgJpegEffort && image.jpegEffortSearch != .adaptive { return nil }
         if field == .fastJpegEffort && fastImage.jpegEffortSearch != .adaptive { return nil }
         return values[field]
@@ -1357,11 +1447,11 @@ private final class PreflightQuery: @unchecked Sendable {
         }
     }
 
-    func run(_ binary: URL, arguments: [String], timeout: TimeInterval = 30) throws -> Data {
+    func run(_ binary: URL, arguments: [String], environment: [String: String] = [:], timeout: TimeInterval = 30) throws -> Data {
         let child = Process()
         child.executableURL = binary
         child.arguments = arguments
-        child.environment = nativeChildEnvironment()
+        child.environment = nativeChildEnvironment().merging(environment) { _, selected in selected }
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = pipe
@@ -2238,6 +2328,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     private enum SearchDestination: Equatable {
         case setting(MediaSetting)
         case general(String)
+        case resource(String)
         case about
         case cache
         case tools
@@ -2247,10 +2338,18 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     private let preferences: UserDefaults
     private let applied: () -> Void
     private let interfaceOnly: Bool
+    private let profilePopup = NSPopUpButton()
+    private let guiLevelPopup = NSPopUpButton()
+    private let fileLevelPopup = NSPopUpButton()
+    private let previewToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private var previewRow: NSGridRow?
+    var showProcessingHistory: (() -> Void)?
     private let languagePopup = NSPopUpButton()
     private let appearancePopup = NSPopUpButton()
     private let zoomSlider = NSSlider()
     private let zoomValue = NSTextField(labelWithString: "")
+    private let lowMemoryToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private var timeoutFields: [MediaTimeLimit: NSTextField] = [:]
     private let developerCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private var popups: [MediaSetting: NSPopUpButton] = [:]
     private var textFields: [MediaSetting: NSTextField] = [:]
@@ -2274,8 +2373,6 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     private let avif: Bool
     private let videos: Bool
     private let privacyCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let privacyNote = NSTextField(wrappingLabelWithString: "")
-    private let advanced = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let tabs = NSTabView()
     private let root = NSStackView()
@@ -2285,6 +2382,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     private let searchEmpty = NSTextField(labelWithString: "")
     private var searchHeight: NSLayoutConstraint?
     private var searchMatches: [SearchDestination] = []
+    private var searchRevealedPhotoField: MediaSetting?
     private var fieldSections: [MediaSetting: String] = [:]
     private var tabHeight: NSLayoutConstraint?
     private var grids: [String: NSGridView] = [:]
@@ -2352,9 +2450,10 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         installTab("general", grid: generalSettingsGrid())
         let mediaSections = fastVidOriginals ? ["photos", "performance", "cache"]
             : ["img", "vid", "photos", "performance"] + (developer ? ["developer"] : []) + ["cache"]
-        for section in interfaceOnly ? ["performance"] : mediaSections {
+        for section in interfaceOnly ? ["performance", "cache"] : mediaSections {
             let fields = MediaSetting.allCases.filter { field in
-                if interfaceOnly { return field == .externalToolSnapshot }
+                if [.imgHeuristic, .fastHeuristic, .imgSizeTolerance, .imgSizeToleranceBytes].contains(field) { return false }
+                if interfaceOnly { return section == "cache" ? field.isCache : field == .externalToolSnapshot }
                 if field == .externalToolSnapshot { return section == "performance" && !videos && !fastVidOriginals }
                 if fast && field.isFastImage && !field.appliesToFast(avif: avif) { return false }
                 if field == .performance { return section == "performance" }
@@ -2367,7 +2466,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 if field.isVideo { return section == "vid" && !fast }
                 return section == "img" && !videos && (fast ? field.isFastImage : field.isImage)
             }
-            if fields.isEmpty { continue }
+            if fields.isEmpty && section != "performance" { continue }
             let grid = NSGridView()
             grid.rowSpacing = 8
             grid.columnSpacing = 12
@@ -2480,6 +2579,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 fieldSections[field] = section
                 row.yPlacement = .center
             }
+            if section == "performance" { addResourceControls(to: grid) }
             if section == "img" {
                 if fast && avif {
                     avifMetadataSummary.font = .systemFont(ofSize: 11)
@@ -2502,6 +2602,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 grid.addRow(with: developer ? [NSView(), guide, NSView()] : [NSView(), guide]).yPlacement = .center
             }
             if section == "img" || section == "vid" {
+                let sizePolicy = NSTextField(wrappingLabelWithString: localized("settings.delivery.smaller"))
+                sizePolicy.setAccessibilityLabel(sizePolicy.stringValue)
+                grid.addRow(with: developer ? [NSView(), sizePolicy, NSView()] : [NSView(), sizePolicy])
                 let inspect = NSButton(title: localized("settings.tools.inspect"), target: self, action: #selector(inspectTools(_:)))
                 inspect.tag = section == "vid" ? 1 : 0
                 inspect.image = NSImage(systemSymbolName: "wrench.and.screwdriver", accessibilityDescription: nil)
@@ -2534,24 +2637,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         tabHeight = tabs.heightAnchor.constraint(equalToConstant: 210)
         tabHeight?.isActive = true
         tabs.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        advanced.title = localized("settings.advanced")
-        advanced.target = self
-        advanced.action = #selector(updateVisibility)
-        advanced.isHidden = true
-        root.addArrangedSubview(advanced)
-        privacyCheck.title = localized("privacy.display.title")
-        privacyCheck.toolTip = localized("privacy.display.scope")
-        privacyCheck.setAccessibilityLabel(privacyCheck.title)
-        privacyCheck.setAccessibilityHelp(privacyCheck.toolTip)
-        privacyCheck.state = DisplayPrivacy.enabled(in: preferences) ? .on : .off
-        privacyCheck.target = self
-        privacyCheck.action = #selector(changeDisplayPrivacy)
-        root.addArrangedSubview(privacyCheck)
-        privacyNote.stringValue = localized("privacy.display.scope")
-        privacyNote.font = .systemFont(ofSize: 11)
-        privacyNote.textColor = .secondaryLabelColor
-        root.addArrangedSubview(privacyNote)
-        privacyNote.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+        developerCheck.target = self
+        developerCheck.action = #selector(developerDraftChanged)
+        root.addArrangedSubview(developerCheck)
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
         status.maximumNumberOfLines = 3
@@ -2597,6 +2685,39 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         tabs.addTabViewItem(tab)
     }
 
+    private func addResourceControls(to grid: NSGridView) {
+        lowMemoryToggle.title = localized("settings.low_memory")
+        lowMemoryToggle.toolTip = localized("settings.low_memory.help")
+        lowMemoryToggle.setAccessibilityHelp(lowMemoryToggle.toolTip)
+        grid.addRow(with: [NSView(), lowMemoryToggle]).yPlacement = .center
+        for limit in MediaTimeLimit.allCases {
+            let title = localized(limit.labelKey)
+            let field = NSTextField()
+            field.setAccessibilityLabel(title)
+            field.placeholderString = localized("settings.timeout.default", limit.defaultSeconds)
+            field.toolTip = localized("settings.timeout.help", limit.secondsRange.lowerBound, limit.secondsRange.upperBound)
+            field.setAccessibilityHelp(field.toolTip)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            grid.addRow(with: [NSTextField(labelWithString: title), field]).yPlacement = .center
+            timeoutFields[limit] = field
+        }
+        restoreResourceControls(ResourcePreferences(preferences: preferences))
+    }
+
+    private func restoreResourceControls(_ values: ResourcePreferences) {
+        lowMemoryToggle.state = values.lowMemory ? .on : .off
+        for (limit, field) in timeoutFields { field.stringValue = values.timeouts[limit].map(String.init) ?? "" }
+    }
+
+    private func resourceDraft() throws -> ResourcePreferences {
+        var values = ResourcePreferences()
+        values.lowMemory = lowMemoryToggle.state == .on
+        for limit in MediaTimeLimit.allCases {
+            values.timeouts[limit] = try limit.parse(timeoutFields[limit]?.stringValue ?? "")
+        }
+        return values
+    }
+
     private func generalSettingsGrid() -> NSGridView {
         languagePopup.addItems(withTitles: AppLanguage.allCases.map(\.nativeTitle))
         appearancePopup.addItems(withTitles: AppAppearance.allCases.map(\.localizedTitle))
@@ -2627,7 +2748,25 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         developerCheck.title = localized("option.developer")
         developerCheck.toolTip = localized("settings.developer.help")
         developerCheck.setAccessibilityHelp(developerCheck.toolTip)
+        privacyCheck.title = localized("privacy.display.title")
+        privacyCheck.toolTip = localized("privacy.display.scope")
+        privacyCheck.setAccessibilityHelp(privacyCheck.toolTip)
+        privacyCheck.state = DisplayPrivacy.enabled(in: preferences) ? .on : .off
+        privacyCheck.target = self
+        privacyCheck.action = #selector(changeDisplayPrivacy)
+        profilePopup.addItems(withTitles: DeliveryProfile.allCases.map(\.title))
+        profilePopup.target = self
+        profilePopup.action = #selector(updateVisibility)
+        for popup in [guiLevelPopup, fileLevelPopup] {
+            popup.addItems(withTitles: DiagnosticLevel.allCases.map { localized("level." + $0.rawValue) })
+        }
+        previewToggle.title = localized("option.dry_run")
+        previewToggle.toolTip = localized("option.dry_run.help")
+        previewToggle.setAccessibilityHelp(previewToggle.toolTip)
         let fields: [(String, NSControl, NSView)] = [
+            ("profile.title", profilePopup, profilePopup),
+            ("settings.gui_log_level", guiLevelPopup, guiLevelPopup),
+            ("settings.file_log_level", fileLevelPopup, fileLevelPopup),
             ("field.appearance", appearancePopup, appearancePopup),
             ("field.language", languagePopup, languagePopup),
             ("settings.zoom", zoomSlider, zoomControls),
@@ -2635,7 +2774,8 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         let grid = NSGridView(views: fields.map { key, control, view in
             control.setAccessibilityLabel(localized(key))
             return [NSTextField(labelWithString: localized(key)), view]
-        } + [[NSView(), developerCheck]])
+        } + [[NSView(), privacyCheck], [NSView(), previewToggle]])
+        previewRow = grid.row(at: grid.numberOfRows - 1)
         grid.rowSpacing = 12
         grid.columnSpacing = 14
         grid.column(at: 0).width = 156
@@ -2647,18 +2787,19 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     }
 
     private func aboutSettingsGrid() -> NSGridView {
-        let logo = NSImageView(image: NSApp.applicationIconImage)
+        let logo = NSImageView(image: Bundle.main.url(forResource: "icon", withExtension: "svg").flatMap(NSImage.init(contentsOf:)) ?? NSApp.applicationIconImage)
         logo.imageScaling = .scaleProportionallyUpOrDown
         logo.setAccessibilityElement(false)
         logo.setAccessibilityHidden(true)
         logo.widthAnchor.constraint(equalToConstant: 112).isActive = true
         logo.heightAnchor.constraint(equalToConstant: 112).isActive = true
-        let name = NSTextField(labelWithString: "Modern Format Boost")
+        let name = NSTextField(labelWithString: "Pemia")
         name.font = .systemFont(ofSize: 19, weight: .semibold)
         let version = NSTextField(labelWithString: localized("settings.about.version", appVersion))
         version.textColor = .secondaryLabelColor
         let licenses = NSButton(title: localized("settings.about.licenses"), target: self, action: #selector(showLicenses))
-        let details = NSStackView(views: [logo, name, version, licenses])
+        let guide = NSButton(title: localized("button.help"), target: self, action: #selector(showFullGuide))
+        let details = NSStackView(views: [logo, name, version, guide, licenses])
         details.orientation = .vertical
         details.alignment = .centerX
         details.spacing = 8
@@ -2666,6 +2807,16 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         grid.column(at: 0).width = 0
         grid.column(at: 1).xPlacement = .fill
         return grid
+    }
+
+    @objc private func showFullGuide() {
+        if processingGuide == nil { processingGuide = ProcessingGuideController() }
+        processingGuide?.show(relativeTo: panel)
+    }
+
+    @objc private func openProcessingHistory() {
+        cancel()
+        showProcessingHistory?()
     }
 
     @objc private func showLicenses() {
@@ -2700,8 +2851,21 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         languagePopup.selectItem(at: AppLanguage.allCases.firstIndex(of: language) ?? 0)
         appearancePopup.selectItem(at: AppAppearance.allCases.firstIndex(of: appearance) ?? 0)
         developerCheck.state = !defaults && preferences.bool(forKey: developerPreferenceKey) ? .on : .off
+        let profile: DeliveryProfile = defaults ? .apple : .saved(preferences)
+        profilePopup.selectItem(at: DeliveryProfile.allCases.firstIndex(of: profile)!)
+        for (popup, key) in [(guiLevelPopup, DiagnosticLevel.guiKey), (fileLevelPopup, DiagnosticLevel.fileKey)] {
+            let level: DiagnosticLevel = defaults ? (key == DiagnosticLevel.guiKey ? .warn : .debug) : .saved(key, preferences)
+            popup.selectItem(at: DiagnosticLevel.allCases.firstIndex(of: level)!)
+        }
+        previewToggle.state = !defaults && preferences.bool(forKey: previewPreferenceKey) ? .on : .off
+        previewRow?.isHidden = developerCheck.state != .on
         zoomSlider.integerValue = defaults ? defaultInterfaceZoom : savedInterfaceZoom(preferences)
         updateZoomValue()
+    }
+
+    @objc private func developerDraftChanged() {
+        previewRow?.isHidden = developerCheck.state != .on
+        updateVisibility()
     }
 
     @objc private func updateZoomValue() {
@@ -2709,9 +2873,15 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         zoomSlider.setAccessibilityValueDescription(zoomValue.stringValue)
     }
 
-    private func applyInterfacePreferences() {
+    private func applyInterfacePreferences(_ resources: ResourcePreferences) {
+        resources.save(to: preferences)
         let language = AppLanguage.allCases[safe: languagePopup.indexOfSelectedItem] ?? .system
         let appearance = AppAppearance.allCases[safe: appearancePopup.indexOfSelectedItem] ?? .system
+        preferences.set(DeliveryProfile.allCases[profilePopup.indexOfSelectedItem].rawValue, forKey: DeliveryProfile.key)
+        preferences.set(developerCheck.state == .on && previewToggle.state == .on, forKey: previewPreferenceKey)
+        for (popup, key) in [(guiLevelPopup, DiagnosticLevel.guiKey), (fileLevelPopup, DiagnosticLevel.fileKey)] {
+            preferences.set(DiagnosticLevel.allCases[popup.indexOfSelectedItem].rawValue, forKey: key)
+        }
         preferences.set(language.rawValue, forKey: languagePreferenceKey)
         preferences.set(appearance.rawValue, forKey: appearancePreferenceKey)
         preferences.set(developerCheck.state == .on, forKey: developerPreferenceKey)
@@ -2762,6 +2932,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             let section = fieldSections[field] ?? field.section
             return field.title + " · " + localized("settings.section.\(section)")
         case let .general(key): return localized(key) + " · " + localized("settings.section.general")
+        case let .resource(key): return localized(key) + " · " + localized("settings.section.performance")
         case .about: return localized("settings.section.about")
         case .cache: return localized("settings.section.cache")
         case .tools: return localized("settings.tools.title")
@@ -2786,8 +2957,10 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                           "settings.cache.database", "settings.cache.journal", "settings.cache.pages", "settings.cache.backup",
                           "settings.history.path", "settings.history.backup", "settings.history.backup_help",
                           "settings.history.overview", "settings.history.check", "settings.history.check_help"].map { localized($0) }.joined(separator: " ")
-        for key in ["field.appearance", "field.language", "settings.zoom", "option.developer"]
+        for key in ["field.appearance", "field.language", "settings.zoom", "option.developer", "profile.title", "settings.gui_log_level", "settings.file_log_level"]
             where matches(searchTitle(.general(key))) { result.append(.general(key)) }
+        for key in ["settings.low_memory"] + MediaTimeLimit.allCases.map(\.labelKey)
+            where matches(searchTitle(.resource(key))) { result.append(.resource(key)) }
         if matches(localized("settings.section.about") + " " + localized("settings.about.licenses")) {
             result.append(.about)
         }
@@ -2834,7 +3007,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         switch destination {
         case let .setting(field):
             guard let section = fieldSections[field] else { return }
-            if field.isPhotos && field.range != nil { advanced.state = .on }
+            searchRevealedPhotoField = field.isPhotos ? field : nil
             updateVisibility()
             tabs.selectTabViewItem(withIdentifier: section)
             let control: NSView? = (textFields[field] as NSView?) ?? popups[field] ?? toggles[field]
@@ -2842,8 +3015,13 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         case let .general(key):
             tabs.selectTabViewItem(withIdentifier: "general")
             let controls: [String: NSControl] = ["field.appearance": appearancePopup, "field.language": languagePopup,
-                "settings.zoom": zoomSlider, "option.developer": developerCheck]
+                "settings.zoom": zoomSlider, "option.developer": developerCheck, "profile.title": profilePopup, "settings.gui_log_level": guiLevelPopup, "settings.file_log_level": fileLevelPopup]
             if let control = controls[key] { panel.makeFirstResponder(control) }
+        case let .resource(key):
+            tabs.selectTabViewItem(withIdentifier: "performance")
+            if let limit = MediaTimeLimit.allCases.first(where: { $0.labelKey == key }) {
+                panel.makeFirstResponder(timeoutFields[limit])
+            } else { panel.makeFirstResponder(lowMemoryToggle) }
         case .about:
             tabs.selectTabViewItem(withIdentifier: "about")
         case .cache:
@@ -2877,7 +3055,37 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         return false
     }
 
+    private var stateDirectory: URL {
+        let path = nativeChildEnvironment()["MFB_HOME_ROOT"]
+        return path.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil }
+            ?? ApplicationSession.productionStateRoot
+    }
+    private let statePathLabel = NSTextField(labelWithString: "")
+    private let revealStateDirectory = NSButton()
+    private func refreshStateDirectory() {
+        let url = stateDirectory
+        statePathLabel.stringValue = DisplayPrivacy.enabled(in: preferences) ? localized("privacy.display.hidden") : url.path
+        statePathLabel.toolTip = statePathLabel.stringValue
+        revealStateDirectory.isEnabled = FileManager.default.fileExists(atPath: url.path)
+    }
+    @objc private func openStateDirectory() {
+        guard FileManager.default.fileExists(atPath: stateDirectory.path) else { refreshStateDirectory(); return }
+        NSWorkspace.shared.open(stateDirectory)
+    }
+
     private func addCacheRows(to grid: NSGridView) {
+        statePathLabel.lineBreakMode = .byTruncatingMiddle
+        statePathLabel.isSelectable = true
+        statePathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        revealStateDirectory.title = localized("settings.cache.open_state")
+        revealStateDirectory.target = self
+        revealStateDirectory.action = #selector(openStateDirectory)
+        revealStateDirectory.setAccessibilityLabel(localized("settings.cache.open_state"))
+        refreshStateDirectory()
+        grid.addRow(with: [NSTextField(labelWithString: localized("settings.cache.state")), NSStackView(views: [statePathLabel, revealStateDirectory])])
+
+        let history = NSButton(title: localized("button.history"), target: self, action: #selector(openProcessingHistory))
+        grid.addRow(with: [NSView(), history])
         for key in ["path", "database", "journal", "pages", "rebuildable", "retained", "store", "obsolete"] {
             let value = NSTextField(labelWithString: localized("settings.cache.not_loaded"))
             value.isSelectable = true
@@ -3329,6 +3537,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
 
     @objc private func changeDisplayPrivacy() {
         preferences.set(privacyCheck.state == .on, forKey: DisplayPrivacy.preferenceKey)
+        refreshStateDirectory()
         NotificationCenter.default.post(name: DisplayPrivacy.changed, object: preferences)
     }
 
@@ -3356,9 +3565,6 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         guard let section = tabs.selectedTabViewItem?.identifier as? String,
               let grid = grids[section], let tabHeight else { return }
         let about = section == "about"
-        advanced.isHidden = developer || section != "photos"
-        privacyCheck.isHidden = about
-        privacyNote.isHidden = about
         resetButton.isHidden = about
         cancelButton.title = localized("alert.cancel")
         cancelButton.isEnabled = !cacheBusy
@@ -3388,8 +3594,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         panel.contentView?.layoutSubtreeIfNeeded()
         let searchExtras: CGFloat = 36 + (searchResults.isHidden ? 0 : (searchHeight?.constant ?? 0) + 12)
             + (searchEmpty.isHidden ? 0 : 30)
-        let privacyHeight = about ? 0 : privacyCheck.fittingSize.height + privacyNote.fittingSize.height + root.spacing * 2
-        let extras: CGFloat = (advanced.isHidden ? 0 : 32) + (status.isHidden ? 0 : 52) + searchExtras + privacyHeight
+        let extras: CGFloat = developerCheck.fittingSize.height + root.spacing + (status.isHidden ? 0 : 52) + searchExtras
         panel.setContentSize(NSSize(width: 660, height: tabHeight.constant + 76 + extras))
         panel.contentView?.layoutSubtreeIfNeeded()
     }
@@ -3551,6 +3756,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             }
         }
         for (field, popup) in popups {
+            if field == .vidCodec { continue } // The delivery profile owns this choice.
             if field.usesInheritedChoice {
                 settings.values[field] = popup.selectedItem?.representedObject as? String
                 continue
@@ -3584,7 +3790,16 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     @objc private func updateVisibility() {
         sourceGeneration = UUID()
         for (field, row) in rows {
-            row.isHidden = !isApplicable(field) || (field.range != nil && field.isPhotos && !developer && advanced.state != .on)
+            row.isHidden = !isApplicable(field) || (field.range != nil && field.isPhotos && developerCheck.state != .on && searchRevealedPhotoField != field)
+        }
+        if let codec = popups[.vidCodec] {
+            let profile = DeliveryProfile.allCases[safe: profilePopup.indexOfSelectedItem] ?? .apple
+            let value = profile == .apple ? "hevc" : "av1"
+            codec.select(codec.itemArray.first { ($0.representedObject as? String) == value })
+            codec.isEnabled = false
+            codec.toolTip = localized("settings.vidCodec.help")
+            codec.setAccessibilityHelp(codec.toolTip)
+            sourceButtons[.vidCodec]?.isHidden = true
         }
         let photosBackend = draft().values[.photosBackend] ?? inherited[.photosBackend] ?? "auto"
         photosSourceNotice?.isHidden = !["auto", "native"].contains(photosBackend)
@@ -3640,13 +3855,13 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             let generation = sourceGeneration
             let requests: [(String, String, [String])]
             if field.isShared && !fast && !videos {
-                requests = [("IMG", "img", settings.runtimeArguments(fast: false, inheritedOnly: false)),
-                            ("VID", "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
+                requests = [(localized("media.images"), "img", settings.runtimeArguments(fast: false, inheritedOnly: false)),
+                            (localized("media.videos"), "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
             } else if field.isVideo || (field.isShared && videos) {
-                requests = [("VID", "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
+                requests = [(localized("media.videos"), "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
             } else {
                 let useFast = field.isFastImage || field.isPhotos || ((field.isShared || field == .externalToolSnapshot) && fast)
-                requests = [(fastVidOriginals ? "Fast VID" : (useFast ? "Fast IMG" : "IMG"), "img", settings.runtimeArguments(fast: useFast, inheritedOnly: false, avif: avif, fastVidOriginals: fastVidOriginals))]
+                requests = [(fastVidOriginals ? "VID" : (useFast ? "IMG" : localized("media.images")), "img", settings.runtimeArguments(fast: useFast, inheritedOnly: false, avif: avif, fastVidOriginals: fastVidOriginals))]
             }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result {
@@ -3691,6 +3906,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         var settings = draft()
         let section = tabs.selectedTabViewItem?.identifier as? String
         if section == "general" { restoreInterfacePreferences(defaults: true); return }
+        if section == "performance" { restoreResourceControls(ResourcePreferences()) }
         for field in rows.keys where field.section == section || (section == "img" && field.isFastImage && !field.isDeveloper) {
             settings.values.removeValue(forKey: field)
         }
@@ -3739,8 +3955,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         sourceGeneration = UUID()
         do {
             let settings = draft()
+            let resources = try resourceDraft()
             if settings.hasSameOverrides(as: MediaSettings(preferences: preferences)) {
-                applyInterfacePreferences()
+                applyInterfacePreferences(resources)
                 return
             }
             try settings.validate()
@@ -3765,7 +3982,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                     do {
                         try result.get()
                         try settings.save(to: self.preferences)
-                        self.applyInterfacePreferences()
+                        self.applyInterfacePreferences(resources)
                     } catch { NSAlert(error: error).beginSheetModal(for: self.panel) }
                 }
             }
@@ -4035,15 +4252,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             }
             if tabs.selectedTabViewItem?.identifier as? String == "performance",
                let surface = panel.contentView {
-                let privacyHeight = privacyCheck.frame.height + privacyNote.frame.height + root.spacing * 2
-                let snapshotRowHeight = rows[.externalToolSnapshot]?.cell(at: 1).contentView?.fittingSize.height ?? 0
-                guard surface.bounds.height - privacyHeight <= 230 + snapshotRowHeight + grid.rowSpacing else {
-                    throw HostError(message: "Performance settings retained oversized empty space")
-                }
-                let checkbox = privacyCheck.convert(privacyCheck.bounds, to: surface)
-                let note = privacyNote.convert(privacyNote.bounds, to: surface)
-                guard surface.bounds.contains(checkbox), surface.bounds.contains(note), !checkbox.intersects(note) else {
-                    throw HostError(message: "Settings privacy controls clipped or overlapped")
+                guard developerCheck.window == surface.window,
+                      privacyCheck.isDescendant(of: grids["general"]!), !developerCheck.isHidden else {
+                    throw HostError(message: "Settings controls are on the wrong surface")
                 }
             }
             for rowIndex in 0..<grid.numberOfRows {
@@ -4058,7 +4269,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 guard let label = row.cell(at: 0).contentView, let control = row.cell(at: 1).contentView,
                       label.frame.width + 1 >= label.intrinsicContentSize.width,
                       !label.frame.intersects(control.frame) else {
-                    throw HostError(message: "Settings labels overlap or clip")
+                    throw HostError(message: "Settings label in tab \(String(describing: tabs.selectedTabViewItem?.identifier)), row \(rowIndex) overlaps or clips")
                 }
             }
             for (field, popup) in popups where rows[field]?.isHidden == false && popup.window != nil {
@@ -4154,7 +4365,8 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
 
     func validateInterfaceSettingsForSelfTest() throws {
         try validateExternalToolSnapshotForSelfTest()
-        let keys = [zoomPreferenceKey, languagePreferenceKey, appearancePreferenceKey, developerPreferenceKey]
+        let keys = [zoomPreferenceKey, languagePreferenceKey, appearancePreferenceKey, developerPreferenceKey, ResourcePreferences.lowMemoryKey]
+            + MediaTimeLimit.allCases.map(\.preferenceKey)
         let original = keys.map { preferences.object(forKey: $0) }
         defer {
             for (key, value) in zip(keys, original) { preferences.set(value, forKey: key) }
@@ -4171,9 +4383,28 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         updateZoomValue()
         languagePopup.selectItem(at: AppLanguage.allCases.firstIndex(of: .japanese)!)
         appearancePopup.selectItem(at: AppAppearance.allCases.firstIndex(of: .dark)!)
+        let inherited = ["FROM_APP": "1", MediaTimeLimit.ffprobe.environmentKey: "120"]
+        guard ResourcePreferences().applying(to: inherited) == inherited else {
+            throw HostError(message: "Default resource settings masked the worker environment")
+        }
+        for limit in MediaTimeLimit.allCases {
+            guard timeoutFields[limit]?.accessibilityLabel() == localized(limit.labelKey),
+                  matchingSettings(localized(limit.labelKey)).contains(.resource(limit.labelKey)),
+                  try limit.parse(" ") == nil,
+                  try limit.parse(String(limit.secondsRange.upperBound)) == limit.secondsRange.upperBound,
+                  (try? limit.parse(String(limit.secondsRange.lowerBound - 1))) == nil,
+                  (try? limit.parse(String(limit.secondsRange.upperBound + 1))) == nil else {
+                throw HostError(message: "Resource preference control or bounds invalid")
+            }
+            timeoutFields[limit]?.stringValue = "90"
+        }
         developerCheck.state = .on
+        lowMemoryToggle.state = .on
         apply()
-        guard zoomValue.stringValue == localized("settings.zoom.percent", 130),
+        let environment = ResourcePreferences(preferences: preferences).applying(to: inherited)
+        guard environment["FROM_APP"] == "1", environment["MFB_LOW_MEMORY"] == "1",
+              MediaTimeLimit.allCases.allSatisfy({ environment[$0.environmentKey] == "90" }),
+              zoomValue.stringValue == localized("settings.zoom.percent", 130),
               savedInterfaceZoom(preferences) == 130,
               preferences.string(forKey: languagePreferenceKey) == AppLanguage.japanese.rawValue,
               preferences.string(forKey: appearancePreferenceKey) == AppAppearance.dark.rawValue,
@@ -4488,16 +4719,16 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
 
     private func validateSearchForSelfTest() throws {
         let original = draft()
-        let wasAdvanced = advanced.state
+        let wasAdvanced = developerCheck.state
         defer {
             search.stringValue = ""
-            advanced.state = wasAdvanced
+            developerCheck.state = wasAdvanced
             restore(original)
         }
         var settings = MediaSettings()
         settings.values = [.photosBackend: "native", .photosAdaptive: "true", .photosAlbum: "Unsaved album"]
         restore(settings)
-        advanced.state = .off
+        developerCheck.state = .off
         updateVisibility()
         let before = draft().values
         search.stringValue = MediaSetting.photosVerificationBatch.title
@@ -4514,7 +4745,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         guard control(search, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))),
               tabs.selectedTabViewItem?.identifier as? String == "photos",
               rows[.photosVerificationBatch]?.isHidden == false,
-              search.stringValue.isEmpty, draft().values == before else {
+              developerCheck.state == .off, search.stringValue.isEmpty, draft().values == before else {
             throw HostError(message: "Search navigation changed settings or failed to reveal the destination")
         }
         search.stringValue = "no-such-setting-948217"
@@ -5162,25 +5393,7 @@ private enum ProcessorCommand {
         return arguments
     }
 
-    static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
 
-    static func terminalShellCommand(binary: URL, arguments: [String]) throws -> String {
-        guard binary.isFileURL else { throw HostError(message: localized("error.backend_local")) }
-        let target = arguments.last.map(URL.init(fileURLWithPath:))
-        let workingDirectory: URL
-        if let target,
-           (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        {
-            workingDirectory = target.deletingLastPathComponent()
-        } else {
-            workingDirectory = target?.deletingLastPathComponent()
-                ?? binary.deletingLastPathComponent()
-        }
-        return "cd \(shellQuote(workingDirectory.path)) && "
-            + ([binary.path] + arguments).map(shellQuote).joined(separator: " ")
-    }
 }
 
 private func conciseProcessLog(_ text: String) -> String? {
@@ -6012,6 +6225,12 @@ private struct BatchResults {
         }
     }
 
+    private var fastVideo = false
+    private var fastCounts: (outcomes: [Int?], pending: Int?)? {
+        guard let key = singleFastCountKey(videoStrategy: fastVideo, imageActive: totals["img"] != nil,
+                videoActive: totals["vid"] != nil), let counts = totals[key], pendingTotals.keys.contains(key) else { return nil }
+        return (counts, pendingTotals[key] ?? nil)
+    }
     private(set) var totals: [String: [Int?]] = [:]
     private(set) var pendingTotals: [String: Int?] = [:]
     private(set) var hasFailure = false
@@ -6085,8 +6304,7 @@ private struct BatchResults {
               processExit == 0, let request = failedRetryRequest, let reused = failedRetryFinalized ?? failedRetryReused,
               request.sameRequest(as: reused), reused.runId == runID, fastDeliveries.isEmpty,
               outputCleanups.isEmpty, !outputCleanupInvalid, !fastDeliveryInvalid,
-              workerExitCodes == [0], totals.count == 1, totals["img"] == [0, 0, 0, 0],
-              pendingTotals.count == 1, (pendingTotals["img"] ?? nil) == 0 else { return false }
+              workerExitCodes == [0], let counts = fastCounts, counts.outcomes == [0, 0, 0, 0], counts.pending == 0 else { return false }
         return true
     }
 
@@ -6197,8 +6415,8 @@ private struct BatchResults {
         guard let request, request.operationMode.isFastVid, !request.shortestPath, !request.dryRun,
               exitedNormally, let processExit, hasCompleteCountReport, !mandatoryEvidenceConflict,
               !fastDeliveryInvalid, !outputCleanupInvalid, fastDeliveries.isEmpty, outputCleanups.isEmpty,
-              totals.count == 1, let img = totals["img"], img[0] == 0, let kept = img[1], let failed = img[2],
-              (pendingTotals["img"] ?? nil) == 0, workerExitCodes == [Int(processExit)],
+              let counts = fastCounts, let succeeded = counts.outcomes[0], succeeded >= 0, let kept = counts.outcomes[1], let failed = counts.outcomes[2],
+              counts.pending == 0, workerExitCodes == [Int(processExit)],
               photosQuarantineBlocked == nil, unavailableVerification == nil,
               failed == 0 ? (processExit == 0 && completedFileErrors == nil)
                           : (processExit == 1 && completedFileErrors == failed) else { return nil }
@@ -6209,11 +6427,11 @@ private struct BatchResults {
         guard processExit == 1, exitedNormally, !mandatoryEvidenceConflict,
               hasCompleteCountReport, !fastDeliveryInvalid, !outputCleanupInvalid,
               let count = photosQuarantineBlocked, completedFileErrors == nil,
-              workerExitCodes == [2], totals.count == 1, let img = totals["img"],
+              workerExitCodes == [2], let counts = fastCounts,
               fastDeliveries.count == 1, let receipt = fastDeliveries.first,
               receipt.photosQuarantineBlocked == count,
               FastDelivery.samePath(receipt.sourceDirectory, source),
-              img == receipt.counts, (pendingTotals["img"] ?? nil) == receipt.unprocessed,
+              counts.outcomes == receipt.counts, counts.pending == receipt.unprocessed,
               receipt.hasBlockedOutputCleanup(outputCleanups) else { return nil }
         return count
     }
@@ -6222,14 +6440,14 @@ private struct BatchResults {
         guard processExit == 1, exitedNormally, !mandatoryEvidenceConflict,
               hasCompleteCountReport, !fastDeliveryInvalid, !outputCleanupInvalid,
               completedFileErrors == nil, photosQuarantineBlocked == nil,
-              workerExitCodes == [2], totals.count == 1, let img = totals["img"],
+              workerExitCodes == [2], let counts = fastCounts,
               fastDeliveries.count == 1, let receipt = fastDeliveries.first,
               receipt.primaryVerificationComplete == true, !receipt.primaryCleanupComplete,
               !receipt.isDeferred, receipt.finalPhotosQuarantineCount == nil,
               receipt.finalizationError?.isEmpty == false, receipt.photosVerified == 0,
               receipt.unprocessed > 0, receipt.unprocessed == pendingCount,
               FastDelivery.samePath(receipt.sourceDirectory, source),
-              img == receipt.counts, (pendingTotals["img"] ?? nil) == receipt.unprocessed,
+              counts.outcomes == receipt.counts, counts.pending == receipt.unprocessed,
               receipt.hasBlockedOutputCleanup(outputCleanups) else { return false }
         return true
     }
@@ -6239,8 +6457,8 @@ private struct BatchResults {
               !mandatoryEvidenceConflict, integrityIssueCount == nil, unavailableVerification == nil,
               photosQuarantineBlocked == nil, completedFileErrors == nil, !fastDeliveryInvalid,
               !outputCleanupInvalid, fastDeliveries.count == 1, let receipt = fastDeliveries.first,
-              totals.count == 1, let img = totals["img"], pendingTotals.count == 1 else { return false }
-        return receipt.confirmsEmptyDiscovery(counts: img, pending: pendingTotals["img"] ?? nil,
+              let counts = fastCounts, pendingTotals.count == 1 else { return false }
+        return receipt.confirmsEmptyDiscovery(counts: counts.outcomes, pending: counts.pending,
             selection: selection, runID: runID, cleanups: outputCleanups)
     }
 
@@ -6248,8 +6466,8 @@ private struct BatchResults {
         guard let processExit, exitedNormally, !mandatoryEvidenceConflict,
               photosQuarantineBlocked == nil, unavailableVerification == nil,
               !isIncomplete, !fastDeliveryInvalid, !fastDeliveries.isEmpty,
-              !fastDeliveries.contains(where: \.hasEmptyDiscovery), totals.keys.allSatisfy({ $0 == "img" }), pendingTotals.count == 1,
-              let img = totals["img"], let pending = pendingTotals["img"] ?? nil,
+              !fastDeliveries.contains(where: \.hasEmptyDiscovery), pendingTotals.count == 1,
+              let counts = fastCounts, let pending = counts.pending,
               pending == 0, pending == fastDeliveryCount(\.unprocessed),
               fastDeliveries.allSatisfy({ (!photos || ($0.failuresOutsideRetryInventory ?? 0) == 0)
                   && $0.finalizationError == nil && $0.failedSourcesRetained == $0.failed
@@ -6270,7 +6488,7 @@ private struct BatchResults {
                   }) else { return false }
         }
         for index in 0..<4 {
-            guard img[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) else { return false }
+            guard counts.outcomes[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) else { return false }
         }
         if photos, fastDeliveryCount(\.photosVerified) != successes { return false }
         // A file-failure exit is expected; a crash or another exit must not inherit its safe verdict.
@@ -6285,8 +6503,8 @@ private struct BatchResults {
               !fastDeliveryInvalid, !outputCleanupInvalid, fastDeliveries.count == 1,
               let receipt = fastDeliveries.first, receipt.hasMixedDeliveryFacts,
               FastDelivery.samePath(receipt.sourceDirectory, source), outputCleanups.count == 1,
-              receipt.hasBlockedOutputCleanup(outputCleanups), totals.count == 1, let img = totals["img"], img == receipt.counts,
-              (pendingTotals["img"] ?? nil) == 0, workerExitCodes == [1],
+              receipt.hasBlockedOutputCleanup(outputCleanups), let counts = fastCounts, counts.outcomes == receipt.counts,
+              counts.pending == 0, workerExitCodes == [1],
               completedFileErrors == nil || completedFileErrors == receipt.failed else { return false }
         return true
     }
@@ -6295,8 +6513,8 @@ private struct BatchResults {
         guard photos, processExit == 1, exitedNormally, !mandatoryEvidenceConflict,
               completedFileErrors == nil, photosQuarantineBlocked == nil, unavailableVerification == nil,
               !isIncomplete, !fastDeliveryInvalid, fastDeliveries.count == 1,
-              fastDeliveries.contains(where: \.isDeferred), totals.keys.allSatisfy({ $0 == "img" }),
-              pendingTotals.count == 1, let img = totals["img"], let pending = pendingTotals["img"] ?? nil,
+              fastDeliveries.contains(where: \.isDeferred),
+              pendingTotals.count == 1, let counts = fastCounts, let pending = counts.pending,
               pending == fastDeliveryCount(\.unprocessed), workerExitCodes.count == fastDeliveries.count,
               fastDeliveries.allSatisfy({ FastImgDeliveryReceipt.samePath($0.sourceDirectory, source) && $0.failedSourceVerificationError == nil
                   && $0.failedSourcesRetained == $0.failed && $0.failedSourcesVerified == $0.failed
@@ -6305,7 +6523,7 @@ private struct BatchResults {
               zip(workerExitCodes, fastDeliveries).allSatisfy({ code, report in
                   code == (report.isDeferred ? 2 : report.failed > 0 ? 1 : 0)
               }) else { return false }
-        return (0..<4).allSatisfy { index in img[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) }
+        return (0..<4).allSatisfy { index in counts.outcomes[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) }
     }
 
     mutating func observeMandatoryEvidence(_ line: String) {
@@ -6396,7 +6614,7 @@ private struct BatchResults {
         return parts.joined(separator: " · ")
     }
 
-    mutating func ingest(_ raw: String) -> String? {
+    mutating func ingest(_ raw: String, forFastVideo: Bool = false) -> String? {
         let prefix = "MFB_BATCH_RESULT="
         guard raw.hasPrefix(prefix) else { return nil }
         let decoder = JSONDecoder()
@@ -6410,6 +6628,11 @@ private struct BatchResults {
             }
             return "[WARN] \(localized("result.invalid"))"
         }
+        if forFastVideo && totals.keys.contains(where: { $0 != event.media }) {
+            invalid = true
+            mandatoryEvidenceConflict = true
+        }
+        fastVideo = forFastVideo
         hasFailure = hasFailure || (event.exitCode.map { $0 != 0 } ?? false) || (event.failed ?? 0) > 0
         hasFileFailures = hasFileFailures || (event.failed ?? 0) > 0
         if let code = event.exitCode { workerExitCodes.append(code) }
@@ -6442,7 +6665,8 @@ private struct BatchResults {
         // Counts do not prove delivery or source retention; confirmed receipts control softer styling.
         let tag = (event.failed ?? 0) > 0 ? "FAIL"
             : (event.exitCode != 0 || event.counts.contains { $0 == nil } || (event.unprocessed ?? 0) > 0 ? "WARN" : "SUMMARY")
-        return "[\(tag)] \(event.media.uppercased()): \(summary) (exit=\(count(event.exitCode)))"
+        let mediaLabel = forFastVideo && !invalid ? "VID" : event.media.uppercased()
+        return "[\(tag)] \(mediaLabel): \(summary) (exit=\(count(event.exitCode)))"
     }
 }
 
@@ -7191,6 +7415,7 @@ private func queryPhotosAuditContainers(binary: URL, library: String) throws -> 
     let process = Process()
     process.executableURL = binary
     process.arguments = ["photos-albums", library, "--json"]
+    process.environment = nativeChildEnvironment()
     let combined = Pipe()
     process.standardOutput = combined
     process.standardError = combined
@@ -7398,8 +7623,10 @@ private final class NativeHost {
         process.executableURL = binary
         process.arguments = arguments
         var environment = nativeChildEnvironment()
+        environment["PEMIA_GUI_LOG_LEVEL"] = DiagnosticLevel.saved(DiagnosticLevel.guiKey, guiPreferences).rawValue
+        environment["PEMIA_FILE_LOG_LEVEL"] = DiagnosticLevel.saved(DiagnosticLevel.fileKey, guiPreferences).rawValue
+        environment.merge(request.outputEnvironment) { _, selected in selected }
         environment["MFB_USE_LEGACY_PY"] = "0"
-        environment["FROM_APP"] = "1"
         environment["LC_ALL"] = "en_US.UTF-8"
         environment["LANG"] = "en_US.UTF-8"
         let stdout = Pipe()
@@ -7436,64 +7663,9 @@ private final class NativeHost {
         }
     }
 
-    func terminalCommand(for request: ProcessorRequest) throws -> String {
+    func requestDescription(for request: ProcessorRequest) throws -> String {
         guard !readOnly else { throw HostError(message: localized("debug.preview_only")) }
-        guard let binary = ProcessorLocator.resolve() else {
-            throw HostError(message: ProcessorLocator.missingError())
-        }
-        return try ProcessorCommand.terminalShellCommand(
-            binary: binary,
-            arguments: ProcessorCommand.arguments(from: request),
-        )
-    }
-
-    func openInTerminal(_ request: ProcessorRequest) throws -> String {
-        let command = try terminalCommand(for: request)
-        let shellCommand = "\(command); exec /bin/sh"
-        for (name, executable, arguments) in [
-            ("Ghostty", "/Applications/Ghostty.app/Contents/MacOS/ghostty", ["-e", "/bin/sh", "-c", shellCommand]),
-            ("kitty", "/Applications/kitty.app/Contents/MacOS/kitty", ["/bin/sh", "-c", shellCommand]),
-        ] where FileManager.default.isExecutableFile(atPath: executable) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            if (try? process.run()) != nil { return localized("status.opened_terminal", name) }
-        }
-
-        let scripts: [(String, String)] = [
-            ("iTerm", """
-            on run argv
-                tell application "iTerm"
-                    activate
-                    if (count of windows) = 0 then create window with default profile
-                    tell current window
-                        create tab with default profile
-                        tell current session to write text (item 1 of argv)
-                    end tell
-                end tell
-            end run
-            """),
-            ("Terminal", """
-            on run argv
-                tell application "Terminal"
-                    activate
-                    do script (item 1 of argv)
-                end tell
-            end run
-            """),
-        ]
-        for (name, script) in scripts
-        where name != "iTerm" || FileManager.default.fileExists(atPath: "/Applications/iTerm.app") {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script, shellCommand]
-            do {
-                try process.run()
-                process.waitUntilExit()
-                if process.terminationStatus == 0 { return localized("status.opened_terminal", name) }
-            } catch { continue }
-        }
-        throw HostError(message: localized("error.no_terminal"))
+        return String(decoding: try JSONEncoder().encode(ProcessorCommand.arguments(from: request)), as: UTF8.self)
     }
 
     private func removeControlFile() {
@@ -7675,40 +7847,11 @@ private final class NativeHost {
 }
 
 @MainActor
-private final class NativeDropView: NSVisualEffectView {
-    var onDrop: ((String) -> Void)?
-    var acceptsDrops = true
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        registerForDraggedTypes([.fileURL])
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        acceptsDrops && sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self]) ? .copy : []
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard acceptsDrops, let urls = sender.draggingPasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true],
-        ) as? [URL], let first = urls.first else { return false }
-        onDrop?(first.path)
-        return true
-    }
-}
-
-@MainActor
 private final class AppController: NSObject, NSWindowDelegate {
     private let host = NativeHost()
     private let preferences: UserDefaults
     private let window: NSWindow
-    private let titleLabel = NSTextField(labelWithString: "Modern Format Boost")
+    private let titleLabel = NSTextField(labelWithString: "Pemia")
     private let logo = NSImageView()
     private var logoSize: [NSLayoutConstraint] = []
     private var mainFonts: [(NSControl, NSFont)] = []
@@ -7724,6 +7867,9 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let targetField = NSTextField()
     private let backupLabel = NSTextField(labelWithString: "")
     private let backupField = NSTextField()
+    private let profilePopup = NSPopUpButton()
+    private let profileLabel = NSTextField(labelWithString: "")
+    private let saveBesideCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let processingPopup = NSPopUpButton()
     private let operationPopup = NSPopUpButton()
     private var processingRow: NSGridRow?
@@ -7795,8 +7941,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let options = NSStackView()
     private var optionColumns: [NSStackView] = []
     private let optionsSpacer = NSView()
-    private let openButton = NSButton(title: "", target: nil, action: nil)
-    private let copyButton = NSButton(title: "", target: nil, action: nil)
+
+
     private let runButton = NSButton(title: "", target: nil, action: nil)
     private let historyButton = NSButton(title: "", target: nil, action: nil)
     private lazy var resultNotifier = ProcessingResultNotifier(preferences: preferences,
@@ -7804,7 +7950,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var announcedGate: String?
     private var resultNotificationError: String?
     private let settingsButton = NSButton(title: "", target: nil, action: nil)
-    private let helpButton = NSButton(title: "", target: nil, action: nil)
+
     private var settingsPanel: MediaSettingsPanel?
     private var historyPanel: ProcessingHistoryPanel?
     private var historyRemovalInProgress = false
@@ -7821,7 +7967,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var resolvedHistoryDirectory = historyDirectory
     private let pauseButton = NSButton(title: "", target: nil, action: nil)
     private let stopButton = NSButton(title: "", target: nil, action: nil)
-    private var processingGuide: ProcessingGuideController?
+
     private var closeWhenFinished = false
     private var lastRequest: ProcessorRequest?
     private var sawResumeDecision = false
@@ -7868,6 +8014,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 || (name == "shortestPath" && operation.capabilities.supportsShortestPath)
             control.state = (saved ?? enabledByDefault) ? .on : .off
         }
+        dryRunCheck.state = developerMode && preferences.bool(forKey: previewPreferenceKey) ? .on : .off
         verboseCheck.state = .on
         if operation.capabilities(importToPhotos: shortestPathCheck.state == .on).supportsResume {
             let photos = operation.capabilities.supportsShortestPath && shortestPathCheck.state == .on
@@ -8018,7 +8165,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func configureWindow() {
-        window.title = isDebugWindow ? localized("window.debug_title", appVersion) : "Modern Format Boost · \(appVersion)"
+        window.title = isDebugWindow ? localized("window.debug_title", appVersion) : "Pemia · \(appVersion)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .visible
         window.setContentSize(mainWindowContentSize)
@@ -8026,11 +8173,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         window.tabbingMode = .disallowed
         window.delegate = self
 
-        let root = NativeDropView()
+        let root = NSVisualEffectView()
         root.material = .windowBackground
         root.blendingMode = .behindWindow
         root.state = .active
-        root.onDrop = { [weak self] path in self?.acceptTarget(path) }
         window.contentView = root
 
         logo.image = NSApp.applicationIconImage
@@ -8099,6 +8245,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         backupField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         backupRow.isHidden = true
 
+        profilePopup.target = self
+        profilePopup.action = #selector(profileChanged)
+        saveBesideCheck.target = self
+        saveBesideCheck.action = #selector(saveBesideChanged)
         processingPopup.target = self
         processingPopup.action = #selector(configurationChanged)
         operationPopup.target = self
@@ -8106,6 +8256,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let grid = NSGridView(views: [
             [mediaLabel, processingPopup],
             [operationLabel, operationPopup],
+            [profileLabel, profilePopup],
         ])
         processingRow = grid.row(at: 0)
         grid.rowSpacing = 8
@@ -8113,7 +8264,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         grid.column(at: 0).xPlacement = .leading
         grid.column(at: 0).width = 120
         grid.column(at: 1).xPlacement = .fill
-        for popup in [processingPopup, operationPopup] {
+        for popup in [processingPopup, operationPopup, profilePopup] {
             popup.setContentHuggingPriority(.defaultLow, for: .horizontal)
             popup.widthAnchor.constraint(equalTo: grid.widthAnchor, constant: -132).isActive = true
         }
@@ -8152,7 +8303,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         resumeCheck.setButtonType(.radio)
         freshCheck.setButtonType(.radio)
         optionColumns = [
-            [ultimateCheck, freshCheck, resumeCheck, dryRunCheck],
+            [ultimateCheck, freshCheck, resumeCheck, saveBesideCheck],
             [shortestPathCheck, forceCheck, plainCheck, inPlaceCheck],
             [verboseCheck, archiveCheck, retryCheck, watchCheck],
         ].map { controls -> NSStackView in
@@ -8178,10 +8329,6 @@ private final class AppController: NSObject, NSWindowDelegate {
         commandField.lineBreakMode = .byTruncatingMiddle
         commandField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        openButton.target = self
-        openButton.action = #selector(openInTerminal)
-        copyButton.target = self
-        copyButton.action = #selector(copyCommand)
         runButton.target = self
         runButton.action = #selector(runHere)
         runButton.keyEquivalent = "\r"
@@ -8200,11 +8347,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         preflightButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)
         preflightButton.imagePosition = .imageOnly
         preflightButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        helpButton.target = self
-        helpButton.action = #selector(openHelp)
-        helpButton.bezelStyle = .helpButton
-        helpButton.toolTip = localized("button.help")
-        helpButton.setAccessibilityLabel(localized("button.help"))
+
+
+
+
+
         diagnosticsButton.target = self
         diagnosticsButton.action = #selector(showDiagnostics)
         diagnosticsButton.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: nil)
@@ -8219,8 +8366,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for view in [pauseButton, stopButton, runButton] { primaryActions.addArrangedSubview(view) }
-        for view in [settingsButton, helpButton, historyButton, preflightButton, diagnosticsButton,
-                     openButton, copyButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
+        for view in [settingsButton, preflightButton, diagnosticsButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
         let compactSpacer = NSView()
         compactSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         compactActions.addArrangedSubview(compactSpacer)
@@ -8263,7 +8409,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         copyVisibleLogButton.action = #selector(copyVisibleLog)
         copyVisibleLogButton.bezelStyle = .inline
         copyVisibleLogButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
-        let logToolbar = NSStackView(views: [logDetailsButton, privacyButton, copyVisibleLogButton])
+        let logToolbar = NSStackView(views: [logDetailsButton, copyVisibleLogButton])
         logToolbar.orientation = .horizontal
         logToolbar.spacing = 10
 
@@ -8543,7 +8689,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             return
         }
         do {
-            commandField.stringValue = try host.terminalCommand(for: request())
+            commandField.stringValue = try host.requestDescription(for: request())
             setLocalizedStatus("status.ready")
         } catch {
             commandField.stringValue = ""
@@ -8555,6 +8701,31 @@ private final class AppController: NSObject, NSWindowDelegate {
         saveOption(sender)
         if sender === shortestPathCheck, selectedOperation.capabilities.supportsShortestPath {
             restoreOptions(for: selectedOperation)
+        }
+        configurationChanged()
+    }
+
+    @objc private func profileChanged() {
+        guard let profile = DeliveryProfile.allCases[safe: profilePopup.indexOfSelectedItem] else { return }
+        preferences.set(profile.rawValue, forKey: DeliveryProfile.key)
+        refreshOperationPopup()
+        configurationChanged()
+    }
+
+    @objc private func saveBesideChanged() {
+        if selectedOperation.isFastVid {
+            preferences.set(saveBesideCheck.state == .on, forKey: adjacentPreferenceKey)
+        } else if saveBesideCheck.state == .on {
+            preferences.removeObject(forKey: outputParentPreferenceKey)
+        } else {
+            let panel = NSOpenPanel()
+            panel.title = localized("option.output_parent.choose")
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            if panel.runModal() == .OK, let destination = panel.url {
+                preferences.set(destination.path, forKey: outputParentPreferenceKey)
+            }
         }
         configurationChanged()
     }
@@ -8595,32 +8766,6 @@ private final class AppController: NSObject, NSWindowDelegate {
             for control in [resumeCheck, freshCheck, retryCheck] { saveOption(control) }
         }
         configurationChanged()
-    }
-
-    @objc private func openInTerminal() {
-        guard !isDebugWindow, !restoreFixture, !historyRemovalInProgress,
-              developerMode, configurationControlsEnabled, !privacyEnabled else { return }
-        do {
-            let request = try request()
-            if request.usesCheckpoint, !request.dryRun {
-                previewFastImg(request) { [weak self] approved in
-                    guard let self, !self.privacyEnabled else { return }
-                    do { self.setStatus(try self.host.openInTerminal(approved)) }
-                    catch { self.present(error) }
-                }
-            } else { setStatus(try host.openInTerminal(request)) }
-        }
-        catch { present(error) }
-    }
-
-    @objc private func copyCommand() {
-        guard !isDebugWindow, !privacyEnabled else { return }
-        do {
-            let command = try host.terminalCommand(for: request())
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
-            setLocalizedStatus("status.command_copied")
-        } catch { present(error) }
     }
 
     private func clearBatchLog() {
@@ -8709,6 +8854,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             ?? (privacyEnabled ? localized("button.history") : resolvedHistoryDirectory.path)
         historyButton.setAccessibilityValue(resultNotifier.unreadCount == 0 ? localized("notification.no_new_results")
             : localized("notification.unread_results", String(resultNotifier.unreadCount)))
+        settingsButton.image = NSImage(systemSymbolName: resultNotifier.unreadCount > 0 ? "gearshape.badge" : "gearshape", accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        settingsButton.setAccessibilityValue(historyButton.accessibilityValue())
         if arrangeActions(for: window.contentView?.bounds.width ?? mainWindowContentSize.width) { updateWindowSize() }
     }
 
@@ -8755,14 +8903,13 @@ private final class AppController: NSObject, NSWindowDelegate {
               !historyRemovalInProgress, configurationControlsEnabled else { return }
         do {
             guard let operation = OperationMode.forDelivery(strategy: selection.strategy),
-                  let item = operationPopup.itemArray.first(where: { ($0.representedObject as? String) == operation.rawValue })
-            else { throw HostError(message: localized("error.option_unavailable")) }
-            operationPopup.select(item)
-            operationChanged()
-            targetField.stringValue = selection.sourceDirectory
-            shortestPathCheck.state = operation.capabilities.supportsShortestPath && selection.shortestPath ? .on : .off
-            dryRunCheck.state = .off; watchCheck.state = .off
-            var selected = try request()
+                  let processing = operation.capabilities.fixedProcessingMode else {
+                throw HostError(message: localized("error.option_unavailable"))
+            }
+            // Retries must bind to the recorded strategy even when the current profile differs.
+            var selected = ProcessorRequest(targetPath: selection.sourceDirectory, processingMode: processing,
+                                            operationMode: operation, shortestPath: selection.shortestPath,
+                                            mediaSettings: MediaSettings(preferences: preferences))
             selected.retryFailed = true; selected.retryFailedParent = selection.parentWorkingCopy
             selected.retry = false; selected.resume = false; selected.fresh = false
             selected.archive = selection.archive
@@ -8871,7 +9018,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             let arguments = ["--plan-json", "--mode", mode]
                 + (request.inPlace ? ["--in-place"] : []) + ["--", request.targetPath]
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = Result { try query.run(binary, arguments: arguments) }
+                let result = Result { try query.run(binary, arguments: arguments, environment: request.outputEnvironment) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preflightGeneration == generation else { return }
                     self.preflightQuery = nil
@@ -8909,7 +9056,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             preflightQuery = query
             setLocalizedStatus("preflight.fast.loading")
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = Result { try query.run(binary, arguments: arguments) }
+                let result = Result { try query.run(binary, arguments: arguments, environment: request.outputEnvironment) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preflightGeneration == generation, !self.host.isRunning,
                           !self.historyRemovalInProgress else { return }
@@ -9102,7 +9249,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             try host.setControlState("running")
             setProcessing(true)
             if request.retryFailed { appendLog(localized("retry.history.start")) }
-            else { appendLog("▶︎ \(try host.terminalCommand(for: request))") }
+            else { appendLog("▶︎ \(try host.requestDescription(for: request))") }
             host.startProcessing(request)
         } catch {
             setProcessing(false)
@@ -9135,7 +9282,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func refreshQuarantineResumeControls() {
         updateMetadataSafetyNotice()
         if developerMode, !isDebugWindow {
-            commandField.stringValue = (try? host.terminalCommand(for: request())) ?? ""
+            commandField.stringValue = (try? host.requestDescription(for: request())) ?? ""
         }
     }
 
@@ -9147,7 +9294,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let capabilities = selectedOperation.capabilities(importToPhotos: shortestPathCheck.state == .on)
         if restoreFixture {
             runButton.isEnabled = false
-            openButton.isEnabled = false
+
         }
         preflightButton.isEnabled = configurationControlsEnabled && supportsPreflight
             && !targetField.stringValue.isEmpty
@@ -9165,7 +9312,23 @@ private final class AppController: NSObject, NSWindowDelegate {
         ultimateCheck.state = capabilities.supportsUltimate ? .on : .off
         verboseCheck.state = .on
         verboseCheck.isEnabled = false
-        shortestPathCheck.isEnabled = configurationControlsEnabled && capabilities.supportsShortestPath
+        profilePopup.isEnabled = configurationControlsEnabled
+        let distribution = DeliveryProfile.saved(preferences) == .distribution
+        if distribution { shortestPathCheck.state = .off }
+        let isVID = selectedOperation.isFastVid
+        let outputParent = preferences.string(forKey: outputParentPreferenceKey)
+        let isAdvancedDirectory = selectedOperation == .adjacent && inPlaceCheck.state != .on
+            && !targetField.stringValue.isEmpty && URL(fileURLWithPath: targetField.stringValue).hasDirectoryPath
+        let supportsLocalOutput = isVID || selectedOperation == .fastImgJxl || selectedOperation == .fastImgAvif || isAdvancedDirectory
+        saveBesideCheck.title = localized(isVID ? "option.beside" : "option.output_parent")
+        saveBesideCheck.toolTip = localized(isVID ? "option.beside.help" : "option.output_parent.help")
+        if !isVID, !privacyEnabled, let outputParent { saveBesideCheck.toolTip? += "\n" + outputParent }
+        saveBesideCheck.setAccessibilityHelp(saveBesideCheck.toolTip)
+        saveBesideCheck.isHidden = !supportsLocalOutput || shortestPathCheck.state == .on
+        saveBesideCheck.isEnabled = configurationControlsEnabled
+        saveBesideCheck.state = (isVID ? preferences.bool(forKey: adjacentPreferenceKey) : outputParent == nil) ? .on : .off
+        dryRunCheck.isHidden = true
+        shortestPathCheck.isEnabled = configurationControlsEnabled && capabilities.supportsShortestPath && !distribution
         resumeCheck.isEnabled = configurationControlsEnabled && capabilities.supportsResume
         freshCheck.isEnabled = configurationControlsEnabled && capabilities.supportsResume
         let exposesArchive = capabilities.supportsArchive && selectedOperation != .adjacent
@@ -9183,16 +9346,16 @@ private final class AppController: NSObject, NSWindowDelegate {
         resumeCheck.isHidden = true
         freshCheck.isHidden = true
         retryCheck.isHidden = true
-        shortestPathCheck.isHidden = !capabilities.supportsShortestPath
-        archiveCheck.isHidden = !developerMode || !exposesArchive
+        shortestPathCheck.isHidden = !capabilities.supportsShortestPath || distribution
+        archiveCheck.isHidden = !exposesArchive
         for control in [forceCheck, plainCheck, inPlaceCheck] {
             control.isHidden = !developerMode || !capabilities.supportsStandardOptions
         }
         watchCheck.isHidden = !developerMode || selectedOperation.isFastVid
         watchCheck.isEnabled = configurationControlsEnabled && !watchCheck.isHidden
         if watchCheck.isHidden { watchCheck.state = .off }
-        copyButton.isHidden = !developerMode
-        openButton.isHidden = !developerMode
+
+
         diagnosticsButton.isHidden = !developerMode
         commandField.isHidden = !developerMode
         let backupAvailable = selectedOperation == .collect || selectedOperation == .compare
@@ -9224,8 +9387,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         options.distribution = developerMode ? .fillEqually : .fill
         refreshPrivacyPresentation()
         if isDebugWindow {
-            openButton.isEnabled = false
-            copyButton.isEnabled = false
+
+
             photosScopeButton.isEnabled = false
             dryRunCheck.state = .on
             dryRunCheck.isEnabled = false
@@ -9241,7 +9404,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         case .fastImgJxl:
             key = "metadata.fast_jxl"
         case .fastVid:
-            key = isFastImgPhotosSelection ? "metadata.fast_gif" : "metadata.fast_gif_local"
+            key = "profile.apple-vid.help"
+        case .distributionVid:
+            key = "profile.distribution-vid.help"
         case .fastVidMov:
             key = isFastImgPhotosSelection ? "metadata.fast_mov" : "metadata.fast_mov_local"
         case .adjacent, .mergeXmp:
@@ -9254,6 +9419,12 @@ private final class AppController: NSObject, NSWindowDelegate {
             key = "metadata.backup_compare"
         default:
             key = nil
+        }
+        let art = selectedOperation.isFastVid || (selectedOperation == .adjacent && processingPopup.indexOfSelectedItem == 2) ? "icon-vid" : "icon-img"
+        if logo.identifier?.rawValue != art, let url = Bundle.main.url(forResource: art, withExtension: "svg"), let image = NSImage(contentsOf: url) {
+            logo.identifier = NSUserInterfaceItemIdentifier(art)
+            logo.image = image
+            reveal(logo)
         }
         metadataSafetyLabel.isHidden = key == nil
         metadataSafetyLabel.stringValue = key.map { localized($0) } ?? ""
@@ -9300,7 +9471,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             shortestPath: shortestPathCheck.state == .on,
             resume: developerMode && resumeCheck.state == .on,
             fresh: isFastImgPhotosSelection ? hasExplicitPhotosFreshSelection : developerMode && freshCheck.state == .on,
-            archive: developerMode && archiveCheck.state == .on,
+            archive: !archiveCheck.isHidden && archiveCheck.state == .on,
             retry: developerMode && retryCheck.state == .on,
             force: forceCheck.state == .on,
             dryRun: dryRunCheck.state == .on,
@@ -9312,6 +9483,16 @@ private final class AppController: NSObject, NSWindowDelegate {
         )
         if canResumeConfirmedPhotosQuarantine {
             applyResumeDecision(fresh: false, to: &request, updateOptions: false)
+        }
+        if !saveBesideCheck.isHidden {
+            if selectedOperation.isFastVid {
+                request.saveBesideSource = saveBesideCheck.state == .on
+            } else {
+                request.localOutputParent = preferences.string(forKey: outputParentPreferenceKey)
+            }
+        }
+        if selectedOperation == .adjacent && processing != .imagesOnly {
+            request.mediaSettings.videoCodec = DeliveryProfile.saved(preferences) == .distribution ? .av1 : .hevc
         }
         return request
     }
@@ -9345,8 +9526,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             label.stringValue = field.stringValue.isEmpty ? (field.placeholderString ?? "") : localized("privacy.display.hidden")
         }
         commandField.isHidden = !developerMode || hidden
-        copyButton.isHidden = !developerMode || hidden
-        openButton.isHidden = !developerMode || hidden
+
+
         historyButton.toolTip = hidden ? localized("button.history") : resolvedHistoryDirectory.path
         preflightButton.isEnabled = configurationControlsEnabled && supportsPreflight
             && !targetField.stringValue.isEmpty && !hidden
@@ -9536,7 +9717,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 progressChanged = true
                 continue
             }
-            if let summary = batchResults.ingest(control) {
+            if let summary = batchResults.ingest(control, forFastVideo: lastRequest?.operationMode.isFastVid == true) {
                 diagnosticLogFolder.reset()
                 lastBufferedDiagnostic = nil
                 displayLines.append(developerMode ? "\(line)\n\(summary)" : summary)
@@ -9642,7 +9823,9 @@ private final class AppController: NSObject, NSWindowDelegate {
                 }
             }
         }
-        let displayText = displayLines.joined(separator: "\n")
+        let displayLevel = DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences)
+        let displayText = displayLines.filter(displayLevel.shows).joined(separator: "\n")
+        privateLines = privateLines.filter(displayLevel.shows)
         if progressChanged { refreshFileProgress(now: now) }
         if latestChanged { refreshLatestDiagnostics() }
         var diagnosticsChanged = false
@@ -9786,9 +9969,19 @@ private final class AppController: NSObject, NSWindowDelegate {
         latestDiagnosticsRow.isHidden = !logDetailsExpanded || (latestDiagnostics.failure == nil && latestDiagnostics.warning == nil)
     }
 
+    private func reveal(_ view: NSView) {
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        view.alphaValue = 0.65
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            view.animator().alphaValue = 1
+        }
+    }
+
     @objc private func toggleLogDetails() {
         logDetailsExpanded.toggle()
         updateLogPresentation()
+        if logDetailsExpanded { reveal(logScroll) }
         if !batchOverview.isHidden { refreshBatchOverview() }
     }
 
@@ -10479,12 +10672,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         setHistoryRemovalInProgress(true)
         setProcessing(false)
         runHere()
-        guard !historyRemovalNotice.isHidden, !runButton.isEnabled, !openButton.isEnabled,
+        guard !historyRemovalNotice.isHidden, !runButton.isEnabled,
               !requestClose(), !host.isRunning else {
             throw HostError(message: "History cleanup did not guard media launch and normal quit")
         }
         setHistoryRemovalInProgress(false)
-        guard historyRemovalNotice.isHidden, runButton.isEnabled, openButton.isEnabled else {
+        guard historyRemovalNotice.isHidden, runButton.isEnabled else {
             throw HostError(message: "History cleanup did not restore media controls")
         }
         appendLog("[FAIL] /synthetic/MFB_PRODUCTION_TASK_BUSY.jpg")
@@ -10758,7 +10951,7 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     func validateLocalGIFInspectionForSelfTest() throws {
         lastRequest = ProcessorRequest(targetPath: "/synthetic/gifs", processingMode: .videosOnly, operationMode: .fastVid)
-        let batch = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":2,"failed":1,"ignored":1,"unprocessed":0,"exit_code":1}"#
+        let batch = #"MFB_BATCH_RESULT={"schema_version":1,"media":"vid","succeeded":0,"skipped":2,"failed":1,"ignored":1,"unprocessed":0,"exit_code":1}"#
         appendLog(batch)
         refreshBatchOverview(processExit: 1, exitedNormally: true)
         guard batchOverviewTitle.textColor == .systemRed, batchOverviewDelivery.isHidden else {
@@ -10768,7 +10961,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         refreshBatchOverview(processExit: 1, exitedNormally: true)
         guard batchOverviewTitle.stringValue == localized("result.finished_with_failures"),
               batchOverviewTitle.textColor == .systemOrange, !batchOverviewDelivery.isHidden,
-              batchOverviewDelivery.stringValue == localized("result.gif_kept_count", "2"),
+              batchOverviewDelivery.stringValue == localized("result.vid_kept_count", "2"),
               batchOverviewCleanup.isHidden else {
             throw HostError(message: "A damaged GIF hid the other locally verified originals")
         }
@@ -10996,7 +11189,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let value = { (number: Int?) in number.map(String.init) ?? localized("result.unknown") }
         batchOverviewDelivery.isHidden = !batchResults.hasFastDelivery
         if let skipped = localGIFsKept, skipped > 0 {
-            batchOverviewDelivery.stringValue = localized(lastRequest?.operationMode == .fastVidMov ? "result.mov_kept_count" : "result.gif_kept_count", String(skipped))
+            batchOverviewDelivery.stringValue = localized("result.vid_kept_count", String(skipped))
             batchOverviewDelivery.isHidden = false
         }
         if interrupted, let observation = workerExecution.latest, let signal = observation.signal {
@@ -11111,18 +11304,17 @@ private final class AppController: NSObject, NSWindowDelegate {
             appearance.apply()
             let developer = self.preferences.bool(forKey: developerPreferenceKey)
             if self.developerMode != developer { self.setDeveloperMode(developer) }
+            self.refreshOperationPopup()
+            self.dryRunCheck.state = developer && self.preferences.bool(forKey: previewPreferenceKey) ? .on : .off
             self.applyInterfaceZoom(savedInterfaceZoom(self.preferences))
             self.configurationChanged()
             self.updateWindowSize()
         }
+        settingsPanel?.showProcessingHistory = { [weak self] in self?.openHistory() }
         settingsPanel?.show(for: window, section: section)
     }
 
-    @objc private func openHelp() {
-        if processingGuide == nil { processingGuide = ProcessingGuideController() }
-        processingGuide?.show(relativeTo: window, context: operationPopup.titleOfSelectedItem ?? "",
-            topic: selectedOperation == .restoreJpeg ? "restore" : nil)
-    }
+
 
     @objc private func repairCore() {
         guard configurationControlsEnabled, processorStatus != .ready else { return }
@@ -11174,7 +11366,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         elapsedFormatter.zeroFormattingBehavior = .dropAll
         subtitleLabel.stringValue = localized(isDebugWindow ? "debug.banner" : "app.subtitle")
         subtitleLabel.toolTip = subtitleLabel.stringValue
-        window.title = isDebugWindow ? localized("window.debug_title", appVersion) : "Modern Format Boost · \(appVersion)"
+        window.title = isDebugWindow ? localized("window.debug_title", appVersion) : "Pemia · \(appVersion)"
         targetField.placeholderString = localized("field.target.placeholder")
         backupField.placeholderString = localized("field.backup.placeholder")
         targetField.setAccessibilityLabel(localized("field.target"))
@@ -11192,8 +11384,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         backupButton.toolTip = localized("button.choose_backup")
         chooseButton.setAccessibilityLabel(chooseButton.toolTip)
         backupButton.setAccessibilityLabel(backupButton.toolTip)
-        openButton.title = localized("button.open_terminal")
-        copyButton.title = localized("button.copy_command")
+
+
         runButton.title = localized("button.run")
         updateHistoryRemovalNotice()
         historyPanel?.refreshRemovalAvailability()
@@ -11203,8 +11395,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         settingsButton.setAccessibilityLabel(localized("settings.title"))
         preflightButton.toolTip = localized("preflight.title")
         preflightButton.setAccessibilityLabel(localized("preflight.title"))
-        helpButton.toolTip = localized("button.help")
-        helpButton.setAccessibilityLabel(localized("button.help"))
+
+
         diagnosticsButton.toolTip = localized("button.photos_diagnostics")
         diagnosticsButton.setAccessibilityLabel(localized("button.photos_diagnostics"))
         diagnosticsPanel?.title = localized("button.photos_diagnostics")
@@ -11256,21 +11448,31 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func refreshOperationPopup() {
-        let selected = selectedOperation
+        let selected: OperationMode = operationPopup.numberOfItems == 0 ? .fastImgJxl : selectedOperation
+        let profile = DeliveryProfile.saved(preferences)
+        profileLabel.stringValue = localized("profile.title")
+        profilePopup.setAccessibilityLabel(profileLabel.stringValue)
+        profilePopup.removeAllItems()
+        profilePopup.addItems(withTitles: DeliveryProfile.allCases.map(\.title))
+        profilePopup.selectItem(at: DeliveryProfile.allCases.firstIndex(of: profile)!)
         let keys = [
-            "adjacent", "fast_jxl", "fast_avif", "fast_video", "fast_video_mov", "restore_jpeg", "collect",
+            "adjacent", "fast_jxl", "fast_avif", "fast_video", "fast_video", "fast_video", "fast_video_mov", "restore_jpeg", "collect",
             "compare", "merge_xmp", "icloud_import", "diagnostic", "cache_clean", "database",
         ]
         operationPopup.removeAllItems()
         for (operation, key) in zip(OperationMode.allCases, keys)
-            where developerMode || !operation.developerOnly {
+            where (developerMode || !operation.developerOnly)
+                && ![.databaseManager, .cacheClean, .mergeXmp, .legacyGif, .fastVidMov].contains(operation)
+                && (operation != .fastVid || profile == .apple)
+                && (operation != .distributionVid || profile == .distribution) {
             operationPopup.addItem(withTitle: localized("operation.\(key)"))
             operationPopup.lastItem?.representedObject = operation.rawValue
         }
         let retained = operationPopup.itemArray.first {
             ($0.representedObject as? String) == selected.rawValue
         }
-        operationPopup.select(retained ?? operationPopup.itemArray.first)
+        let preferred: OperationMode = selected.isFastVid ? (profile == .apple ? .fastVid : .distributionVid) : .fastImgJxl
+        operationPopup.select(retained ?? operationPopup.itemArray.first { ($0.representedObject as? String) == preferred.rawValue })
         if selectedOperation != selected { restoreOptions(for: selectedOperation) }
     }
 
@@ -11278,7 +11480,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         historyRemovalInProgress = busy
         updateHistoryRemovalNotice()
         runButton.isEnabled = !busy && configurationControlsEnabled && !restoreFixture
-        openButton.isEnabled = runButton.isEnabled
+
         updateMetadataSafetyNotice()
         updateWindowSize()
     }
@@ -11292,16 +11494,15 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func setProcessing(_ processing: Bool) {
         if processing { invalidatePreflight() }
         configurationControlsEnabled = !processing
-        (window.contentView as? NativeDropView)?.acceptsDrops = !processing
         for control in [
-            chooseButton, backupButton, operationPopup, openButton, copyButton, runButton, settingsButton,
+            chooseButton, backupButton, operationPopup, runButton, settingsButton,
         ] {
             control.isEnabled = !processing
         }
         applyCapabilityState()
         if historyRemovalInProgress {
             runButton.isEnabled = false
-            openButton.isEnabled = false
+
         }
         historyPanel?.refreshRemovalAvailability()
         pauseButton.isEnabled = processing && host.controlState != "cancelled"
@@ -11538,7 +11739,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         default: throw HostError(message: "Unknown Gate file-progress fixture case")
         }
         runButton.isEnabled = false
-        openButton.isEnabled = false
+
         window.center()
         window.makeKeyAndOrderFront(nil)
     }
@@ -11710,6 +11911,25 @@ private final class AppController: NSObject, NSWindowDelegate {
         emptyReceipt["primary_cleanup_complete"] = true
         _ = try empty.ingestFastDelivery(line(emptyReceipt))
         guard !confirms(empty) else { throw HostError(message: "Contradictory cleanup accepted as an empty scan") }
+        let vidBatch = batch.replacingOccurrences(of: #""media":"img""#, with: #""media":"vid""#)
+        for videoCounts in [batch, vidBatch] {
+            var video = BatchResults()
+            let report = video.ingest(videoCounts, forFastVideo: true)
+            _ = try video.ingestFastDelivery(line(receipt))
+            guard report?.contains("VID:") == true, video.fastDeliveryIsConfirmed(photos: true, processExit: 1) else {
+                throw HostError(message: "VID delivery lost its counts or library verification")
+            }
+            _ = video.ingest(videoCounts == batch ? vidBatch : batch, forFastVideo: true)
+            guard video.isIncomplete, !video.fastDeliveryIsConfirmed(photos: true, processExit: 1) else {
+                throw HostError(message: "VID accepted conflicting image and video count records")
+            }
+        }
+        var wrongOperation = BatchResults()
+        _ = wrongOperation.ingest(vidBatch)
+        _ = try wrongOperation.ingestFastDelivery(line(receipt))
+        guard !wrongOperation.fastDeliveryIsConfirmed(photos: true, processExit: 1) else {
+            throw HostError(message: "IMG delivery accepted VID receipts")
+        }
         var reports = BatchResults()
         _ = reports.ingest(batch)
         guard try reports.ingestFastDelivery("ERR: " + line(receipt)),
@@ -12505,7 +12725,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         photosProgressFixture = true
         configurePhotosCustodyFixture()
         runButton.isEnabled = false
-        openButton.isEnabled = false
+
         window.center()
         window.makeKeyAndOrderFront(nil)
     }
@@ -12803,7 +13023,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         photosProgressFixture = true
         try configurePhotosProgressFixture(handoff: handoff)
         runButton.isEnabled = false
-        openButton.isEnabled = false
+
         window.center()
         window.makeKeyAndOrderFront(nil)
     }
@@ -13137,7 +13357,7 @@ private final class AppController: NSObject, NSWindowDelegate {
               !logView.string.contains("error_failed"), !logView.string.contains("private-filename"),
               logView.string.contains(failure), logView.string.contains(warning),
               visibleLogText == logView.string, fileProgress.event?.processed == 1,
-              historyButton.toolTip == localized("button.history"), commandField.isHidden, copyButton.isHidden else {
+              historyButton.toolTip == localized("button.history"), commandField.isHidden else {
             throw HostError(message: "Privacy display leaked ordinary paths or hid actual problems and progress")
         }
         toggleDisplayPrivacy()
@@ -13302,9 +13522,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             throw HostError(message: "Log background lost native light/dark contrast")
         }
         guard let content = window.contentView else { throw HostError(message: "Missing content view") }
-        let standardOperations: [OperationMode] = [.adjacent, .fastImgJxl, .fastImgAvif, .fastVid, .fastVidMov, .restoreJpeg, .mergeXmp]
+        let standardOperations: [OperationMode] = [.adjacent, .fastImgJxl, .fastImgAvif, .fastVid, .restoreJpeg]
         func visibleOperations() -> [String?] { operationPopup.itemArray.map { $0.representedObject as? String } }
-        guard !developerMode, copyButton.isHidden, openButton.isHidden, diagnosticsButton.isHidden,
+        guard !developerMode, diagnosticsButton.isHidden,
               commandField.isHidden, watchCheck.isHidden,
               !watchCheck.isEnabled, visibleOperations() == standardOperations.map(\.rawValue),
               !verboseCheck.isEnabled,
@@ -13508,7 +13728,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             throw HostError(message: "Batch counters leaked into a new run")
         }
         let attribution = try bundledLicenseText()
-        guard attribution.contains("Modern Format Boost"), attribution.contains("Apache") else {
+        guard attribution.contains("Pemia"), attribution.contains("Apache") else {
             throw HostError(message: "Bundled attribution is incomplete")
         }
         for controls in [[ultimateCheck, freshCheck, resumeCheck, dryRunCheck],
@@ -13522,8 +13742,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
         }
         setDeveloperMode(true)
-        guard operationPopup.itemArray.count == OperationMode.allCases.count,
-               !copyButton.isHidden, !openButton.isHidden, !diagnosticsButton.isHidden,
+        guard operationPopup.itemArray.count == standardOperations.count + 4,
+               !diagnosticsButton.isHidden,
                !watchCheck.isHidden, watchCheck.isEnabled,
               preferences.bool(forKey: developerPreferenceKey),
               verboseCheck.title.contains("--verbose"), freshCheck.title.contains("--no-resume")
@@ -13570,7 +13790,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         setStatus(longPath)
         photosScopeButton.title = longPath
         for operation in [OperationMode.adjacent, .collect, .restoreJpeg] {
-            operationPopup.selectItem(at: OperationMode.allCases.firstIndex(of: operation)!)
+            operationPopup.select(operationPopup.itemArray.first { ($0.representedObject as? String) == operation.rawValue })
             applyCapabilityState()
             updateMetadataSafetyNotice()
             photosScopeButton.title = longPath
@@ -13657,7 +13877,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         watchCheck.state = .on
         optionChanged(watchCheck)
         let reopened = AppController(preferences: preferences)
-        guard reopened.developerMode, !reopened.copyButton.isHidden,
+        guard reopened.developerMode,
               reopened.verboseCheck.state == .on, !reopened.verboseCheck.isEnabled else {
             throw HostError(message: "Developer mode or options did not persist")
         }
@@ -13685,6 +13905,19 @@ private final class AppController: NSObject, NSWindowDelegate {
               !resumeCheck.isEnabled, !retryCheck.isEnabled else {
             throw HostError(message: "Local GIF selection did not persist or still requests Photos or recovery")
         }
+        profilePopup.selectItem(at: DeliveryProfile.allCases.firstIndex(of: .distribution)!)
+        profileChanged()
+        let distributed = try request()
+        guard selectedOperation == .distributionVid, shortestPathCheck.isHidden,
+              !distributed.shortestPath, !saveBesideCheck.isHidden,
+              distributed.operationMode.explicitStrategyArguments == ["--strategy", "distribution-vid"],
+              !operationPopup.itemArray.contains(where: { $0.representedObject as? String == OperationMode.legacyGif.rawValue }),
+              OperationMode.forDelivery(strategy: "gif") == .legacyGif,
+              OperationMode.forDelivery(strategy: "hevc-mov") == .fastVidMov else {
+            throw HostError(message: "VID profile drifted between the home controls, worker arguments and recovery history")
+        }
+        profilePopup.selectItem(at: DeliveryProfile.allCases.firstIndex(of: .apple)!)
+        profileChanged()
         for developer in [false, true] {
             setDeveloperMode(developer)
             for item in operationPopup.itemArray {
@@ -13710,7 +13943,6 @@ private final class AppController: NSObject, NSWindowDelegate {
               runningStatus.hasPrefix(localized("status.running_elapsed", "")),
               statusLabel.toolTip == runningStatus, statusRecoveryButton.isHidden,
               targetField.stringValue == runningTarget,
-              (window.contentView as? NativeDropView)?.acceptsDrops == false,
               !verboseCheck.isEnabled, !runButton.isEnabled, !dryRunCheck.isEnabled,
               !settingsButton.isEnabled,
               optionControls.allSatisfy({ !$0.0.isEnabled })
@@ -13723,7 +13955,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let previousDryRun = dryRunCheck.state
         let previousFixture = restoreFixture
         let previousRunEnabled = runButton.isEnabled
-        let previousTerminalEnabled = openButton.isEnabled
+
         defer {
             restoreFixture = previousFixture
             targetField.stringValue = previousTarget
@@ -13734,7 +13966,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             dryRunCheck.state = previousDryRun
             configurationChanged()
             runButton.isEnabled = previousRunEnabled
-            openButton.isEnabled = previousTerminalEnabled
+
         }
         operationPopup.select(operationPopup.itemArray.first {
             ($0.representedObject as? String) == OperationMode.restoreJpeg.rawValue
@@ -13771,7 +14003,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             dryRunCheck.state = state
             configurationChanged()
             guard configurationControlsEnabled, !photosScopeRow.isHidden,
-                  !runButton.isEnabled, !openButton.isEnabled, !photosScopeButton.isEnabled else {
+                  !runButton.isEnabled, !photosScopeButton.isEnabled else {
                 throw HostError(message: "Restore UI fixture re-enabled live execution or Photos queries after a configuration change")
             }
         }
@@ -13794,14 +14026,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 throw HostError(message: "Option clipped or overlapped in \(selectedOperation): \(button.title)")
             }
         }
-        if !developerMode, !shortestPathCheck.isHidden {
-            let preview = dryRunCheck.convert(dryRunCheck.bounds, to: content)
-            let photos = shortestPathCheck.convert(shortestPathCheck.bounds, to: content)
-            let gap = photos.minX - preview.maxX
-            guard abs(preview.minY - photos.minY) < 1, (8...24).contains(gap) else {
-                throw HostError(message: "Compact preview/Photos options drifted in \(selectedOperation)")
-            }
-        }
+        guard dryRunCheck.isHidden else { throw HostError(message: "Developer preview leaked into the Home options") }
     }
 
     private func present(_ error: Error) {
@@ -14065,12 +14290,9 @@ private func runSelfTest() -> Int32 {
                imageEffective["img.quality_search"] == "adaptive", imageEffective["img.jxl_effort_search"] == "full",
                imageEffective.sourceChain["img.jxl_distance"]?.last == "CLI",
                imageEffective.sourceChain["img.jxl_effort"]?.last == "CLI",
-              imageEffective["img.allow_size_tolerance"] == "true",
-               imageEffective["img.size_tolerance_bytes"] == "4096",
-               imageEffective.sourceChain["img.size_tolerance_bytes"]?.last == "CLI",
-              imageEffective.sourceChain["img.allow_size_tolerance"]?.last == "CLI",
-              try configured.mediaSettings.arguments(operation: .adjacent, processing: .imagesOnly)
-                .contains("--img-allow-size-tolerance=true"),
+               imageEffective.sourceChain["img.size_tolerance_bytes"]?.last != "CLI",
+               imageEffective.sourceChain["img.allow_size_tolerance"]?.last != "CLI",
+               !(try configured.mediaSettings.arguments(operation: .adjacent, processing: .imagesOnly)).contains("--img-allow-size-tolerance=true"),
               imageEffective.sourceChain["execution.error_mode"]?.last == "CLI",
               (try imageEffective.originDescription(key: "execution.error_mode", guiOverride: true)).contains("CLI (GUI)"),
               !configured.mediaSettings.runtimeArguments(fast: false, inheritedOnly: true).contains("--error-mode"),
@@ -14356,10 +14578,10 @@ private func runSelfTest() -> Int32 {
         let gifImport = ProcessorRequest(targetPath: "/tmp/synthetic-gif.bin", processingMode: .both,
                                          operationMode: .fastVid, ultimate: false, shortestPath: true, resume: true)
         guard try ProcessorCommand.arguments(from: gifImport) == [
-            "--videos-only", "--mode", "fast-vid", "--shortest-path", "--resume", gifImport.targetPath
+            "--videos-only", "--mode", "fast-vid", "--strategy", "apple-vid", "--shortest-path", "--resume", gifImport.targetPath
         ], try FastImgConflictPreview.arguments(for: gifImport) == [
-            "--plan-json", "--mode", "fast-vid", "--shortest-path", "--retry", "--", gifImport.targetPath
-        ], gifImport.shortestPath, OperationMode.forDelivery(strategy: "gif") == .fastVid else {
+            "--plan-json", "--mode", "fast-vid", "--strategy", "apple-vid", "--shortest-path", "--retry", "--", gifImport.targetPath
+        ], gifImport.shortestPath, OperationMode.forDelivery(strategy: "apple-vid") == .fastVid else {
             throw HostError(message: "GIF import and preview did not select the original Photos delivery workflow")
         }
         var gifLocal = gifImport
@@ -14367,7 +14589,7 @@ private func runSelfTest() -> Int32 {
         gifLocal.resume = false
         gifLocal.mediaSettings = configured.mediaSettings
         guard !gifLocal.usesCheckpoint, try ProcessorCommand.arguments(from: gifLocal) == [
-            "--videos-only", "--mode", "fast-vid", gifLocal.targetPath
+            "--videos-only", "--mode", "fast-vid", "--strategy", "apple-vid", gifLocal.targetPath
         ], (try? FastImgConflictPreview.arguments(for: gifLocal)) == nil else {
             throw HostError(message: "Local GIF validation inherited a Photos or checkpoint option")
         }
@@ -14415,13 +14637,8 @@ private func runSelfTest() -> Int32 {
             targetPath: "/tmp/media'$(id)", processingMode: .both, operationMode: .fastImgJxl,
             ultimate: false, verbose: false,
         )
-        let shell = try ProcessorCommand.terminalShellCommand(
-            binary: URL(fileURLWithPath: "/tmp/processor"),
-            arguments: ProcessorCommand.arguments(from: hostile),
-        )
-        guard shell == "cd '/tmp' && '/tmp/processor' '--images-only' '--mode' 'fast-img' '--strategy' 'jxl' '/tmp/media'\"'\"'$(id)'" else {
-            fputs("native-host self-test shell quoting failed: \(shell)\n", stderr)
-            return 1
+        guard try ProcessorCommand.arguments(from: hostile).last == hostile.targetPath else {
+            throw HostError(message: "Request changed a target containing shell metacharacters")
         }
         var oversized = Data(repeating: 0x61, count: maxProcessLogChunkBytes + 17)
         let chunks = drainProcessLogChunks(&oversized, flush: false)
@@ -14735,6 +14952,19 @@ private func runSelfTest() -> Int32 {
             let suite = "MFBGuiSelfTest.\(UUID().uuidString)"
             let preferences = UserDefaults(suiteName: suite)!
             defer { preferences.removePersistentDomain(forName: suite) }
+            guard DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences) == .warn,
+                  DiagnosticLevel.saved(DiagnosticLevel.fileKey, preferences) == .debug,
+                  DiagnosticLevel.warn.shows("[WARN] synthetic warning"),
+                  !DiagnosticLevel.warn.shows("ℹ️ INF synthetic info"),
+                  DiagnosticLevel.info.shows("ℹ️ INF synthetic info"),
+                  !DiagnosticLevel.info.shows("🐛 DBG synthetic debug"),
+                  DiagnosticLevel.debug.shows("🐛 DBG synthetic debug"),
+                  !DiagnosticLevel.debug.shows("TRC synthetic trace"),
+                  DiagnosticLevel.trace.shows("TRC synthetic trace"),
+                  DiagnosticLevel.error.shows("[PHASE] synthetic summary") else {
+                throw HostError(message: "Diagnostic levels hide a summary or leak verbose events into a quieter view")
+            }
+            preferences.set(DiagnosticLevel.trace.rawValue, forKey: DiagnosticLevel.guiKey)
             guard initialHistoryDirectory(preferences: preferences, environment: [:]) == historyDirectory else {
                 throw HostError(message: "History default did not resolve the logs directory")
             }
@@ -14812,7 +15042,7 @@ private func runSelfTest() -> Int32 {
                 throw HostError(message: "Read-only debug started a media processor")
             }
             do {
-                _ = try readOnlyHost.terminalCommand(for: readOnlyRequest)
+                _ = try readOnlyHost.requestDescription(for: readOnlyRequest)
                 throw HostError(message: "Read-only debug exposed a production terminal command")
             } catch {
                 guard error.localizedDescription == localized("debug.preview_only") else { throw error }

@@ -36,8 +36,8 @@ pub enum FallbackPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPolicy {
-    Single,
     #[default]
+    Single,
     Fallback,
 }
 
@@ -566,6 +566,10 @@ impl RuntimeConfig {
     /// Migrate settings for active use while preserving historic values when decoding receipts.
     fn migrate_image_search(&mut self) -> Vec<&'static str> {
         let mut migrated = Vec::new();
+        if self.img.quality_heuristic {
+            self.img.quality_heuristic = false;
+            migrated.push("img.quality_heuristic");
+        }
         if self.img.avif_quality != 100 {
             self.img.avif_quality = 100;
             migrated.push("img.avif_quality");

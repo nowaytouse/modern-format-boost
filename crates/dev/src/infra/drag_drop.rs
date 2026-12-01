@@ -1,4 +1,4 @@
-//! Drag-and-drop session helpers — parity with `drag_and_drop_processor.py`.
+//! GUI processing session and delivery helpers.
 
 use crate::infra::hardening::delegated_exit_code;
 use crate::infra::log_paths::append_jsonl_audit_record;
@@ -48,20 +48,6 @@ impl ProcessingFilter {
             Self::ImagesOnly => "images_only",
             Self::VideosOnly => "videos_only",
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FastImgAction {
-    ShortestPath,
-    Normal,
-    RestoreJpeg,
-}
-
-impl FastImgAction {
-    #[must_use]
-    pub const fn shortest_path(self) -> bool {
-        matches!(self, Self::ShortestPath)
     }
 }
 
@@ -649,105 +635,6 @@ fn scan_content_with_options(
         .with_context(|| format!("record content scan video route {rel}"))?;
     }
     Ok(scan)
-}
-
-pub fn choose_fast_img_strategy() -> Result<String> {
-    let green = if colors_enabled() { "\x1b[32m" } else { "" };
-    let bold = if colors_enabled() { "\x1b[1m" } else { "" };
-    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    println!("\n{green}FAST MODE STRATEGY{reset}");
-    println!("   {bold}1{reset} - {green}Default (JXL){reset}");
-    println!(
-        "       {dim}Reconstructible JPEGs and lossless pixels from eligible PNG, WebP and AVIF stills.{reset}"
-    );
-    println!("   {bold}2{reset} - {green}AVIF (Meme Mode){reset}");
-    println!(
-        "       {dim}Meme Mode (表情包模式): lossy static AVIF encoding; may lose metadata or \
-         transparency and can fall back when output grows. It ignores Ultimate/Extreme flags and \
-         is not an archival mode.{reset}"
-    );
-    let answer = read_line(&format!(
-        "\n   {bold}Choose strategy [1/2] ({green}Enter = Default{reset}{bold}): {reset}"
-    ))?;
-    Ok(if answer.trim() == "2" {
-        "avif".to_string()
-    } else {
-        "jxl".to_string()
-    })
-}
-
-pub fn choose_fast_img_action(strategy: &str) -> Result<FastImgAction> {
-    let green = if colors_enabled() { "\x1b[32m" } else { "" };
-    let cyan = if colors_enabled() { "\x1b[36m" } else { "" };
-    let bold = if colors_enabled() { "\x1b[1m" } else { "" };
-    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    println!("\n{green}FAST MODE SELECTED{reset}{cyan} [{strategy}]{reset}");
-    println!("   {bold}1{reset} - {green}Shortest Path (Default){reset}");
-    if strategy == "avif" {
-        println!(
-            "       {dim}AVIF-only (Meme Mode) delivery, verified Photos import, then local AVIF folder cleanup.{reset}"
-        );
-    } else {
-        println!(
-            "       {dim}JXL-only delivery, verified Photos import, then local JXL folder cleanup.{reset}"
-        );
-    }
-    println!("   {bold}2{reset} - {cyan}Normal Mode{reset}");
-    if strategy == "avif" {
-        println!(
-            "       {dim}AVIF-only adjacent output; user imports manually. Source images are still deleted after strict verification.{reset}"
-        );
-    } else {
-        println!(
-            "       {dim}Verified adjacent JXL output for manual import. Eligible sources are removed after final verification.{reset}"
-        );
-        println!("   {bold}3{reset} - {cyan}Restore to JPEG{reset}");
-        println!(
-            "       {dim}Restore the original JPEG when the JXL contains JPEG reconstruction data, preserving metadata and folder structure.{reset}"
-        );
-    }
-    let choices = if strategy == "avif" { "1/2" } else { "1/2/3" };
-    let answer = read_line(&format!(
-        "\n   {bold}Choose Fast Mode path [{choices}] ({green}Enter = Shortest Path{reset}{bold}): {reset}"
-    ))?;
-    Ok(match answer.trim() {
-        "2" => FastImgAction::Normal,
-        "3" if strategy != "avif" => FastImgAction::RestoreJpeg,
-        _ => FastImgAction::ShortestPath,
-    })
-}
-
-pub fn choose_gif_photos_import(strategy: &str) -> Result<bool> {
-    let label = if strategy == "hevc-mov" {
-        "HEVC MOV"
-    } else {
-        "GIF"
-    };
-    println!("  1 - Verify {label} originals and keep them in place");
-    println!("  2 - Import {label} originals into Photos and clean up verified sources");
-    match read_line("Choose action [1/2] (Enter = keep in place): ")?.trim() {
-        "" | "1" => Ok(false),
-        "2" => Ok(true),
-        _ => bail!("choose 1 or 2 for the original media action"),
-    }
-}
-
-pub fn confirm_in_place() -> Result<bool> {
-    let red = if colors_enabled() { "\x1b[31m" } else { "" };
-    let yellow = if colors_enabled() { "\x1b[33m" } else { "" };
-    let bold = if colors_enabled() { "\x1b[1m" } else { "" };
-    let white = if colors_enabled() { "\x1b[37m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    println!("\n{red}WARNING: IN-PLACE OPTIMIZATION SELECTED{reset}");
-    println!("{bold}{white}   Original files will be replaced after successful conversion.{reset}");
-    println!("{yellow}   This action is irreversible if you don't have backups.{reset}\n");
-    let confirm = read_line(&format!(
-        "   {bold}To proceed, type {red}'yes'{reset}{bold} (case-sensitive) and press Enter: \
-         {reset}"
-    ))?;
-    Ok(confirm == "yes")
 }
 
 pub fn acquire_global_lock(dir_path: &Path) -> Result<DirLock> {
@@ -3019,14 +2906,6 @@ where
         }
     }
     receipt
-}
-
-fn read_line(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    io::stdout().flush().context("flush stdout")?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line).context("read stdin")?;
-    Ok(line)
 }
 
 #[cfg(test)]

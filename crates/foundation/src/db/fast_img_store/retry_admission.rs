@@ -5,6 +5,7 @@ use crate::batch::{DiscoveredSource, planned_source::PlannedSource};
 use crate::pipeline::verification::{FastImgEncodingParameters, WorkingCopyMarker};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 /// Admission diagnostics are observations, never a saved outcome or a new work set.
@@ -168,9 +169,10 @@ fn capture_set<'a>(
             if !reason.is_empty() {
                 reason.push_str(". ");
             }
-            reason.push_str(&format!(
+            write!(
+                reason,
                 "companion {sidecar:?} matches multiple selected sources"
-            ));
+            )?;
         }
     }
     if !issues.is_empty() {

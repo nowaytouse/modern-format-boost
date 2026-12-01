@@ -381,7 +381,7 @@ impl RuntimeArgs {
             "img.allow_database",
         );
         apply(
-            self.quality_heuristic,
+            self.quality_heuristic.map(|_| false),
             &mut config.img.quality_heuristic,
             sources,
             source_chain,

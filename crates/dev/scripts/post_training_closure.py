@@ -97,7 +97,7 @@ def write_runtime_evidence(
             "",
             f"| **Total OK** | **{total_ok}** | **Total FAIL** | **{total_fail}** | pending={pending} |",
             "",
-            f"**Log root:** `~/.modern_format_boost/logs/*/run_training_{stamp}.log`",
+            f"**Log root:** `~/.pemia/logs/*/run_training_{stamp}.log`",
             "",
         ]
     )

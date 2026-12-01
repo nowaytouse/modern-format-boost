@@ -48,6 +48,13 @@ struct Identity {
 
 impl Identity {
     #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Windows volume and file identities are fallible"
+        )
+    )]
     fn read(metadata: &fs::Metadata) -> Result<Self> {
         #[cfg(unix)]
         let (volume, file) = {
@@ -451,7 +458,7 @@ pub(super) fn record_result(
         source_root,
         working_copy,
         super::FileFailurePhase::EncodeOrPublish,
-        attempt,
+        attempt.as_ref(),
     )?;
     if let Some(record) = published {
         finish(marker, &record)?;

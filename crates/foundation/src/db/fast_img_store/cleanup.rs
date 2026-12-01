@@ -300,15 +300,15 @@ fn validate_current_sources(
     current_sources: &BTreeMap<String, String>,
 ) -> Result<()> {
     for (rel, entry) in &marker.blake3_log {
-        if !current_sources.contains_key(rel) {
+        if let Some(current) = current_sources.get(rel) {
             ensure!(
-                entries.contains_key(&(rel.clone(), rel.clone())) && !exists(&marker.src_dir, rel)?,
-                "Primary source is missing without a matching cleanup intent: {rel}; saved output retained"
+                current == &entry.src,
+                "Primary cleanup source bytes changed: {rel}"
             );
         } else {
             ensure!(
-                current_sources.get(rel) == Some(&entry.src),
-                "Primary cleanup source bytes changed: {rel}"
+                entries.contains_key(&(rel.clone(), rel.clone())) && !exists(&marker.src_dir, rel)?,
+                "Primary source is missing without a matching cleanup intent: {rel}; saved output retained"
             );
         }
     }

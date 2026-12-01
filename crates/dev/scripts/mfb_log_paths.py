@@ -7,7 +7,7 @@ Resolution order (both languages):
 
 1. ``MFB_LOG_DIR`` — explicit override (session, CI, manual) — **rejected** if under MFB workspace ``logs/`` or ``target/training*``
 2. ``MFB_HOME_ROOT/logs`` — state root (tests, app cache layout)
-3. ``~/.modern_format_boost/logs`` — default persistent user location
+3. ``~/.pemia/logs`` — default persistent user location
 4. System temp — last resort (Rust only, via ``delivery_log_dir_from_env_or_temp``)
 
 Logs are never written under the git workspace (no ``<repo>/logs`` or ``target/training_*``).
@@ -57,7 +57,7 @@ from fastmode_paths import default_mfb_state_root
 # Align with Rust ``chrono::Local::now().format("%Y%m%d_%H%M%S")``.
 MFB_LOG_SESSION_STAMP = "%Y%m%d_%H%M%S"
 MFB_LOG_AUDIT_DAY_STAMP = "%Y%m%d"
-MFB_DEFAULT_HOME_DIRNAME = ".modern_format_boost"
+MFB_DEFAULT_HOME_DIRNAME = ".pemia"
 
 
 def find_mfb_workspace_root(start: Path | None = None) -> Path | None:

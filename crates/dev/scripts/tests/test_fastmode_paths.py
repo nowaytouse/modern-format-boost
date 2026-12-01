@@ -21,14 +21,14 @@ class TestFastModePaths(unittest.TestCase):
             with patch.dict(os.environ, {"HOME": home, "FROM_APP": "1"}, clear=True):
                 self.assertEqual(
                     fastmode_paths.default_mfb_state_root(),
-                    Path(home) / ".modern_format_boost",
+                    Path(home) / ".pemia",
                 )
 
     def test_fastmode_state_root_uses_system_temp_without_home(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(
                 fastmode_paths.default_mfb_state_root(),
-                Path(tempfile.gettempdir()) / ".modern_format_boost",
+                Path(tempfile.gettempdir()) / ".pemia",
             )
 
     def test_fastmode_uses_smart_build_without_force(self):
@@ -172,13 +172,12 @@ class TestFastModePaths(unittest.TestCase):
         rust_source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(
             encoding="utf-8"
         )
-        self.assertIn("choose_fast_img_action(strategy)?", rust_source)
-        self.assertIn("FastImgAction::ShortestPath", rust_source)
+        self.assertIn("require_gui_worker()", rust_source)
         self.assertIn("build_fast_img_command(", rust_source)
         self.assertIn("args.shortest_path", rust_source)
         self.assertIn("args.archive", rust_source)
 
-    def test_drag_processor_defaults_to_cli_shell(self):
+    def test_gui_worker_resolves_operations(self):
         source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(
             encoding="utf-8"
         )
@@ -187,13 +186,10 @@ class TestFastModePaths(unittest.TestCase):
         self.assertNotIn("vue: bool", source)
         self.assertIn("plan_cli_invocations", source)
 
-    def test_drag_processor_rust_ui_choice_defaults_to_shortest_path(self):
-        source = (RUST_INFRA_DIR / "drag_drop.rs").read_text(encoding="utf-8")
-
-        self.assertIn("pub fn choose_fast_img_action", source)
-        self.assertIn("Enter = Shortest Path", source)
-        self.assertIn('"3" if strategy != "avif" => FastImgAction::RestoreJpeg', source)
-        self.assertIn("_ => FastImgAction::ShortestPath", source)
+    def test_gui_operation_has_no_terminal_choice(self):
+        worker = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(encoding="utf-8")
+        self.assertNotIn("choose_fast_img_action(", worker)
+        self.assertNotIn("io::stdin().read_line", worker)
 
     def test_drag_processor_archives_session_logs(self):
         source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(

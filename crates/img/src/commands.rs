@@ -209,6 +209,8 @@ pub(crate) enum Commands {
             clap::builder::PossibleValue::new("avif"),
             clap::builder::PossibleValue::new("gif").hide(true),
             clap::builder::PossibleValue::new("hevc-mov").hide(true),
+            clap::builder::PossibleValue::new("apple-vid").hide(true),
+            clap::builder::PossibleValue::new("distribution-vid").hide(true),
         ], default_value = "jxl")]
         strategy: String,
 

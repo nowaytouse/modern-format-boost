@@ -323,7 +323,7 @@ pub(crate) fn quality_db_stack_globally_enabled() -> bool {
 }
 
 const fn configured_quality_db_enabled(config: &crate::runtime_config::RuntimeConfig) -> bool {
-    config.img.quality_heuristic && config.img.allow_database
+    image_quality_heuristic_enabled() && config.img.quality_heuristic && config.img.allow_database
 }
 
 /// Fuse DB quality scores into detection outputs when heuristic quality is
@@ -373,13 +373,10 @@ pub fn static_quality_db_lookup_enabled() -> bool {
     quality_db_lookup_enabled("img_lossless_convert")
 }
 
-/// Returns `true` when the image quality heuristic score is explicitly enabled.
+/// Frozen product policy shared by quality inference and image classification.
 #[must_use]
-pub fn image_quality_heuristic_enabled() -> bool {
-    if let Some(config) = crate::runtime_config::active() {
-        return config.img.quality_heuristic;
-    }
-    env_truthy(crate::constants::HEURISTIC_QUALITY_ENV_KEY)
+pub const fn image_quality_heuristic_enabled() -> bool {
+    false
 }
 
 /// Exploration/matcher output sealing before CRF and quality gates (default
@@ -533,7 +530,7 @@ mod tests {
         config.img.quality_heuristic = true;
         assert!(!configured_quality_db_enabled(&config));
         config.img.allow_database = true;
-        assert!(configured_quality_db_enabled(&config));
+        assert!(!configured_quality_db_enabled(&config));
         config.img.quality_heuristic = false;
         assert!(!configured_quality_db_enabled(&config));
     }
@@ -610,13 +607,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn scenario_quality_db_fusion_enabled_after_explicit_opt_in() {
+    fn scenario_quality_db_fusion_stays_disabled_after_retired_opt_in() {
         let _heuristic = EnvGuard::set(crate::constants::HEURISTIC_QUALITY_ENV_KEY, "1");
         let _guard = EnvGuard::set(
             crate::constants::ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION,
             "0",
         );
-        assert!(quality_db_fusion_enabled("video_detection"));
+        assert!(!quality_db_fusion_enabled("video_detection"));
     }
 
     #[test]
@@ -640,10 +637,10 @@ mod tests {
 
     #[test]
     #[serial]
-    fn static_quality_db_fusion_enabled_after_explicit_opt_in() {
+    fn static_quality_db_fusion_stays_disabled_after_retired_opt_in() {
         let _heuristic = EnvGuard::set(crate::constants::HEURISTIC_QUALITY_ENV_KEY, "1");
         let _guard = EnvGuard::set(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_FUSION, "0");
-        assert!(quality_db_fusion_enabled("image_detection_static"));
+        assert!(!quality_db_fusion_enabled("image_detection_static"));
     }
 
     #[test]
@@ -666,12 +663,12 @@ mod tests {
 
     #[test]
     #[serial]
-    fn static_quality_db_lookup_enabled_after_explicit_opt_in() {
+    fn static_quality_db_lookup_stays_disabled_after_retired_opt_in() {
         let _heuristic = EnvGuard::set(crate::constants::HEURISTIC_QUALITY_ENV_KEY, "1");
         let _lookup = EnvGuard::set(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP, "0");
         let _fusion = EnvGuard::set(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_FUSION, "0");
         let _force = EnvGuard::set(crate::constants::ENV_FORCE_QUALITY_KNN, "0");
-        assert!(static_quality_db_lookup_enabled());
+        assert!(!static_quality_db_lookup_enabled());
     }
 
     #[test]
@@ -695,11 +692,11 @@ mod tests {
 
     #[test]
     #[serial]
-    fn static_quality_db_lookup_force_knn_after_explicit_opt_in() {
+    fn static_quality_db_lookup_stays_disabled_with_legacy_force_knn() {
         let _heuristic = EnvGuard::set(crate::constants::HEURISTIC_QUALITY_ENV_KEY, "1");
         let _lookup = EnvGuard::set(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP, "1");
         let _force = EnvGuard::set(crate::constants::ENV_FORCE_QUALITY_KNN, "1");
-        assert!(static_quality_db_lookup_enabled());
+        assert!(!static_quality_db_lookup_enabled());
     }
 
     #[test]
@@ -970,9 +967,9 @@ mod tests {
             crate::constants::ENV_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS,
             "0",
         );
-        assert!(quality_inference_log_heuristic_fallbacks_enabled());
+        assert!(!quality_inference_log_heuristic_fallbacks_enabled());
         assert!(!scenario_quality_inference_logging_enabled(false));
-        assert!(scenario_quality_inference_logging_enabled(true));
+        assert!(!scenario_quality_inference_logging_enabled(true));
     }
 
     #[test]

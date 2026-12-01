@@ -353,10 +353,10 @@ impl FinalVerificationInputs {
         let mut sidecar_by_media = BTreeMap::new();
         for path in paths {
             let selected = sidecars.find(&path)?;
-            if let Some(sidecar) = &selected {
-                if !files.contains_key(sidecar) {
-                    files.insert(sidecar.clone(), FinalInputObservation::capture(sidecar)?);
-                }
+            if let Some(sidecar) = &selected
+                && !files.contains_key(sidecar)
+            {
+                files.insert(sidecar.clone(), FinalInputObservation::capture(sidecar)?);
             }
             sidecar_by_media.insert(path, selected);
         }

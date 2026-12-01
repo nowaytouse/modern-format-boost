@@ -313,10 +313,12 @@ fn avif_quantized_gray_and_444_are_detected_from_real_frame_headers() -> anyhow:
         .ok_or_else(|| anyhow::anyhow!("invalid grayscale fixture"))?
         .save(&gray)?;
     let color = dir.path().join("color.png");
-    image::RgbImage::from_fn(16, 16, |x, y| {
-        image::Rgb([(x * 16) as u8, (y * 16) as u8, ((x + y) * 8) as u8])
-    })
-    .save(&color)?;
+    let pixels = (0u8..16)
+        .flat_map(|y| (0u8..16).flat_map(move |x| [x * 16, y * 16, (x + y) * 8]))
+        .collect();
+    image::RgbImage::from_raw(16, 16, pixels)
+        .ok_or_else(|| anyhow::anyhow!("invalid RGB fixture"))?
+        .save(&color)?;
     for (input, sampling) in [(&gray, "400"), (&color, "444")] {
         let name = format!("lossy-{sampling}.avif");
         let output = dir.path().join(&name);

@@ -1034,11 +1034,11 @@ mod tests {
 
     #[test]
     fn legacy_discovery_keeps_missing_leaf_aliases_and_rejects_dangling_ancestors() -> Result<()> {
+        use std::os::unix::fs::symlink;
         if !isolated("legacy_discovery_keeps_missing_leaf_aliases_and_rejects_dangling_ancestors")?
         {
             return Ok(());
         }
-        use std::os::unix::fs::symlink;
         let root = tempfile::tempdir()?;
         let root = root.path().canonicalize()?;
         let selected = fixture(&root, "selected")?;

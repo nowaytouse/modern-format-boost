@@ -3104,10 +3104,7 @@ mod tests {
                 assert!(!root.exists());
             } else if case == "home" {
                 let home = PathBuf::from(std::env::var(foundation::constants::ENV_HOME).unwrap());
-                assert_eq!(
-                    backup_cache_directory().unwrap(),
-                    home.join(".modern_format_boost/cache")
-                );
+                assert_eq!(backup_cache_directory().unwrap(), home.join(".pemia/cache"));
                 assert!(!home.exists());
             } else {
                 assert!(

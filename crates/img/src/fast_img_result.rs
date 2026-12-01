@@ -122,6 +122,10 @@ pub(super) enum DiscoveryOutcome {
 }
 
 #[derive(Debug, serde::Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The serialized report records independent verification and cleanup receipts"
+)]
 struct Report {
     schema_version: u8,
     source_directory: std::path::PathBuf,
@@ -575,6 +579,7 @@ pub(super) fn finish(
     originals: &[ModernLossyStaticCandidate],
     probe_failures: &ProbeFailures,
     ignored: usize,
+    animations: super::fast_vid_original::ArchiveAnimations,
     discovery_outcome: Option<DiscoveryOutcome>,
     execution: anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -608,6 +613,21 @@ pub(super) fn finish(
         report.discovery_outcome = discovery_outcome;
     }
     report.ignored = ignored;
+    report.succeeded += animations.delivered;
+    report.encoded += animations.delivered;
+    report.photos_verified += animations.delivered;
+    report.skipped += animations.retained;
+    report.failed += animations.failed;
+    if animations.total() > 0 {
+        report.source_retained = report
+            .source_retained
+            .and_then(|n| n.checked_add(animations.delivered + animations.retained));
+        if animations.failed > 0 {
+            report.source_retained = None;
+            report.failed_sources_verified = None;
+            report.retention_unknown_reason = Some("animation verification did not finish".into());
+        }
+    }
     let mut payload = serde_json::to_string(&report)?;
     if payload.len() > 16_384 && report.failed_source_proof.take().is_some() {
         payload = serde_json::to_string(&report)?;
@@ -725,6 +745,7 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
+                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 Ok(()),
             )
@@ -738,6 +759,7 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
+                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 Err(anyhow::anyhow!("backend unavailable")),
             )
@@ -992,6 +1014,7 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
+                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 failure
             )
@@ -1056,7 +1079,7 @@ mod tests {
                 } else {
                     vec![]
                 },
-                file_failure_reasons: Default::default(),
+                file_failure_reasons: std::collections::BTreeMap::default(),
                 failure_scope: CheckFailureScope::Shared,
             })
             .collect(),

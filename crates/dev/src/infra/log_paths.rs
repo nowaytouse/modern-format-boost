@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 pub const MFB_LOG_SESSION_STAMP: &str = "%Y%m%d_%H%M%S";
 pub const MFB_LOG_AUDIT_DAY_STAMP: &str = "%Y%m%d";
-pub const MFB_DEFAULT_HOME_DIRNAME: &str = ".modern_format_boost";
+pub const MFB_DEFAULT_HOME_DIRNAME: &str = ".pemia";
 pub const TRAINING_BUNDLE_PREFIX: &str = "TrainingBundle_";
 pub const SESSION_BUNDLE_PREFIX: &str = "Bundle_";
 

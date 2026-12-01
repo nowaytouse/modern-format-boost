@@ -136,7 +136,7 @@ fn ensure_safe_to_import(target: &Path) -> Result<ImportPreflight> {
 fn lock_path() -> PathBuf {
     let root = foundation::process_lock::get_mfb_root().unwrap_or_else(|err| {
         eprintln!("[ICLOUD] MFB state root unavailable: {err}");
-        std::env::temp_dir().join(".modern_format_boost")
+        std::env::temp_dir().join(".pemia")
     });
     root.join("locks").join("photos_import.lock")
 }

@@ -15,15 +15,24 @@ enum HistoryLayout {
     static let detailFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
 }
 
+// Older VID workers reported their counts under the physical image executable.
+func singleFastCountKey(videoStrategy: Bool, imageActive: Bool, videoActive: Bool) -> String? {
+    if imageActive && !videoActive { return "img" }
+    if videoStrategy && videoActive && !imageActive { return "vid" }
+    return nil
+}
+
 private struct HistoryContext: Decodable, Equatable {
     let schema_version: Int
     let inputs: [String]
     let output: String?
     let backup: String?
     let mode: String
-    var checkpointedMedia: Bool { mode == "fast-img" || (["fast-vid-gif", "fast-vid-hevc-mov"].contains(mode) && shortest_path && !in_place) }
+    var fastVideo: Bool { ["fast-vid-gif", "fast-vid-hevc-mov", "fast-vid-apple-vid", "fast-vid-distribution-vid"].contains(mode) }
+    var checkpointedMedia: Bool { mode == "fast-img" || (["fast-vid-gif", "fast-vid-hevc-mov", "fast-vid-apple-vid"].contains(mode) && shortest_path && !in_place) }
 
     func matches(strategy: String) -> Bool {
+        if mode == "fast-vid-apple-vid" { return checkpointedMedia && strategy == "apple-vid" }
         if mode == "fast-vid-gif" { return checkpointedMedia && strategy == "gif" }
         if mode == "fast-vid-hevc-mov" { return checkpointedMedia && strategy == "hevc-mov" }
         return mode == "fast-img" && ["jxl", "avif"].contains(strategy)
@@ -297,7 +306,7 @@ struct FastImgFailedRetryAvailable: Decodable, Equatable {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let value = try decoder.decode(Self.self, from: data)
         guard value.schemaVersion == 1, value.failedCount > 0, hash(value.parentTaskKey),
-              path(value.sourceDirectory), path(value.parentWorkingCopy), ["jxl", "avif", "gif", "hevc-mov"].contains(value.strategy),
+              path(value.sourceDirectory), path(value.parentWorkingCopy), ["jxl", "avif", "gif", "hevc-mov", "apple-vid"].contains(value.strategy),
               value.existingChildWorkingCopy.map(path) ?? !value.existingChildComplete,
               value.existingChildWorkingCopy != value.parentWorkingCopy
         else { throw HostError(message: localized("retry.invalid")) }
@@ -451,7 +460,7 @@ struct FastImgRetryReference: Decodable, Equatable {
         guard value.schemaVersion == 1, validHistoryIdentity(value.runId),
               FastImgFailedRetryAvailable.hash(value.parentTaskKey), FastImgFailedRetryAvailable.hash(value.requestKey),
               [value.sourceDirectory, value.parentWorkingCopy, value.childWorkingCopy].allSatisfy(FastImgFailedRetryAvailable.path),
-              value.parentWorkingCopy != value.childWorkingCopy, ["jxl", "avif", "gif", "hevc-mov"].contains(value.strategy),
+              value.parentWorkingCopy != value.childWorkingCopy, ["jxl", "avif", "gif", "hevc-mov", "apple-vid"].contains(value.strategy),
               value.deliveryIntent.libraryPath.map(FastImgFailedRetryAvailable.path) ?? true,
               value.deliveryIntent.kind != "photos" || value.deliveryIntent.namingPolicy?.isEmpty == false,
                !extended || value.inputPath.map(FastImgFailedRetryAvailable.path) == true,
@@ -1260,7 +1269,7 @@ private struct HistorySourceSet: Decodable, Hashable {
 
     func matches(_ context: HistoryContext) -> Bool {
         schema_version == 1 && context.run_id.map(validHistoryIdentity) == true
-            && (context.checkpointedMedia || ["auto", "images", "videos", "fast-vid-gif", "fast-vid-hevc-mov"].contains(context.mode)) && context.dry_run != true
+            && (context.checkpointedMedia || ["auto", "images", "videos", "fast-vid-gif", "fast-vid-hevc-mov", "fast-vid-apple-vid", "fast-vid-distribution-vid"].contains(context.mode)) && context.dry_run != true
             && context.retry != true && context.inputs.count == 1
             && source_root.hasPrefix("/") && !source_root.contains("\0")
             && context.inputs.first.map {
@@ -1393,6 +1402,23 @@ private struct HistoryEntry {
         }
     }
 
+    private var singleFastMedia: HistoryMedia? {
+        guard let summary, let key = singleFastCountKey(videoStrategy: context?.fastVideo == true,
+                imageActive: summary.img.active, videoActive: summary.vid.active) else { return nil }
+        return key == "img" ? summary.img : summary.vid
+    }
+
+    var mediaForDisplay: [(String, HistoryMedia?)] {
+        if context?.fastVideo == true, summary?.img.active == true, summary?.vid.active == false {
+            return [("img", summary?.vid), ("vid", summary?.img)]
+        }
+        return [("img", summary?.img), ("vid", summary?.vid)]
+    }
+
+    var ignoredByImageWorker: Int? {
+        context?.fastVideo == true ? singleFastMedia?.ignored : summary?.img.ignored
+    }
+
     var hasProcessorError: Bool {
         [summary?.img, summary?.vid].compactMap { $0 }.contains { $0.active && ($0.exit_code ?? 0) != 0 }
     }
@@ -1419,9 +1445,9 @@ private struct HistoryEntry {
               !hasVerificationFailure, let context, context.checkpointedMedia, !context.dry_run,
               context.inputs.count == 1, let source = context.inputs.first,
               finished?.outcome == "failed" || finished?.outcome == "completed",
-              let summary, summary.img.complete, summary.img.failed.map({ $0 > 0 }) == true,
-              summary.img.unprocessed == 0, fastDeliveries.count == 1,
-              let receipt = fastDeliveries.first, receipt.failed == summary.img.failed,
+              let media = singleFastMedia, media.complete, media.failed.map({ $0 > 0 }) == true,
+              media.unprocessed == 0, fastDeliveries.count == 1,
+              let receipt = fastDeliveries.first, receipt.failed == media.failed,
               receipt.allFailedSourcesEligibleForRetry, receipt.primaryCleanupComplete, receipt.finalizationError == nil,
               let output = outputPaths, FastImgFailedRetryAvailable.path(output),
               let invocation = invocations.first(where: { $0.pipeline == "img" }),
@@ -1530,6 +1556,7 @@ private struct HistoryEntry {
               invocations.first.map({ $0.arguments.contains("--retry-failed") || $0.arguments.contains("--retry") }) == true,
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 0 })
         else { return false }
+        guard !(summary.img.active && summary.vid.active), !summary.vid.active || context.fastVideo else { return false }
         return [summary.img, summary.vid].allSatisfy { media in
             guard media.active else { return true }
             guard media.complete else { return false }
@@ -1545,17 +1572,17 @@ private struct HistoryEntry {
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 2 }),
               !hasVerificationFailure, context?.dry_run == false, context?.checkpointedMedia == true,
               context?.inputs.count == 1, inputPlan == nil,
-              context?.shortest_path == true, let summary, summary.valid, summary.img.complete,
+              context?.shortest_path == true, let summary, summary.valid, let media = singleFastMedia, media.complete,
               summary.integrity.state == nil || ["CLEAN", "WARNINGS"].contains(summary.integrity.state!),
-              !summary.vid.active, summary.img.exit_code == 2, fastDeliveries.count == 1,
+              media.exit_code == 2, fastDeliveries.count == 1,
               fastDeliveries.contains(where: \.isDeferred),
                finished?.completed_with_file_errors != true,
                finished?.outcome == "failed", finished?.error == "fast-img exited with code 2",
-              summary.img.unprocessed == processingCountTotal(fastDeliveries.map(\.unprocessed)),
+              media.unprocessed == processingCountTotal(fastDeliveries.map(\.unprocessed)),
               fastDeliveries.allSatisfy({ $0.isDeferred && $0.sourceRetained != nil && $0.retentionUnknownReason == nil
                   && $0.failedSourcesVerified == $0.failed && $0.failedSourcesRetained == $0.failed
                   && $0.failedSourceVerificationError == nil }) else { return false }
-        let counts = [summary.img.succeeded, summary.img.skipped, summary.img.failed, summary.img.ignored]
+        let counts = [media.succeeded, media.skipped, media.failed, media.ignored]
         return (0..<4).allSatisfy { index in counts[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) }
     }
     var confirmedPhotosQuarantine: Int? {
@@ -1567,29 +1594,29 @@ private struct HistoryEntry {
               verification == nil, inputVerifications.isEmpty,
               finished?.outcome == "failed", finished?.completed_with_file_errors != true,
               let count = finished?.photos_quarantine_blocked,
-              let summary, summary.valid, summary.img.complete, !summary.vid.active, summary.img.exit_code == 2,
+              let summary, summary.valid, let media = singleFastMedia, media.complete, media.exit_code == 2,
               summary.integrity.state == nil || summary.integrity.state == "CLEAN",
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited"
                   && $0.last?.signal == nil && $0.last?.exit_code == 2 }),
               fastDeliveries.count == 1, let receipt = fastDeliveries.first, receipt.photosQuarantineBlocked == count,
-              summary.img.unprocessed == receipt.unprocessed, receipt.hasBlockedOutputCleanup(outputCleanups),
-              [summary.img.succeeded, summary.img.skipped, summary.img.failed, summary.img.ignored] == receipt.counts
+              media.unprocessed == receipt.unprocessed, receipt.hasBlockedOutputCleanup(outputCleanups),
+              [media.succeeded, media.skipped, media.failed, media.ignored] == receipt.counts
         else { return nil }
         return count
     }
     var localOriginalInspectionWithFileErrors: Bool {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !hasVerificationFailure,
               !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid, !fastDeliveryInvalid, !outputCleanupInvalid,
-              let context, ["fast-vid-gif", "fast-vid-hevc-mov"].contains(context.mode), !context.shortest_path, !context.in_place,
+              let context, context.fastVideo, !context.shortest_path, !context.in_place,
               !context.dry_run, context.output == nil, context.inputs.count == 1,
               fastDeliveries.isEmpty, outputCleanups.isEmpty, verification == nil, inputVerifications.isEmpty,
               finished?.outcome == "failed", finished?.completed_with_file_errors == true,
-              let summary, summary.valid, summary.img.complete, !summary.vid.active,
-              summary.img.exit_code == 1, summary.img.unprocessed == 0, summary.img.succeeded == 0,
-              let failed = summary.img.failed, failed > 0,
+              let summary, summary.valid, let media = singleFastMedia, media.complete,
+              media.exit_code == 1, media.unprocessed == 0, let succeeded = media.succeeded, succeeded >= 0,
+              let failed = media.failed, failed > 0,
               invocations.count == 1, let invocation = invocations.first, invocation.pipeline == "img",
               let run = context.run_id, invocation.run_id == run,
-              invocation.arguments.starts(with: ["fast-img", "--strategy", context.mode == "fast-vid-gif" ? "gif" : "hevc-mov"]),
+              invocation.arguments.starts(with: ["fast-img", "--strategy", String(context.mode.dropFirst("fast-vid-".count))]),
               !invocation.arguments.dropLast(2).contains("--shortest-path"),
               invocation.arguments.suffix(2).elementsEqual(["--", context.inputs[0]]),
               let exited = workerExecutions[invocation.invocation_id]?.last,
@@ -1602,8 +1629,8 @@ private struct HistoryEntry {
               !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid,
               context?.checkpointedMedia == true, context?.dry_run == false,
               finished?.completed_with_file_errors == true, finished?.outcome == "failed",
-              let summary, summary.valid, summary.img.complete, !summary.vid.active,
-              summary.img.exit_code == 1, summary.img.unprocessed == 0,
+              let summary, summary.valid, let media = singleFastMedia, media.complete,
+              media.exit_code == 1, media.unprocessed == 0,
               !fastDeliveries.isEmpty, fastDeliveries.count == context?.inputs.count,
               fastDeliveries.allSatisfy(\.isRetainedOnly),
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited"
@@ -1612,7 +1639,7 @@ private struct HistoryEntry {
                   outputCleanups.contains { $0.outcome == "not_requested"
                       && FastImgDeliveryReceipt.samePath($0.output_path, report.outputDirectory) }
               }) else { return nil }
-        let counts = [summary.img.succeeded, summary.img.skipped, summary.img.failed, summary.img.ignored]
+        let counts = [media.succeeded, media.skipped, media.failed, media.ignored]
         guard (0..<4).allSatisfy({ index in
             counts[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] })
         }) else { return nil }
@@ -1622,8 +1649,8 @@ private struct HistoryEntry {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !hasVerificationFailure,
               !fastDeliveryInvalid, !outputCleanupInvalid, !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid,
               context?.checkpointedMedia == true, context?.dry_run == false, context?.shortest_path == true,
-              context?.inputs.count == 1, let summary, summary.valid, summary.img.complete, !summary.vid.active,
-              summary.img.exit_code == 1, summary.img.unprocessed == 0,
+              context?.inputs.count == 1, let summary, summary.valid, let media = singleFastMedia, media.complete,
+              media.exit_code == 1, media.unprocessed == 0,
               summary.integrity.state.map({ ["CLEAN", "WARNINGS"].contains($0) }) ?? true,
               let finished, finished.outcome == "failed", finished.verification_unavailable == nil,
               finished.photos_quarantine_blocked == nil,
@@ -1633,15 +1660,15 @@ private struct HistoryEntry {
               context?.output.map({ FastImgDeliveryReceipt.samePath($0, receipt.outputDirectory) }) ?? true,
               outputCleanups.count == 1, receipt.hasBlockedOutputCleanup(outputCleanups),
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 1 }),
-              [summary.img.succeeded, summary.img.skipped, summary.img.failed, summary.img.ignored] == receipt.counts
+              [media.succeeded, media.skipped, media.failed, media.ignored] == receipt.counts
         else { return false }
         return true
     }
     var hasPartialSuccess: Bool {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !hasVerificationFailure, context?.dry_run == false,
-              let summary, summary.valid, summary.img.complete, summary.vid.complete, !hasPending,
-              context?.checkpointedMedia == true, context?.inputs.count == 1, !summary.vid.active,
-              summary.img.exit_code == 1, let failed = summary.img.failed, failed > 0,
+              let summary, summary.valid, let media = singleFastMedia, media.complete, !hasPending,
+              context?.checkpointedMedia == true, context?.inputs.count == 1,
+              media.exit_code == 1, let failed = media.failed, failed > 0,
               let verification, verification.issue_count == 0, verification.failed_count == failed,
               verification.failed_sources_verified == failed, verification.primary_cleanup_complete == true,
               verification.source_path == context?.inputs.first,
@@ -1654,8 +1681,7 @@ private struct HistoryEntry {
               (finished.outcome == "completed" && finished.error == nil)
                 || (finished.outcome == "failed" && (finished.completed_with_file_errors == true
                     || finished.error == "fast-img exited with code 1")) else { return false }
-        let active = [summary.img, summary.vid].filter(\.active)
-        return hasPartialProcessingSuccess(succeeded: active.map(\.succeeded), failed: active.map(\.failed),
+        return hasPartialProcessingSuccess(succeeded: [media.succeeded], failed: [media.failed],
                                            countsComplete: true)
     }
     var independentVerificationUnavailable: IndependentVerificationUnavailable? {
@@ -1693,7 +1719,7 @@ private struct HistoryEntry {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty,
               let context, context.checkpointedMedia, !context.dry_run, context.inputs.count == 1,
               finished?.outcome == "completed", finished?.error == nil, let runID = context.run_id,
-              let summary, summary.valid, summary.img.complete, summary.img.exit_code == 0, !summary.vid.active,
+              let summary, summary.valid, let media = singleFastMedia, media.complete, media.exit_code == 0,
               summary.integrity.state == nil, summary.integrity.issue_count == nil,
               verification == nil, inputVerifications.isEmpty, !outputCleanupInvalid,
               !fastDeliveryInvalid, fastDeliveries.count == 1, let receipt = fastDeliveries.first,
@@ -1702,11 +1728,12 @@ private struct HistoryEntry {
               invocation.run_id == runID, workerExecutions.count == 1,
               let exit = workerExecutions[invocation.invocation_id]?.last, exit.state == "exited",
               exit.run_id == runID, exit.exit_code == 0, exit.signal == nil else { return false }
-        return receipt.confirmsEmptyDiscovery(counts: [summary.img.succeeded, summary.img.skipped, summary.img.failed, summary.img.ignored],
-            pending: summary.img.unprocessed, selection: context.inputs.first, runID: runID, cleanups: outputCleanups)
+        return receipt.confirmsEmptyDiscovery(counts: [media.succeeded, media.skipped, media.failed, media.ignored],
+            pending: media.unprocessed, selection: context.inputs.first, runID: runID, cleanups: outputCleanups)
     }
 
     var statusKey: String {
+        if context?.fastVideo == true, summary?.img.active == true, summary?.vid.active == true { return "result.unconfirmed" }
         if let receipt = recoveryCleanupReceipt { return "cleanup.recovery.\(receipt.outcome)" }
         if cleanupRecovery != nil || cleanupRecoveryInvalid {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
@@ -1765,6 +1792,7 @@ private struct HistoryEntry {
             || hasVerificationWarnings || hasCleanupAttention || hasOutputStorageAttention
     }
     var statusColor: NSColor {
+        if context?.fastVideo == true, summary?.img.active == true, summary?.vid.active == true { return .systemRed }
         if let receipt = recoveryCleanupReceipt {
             return ["removed", "already_absent"].contains(receipt.outcome) ? .labelColor : .systemOrange
         }
@@ -1821,7 +1849,7 @@ private struct HistoryEntry {
               leftSize.input_bytes != nil, leftSize.output_bytes != nil,
               rightSize.input_bytes != nil, rightSize.output_bytes != nil else { return false }
         return leftSize.scope == rightSize.scope && left.count_scope == right.count_scope
-            && left.img.active == right.img.active && left.vid.active == right.vid.active
+            && mediaForDisplay.map { $0.1?.active } == other.mediaForDisplay.map { $0.1?.active }
     }
 }
 
@@ -2732,7 +2760,7 @@ private enum HistoryStore {
         }
         try control.check()
         guard scanned == total else { throw HostError(message: localized("history.batch_issues.invalid")) }
-        if ignoredOnly { ignoredSources = try HistoryIgnoredSource.reconcile(ignoredSources, expected: entry.summary?.img.ignored) }
+        if ignoredOnly { ignoredSources = try HistoryIgnoredSource.reconcile(ignoredSources, expected: entry.ignoredByImageWorker) }
         guard sqlite3_exec(database, "COMMIT", nil, nil, nil) == SQLITE_OK else {
             try control.check()
             throw databaseError(database)
@@ -2922,12 +2950,12 @@ private enum HistoryStore {
         }
         let ignoredInventory: [String: Any]
         do {
-            let rows = try HistoryIgnoredSource.reconcile(ignoredObservations, expected: entry.summary?.img.ignored)
+            let rows = try HistoryIgnoredSource.reconcile(ignoredObservations, expected: entry.ignoredByImageWorker)
             ignoredInventory = ["state": "matches_reported_total", "listed_items": rows.count,
-                "reported_ignored": nullable(entry.summary?.img.ignored), "diagnostic": NSNull()]
+                "reported_ignored": nullable(entry.ignoredByImageWorker), "diagnostic": NSNull()]
         } catch {
             ignoredInventory = ["state": ignoredObservations.isEmpty ? "unavailable" : "inconsistent",
-                "listed_items": NSNull(), "reported_ignored": nullable(entry.summary?.img.ignored), "diagnostic": error.localizedDescription]
+                "listed_items": NSNull(), "reported_ignored": nullable(entry.ignoredByImageWorker), "diagnostic": error.localizedDescription]
         }
         let artifact: [String: Any] = ["schema_version": 2, "artifact_kind": "mfb_selected_run_diagnostic",
             "authoritative_state": false, "full_run_manifest": false,
@@ -4463,7 +4491,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             var lines = [localized("history.compare.batch", index + 1) + ": " + entry.stamp,
                          localized(entry.statusKey) + " · " + timestampLabel(entry.timestamp),
                          row("mode", entry.modeLabel ?? unknown), row("version", entry.context?.version ?? unknown)]
-            for (key, media) in [("img", entry.summary?.img), ("vid", entry.summary?.vid)] {
+            for (key, media) in entry.mediaForDisplay {
                 let title = localized("history.media.\(key)") + ": "
                 if media?.active == false { lines.append(title + localized("history.not_run")); continue }
                 lines += [title + localized("result.counts", count(media?.succeeded), count(media?.skipped),
@@ -4504,7 +4532,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         let pipelines = ["img", "vid"].filter { pipeline in
             entries.contains { entry in
                 entry.configSnapshots.contains { $0.pipeline == pipeline }
-                    || (pipeline == "img" ? entry.summary?.img.active : entry.summary?.vid.active) == true
+                    || (entry.context?.fastVideo == true ? pipeline == "img" && entry.mediaForDisplay.contains { $0.1?.active == true }
+                        : (pipeline == "img" ? entry.summary?.img.active : entry.summary?.vid.active) == true)
             }
         }
         if pipelines.isEmpty { return (lines + [localized("history.config.not_recorded")]).joined(separator: "\n") }
@@ -4548,7 +4577,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         var lines = [entry.statusLabel, timestampLabel(entry.timestamp), localized("privacy.display.scope"), "",
             row("mode", entry.modeLabel ?? unknown), entry.sizeOutcome]
         if let reference = entry.failedRetryRequest { lines += [reference.detail(privacy: true)] }
-        for (key, media) in [("img", entry.summary?.img), ("vid", entry.summary?.vid)] {
+        for (key, media) in entry.mediaForDisplay {
             lines.append(localized("history.media.\(key)"))
             if media?.active == false { lines.append(localized("history.not_run")); continue }
             lines += [localized("result.counts", count(media?.succeeded), count(media?.skipped),
@@ -4699,7 +4728,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             }
         }
         lines += ["", localized("history.processor_counts")]
-        for (key, media) in [("img", entry.summary?.img), ("vid", entry.summary?.vid)] {
+        for (key, media) in entry.mediaForDisplay {
             lines.append(localized("history.media.\(key)"))
             if let media, !media.active { lines.append(localized("history.not_run")); continue }
             lines += ["  " + localized("result.counts", count(media?.succeeded), count(media?.skipped),
@@ -7776,18 +7805,31 @@ func runProcessingHistorySelfTests() throws {
         ]]) { _, new in new })
         let gifExit = try bound("MFB_HISTORY_WORKER_EXECUTION", exitValue.merging(["exit_code": 1]) { _, new in new })
         let gifSpawn = try bound("MFB_HISTORY_WORKER_EXECUTION", spawnValue)
-        let gifCounts = try bound("MFB_HISTORY_SUMMARY", summaryValue.merging(["img": [
-            "active": true, "succeeded": 0, "failed": 1, "skipped": 2, "ignored": 1, "unprocessed": 0, "exit_code": 1
-        ]]) { _, new in new })
+        let inspectionCounts: [String: Any] = ["active": true, "succeeded": 0, "failed": 1,
+            "skipped": 2, "ignored": 1, "unprocessed": 0, "exit_code": 1]
+        let inactiveMedia: [String: Any] = ["active": false]
         let gifFinish = try bound("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed",
             "completed_with_file_errors": true, "error": "synthetic GIF failed to decode"])
-        let inspection = try parsed([gifContext, gifLaunch, gifSpawn, gifExit, gifCounts, gifFinish]).entries[0]
-        try require(inspection.statusKey == "history.status.file_failures" && inspection.statusColor == .systemOrange
-            && inspection.summary?.img.skipped == 2 && inspection.needsAttention,
-            "History described a completed local GIF check as an interrupted batch")
-        let unconfirmedGIF = try parsed([gifContext, gifLaunch, gifSpawn, gifCounts, gifFinish]).entries[0]
-        try require(unconfirmedGIF.statusKey == "history.status.failed" && unconfirmedGIF.statusColor == .systemRed,
-            "History called a local GIF check complete without an observed worker exit")
+        for key in ["vid", "img"] {
+            let gifCounts = try bound("MFB_HISTORY_SUMMARY", summaryValue.merging([
+                "img": key == "img" ? inspectionCounts : inactiveMedia,
+                "vid": key == "vid" ? inspectionCounts : inactiveMedia
+            ]) { _, new in new })
+            let inspection = try parsed([gifContext, gifLaunch, gifSpawn, gifExit, gifCounts, gifFinish]).entries[0]
+            try require(inspection.statusKey == "history.status.file_failures" && inspection.statusColor == .systemOrange
+                && inspection.mediaForDisplay.first(where: { $0.0 == "vid" })?.1?.skipped == 2
+                && inspection.ignoredByImageWorker == 1 && inspection.needsAttention,
+                "History lost the logical VID outcomes of a local GIF check")
+            let unconfirmedGIF = try parsed([gifContext, gifLaunch, gifSpawn, gifCounts, gifFinish]).entries[0]
+            try require(unconfirmedGIF.statusKey == "history.status.failed" && unconfirmedGIF.statusColor == .systemRed,
+                "History called a local GIF check complete without an observed worker exit")
+        }
+        let mixedGIFCounts = try bound("MFB_HISTORY_SUMMARY", summaryValue.merging([
+            "img": inspectionCounts, "vid": inspectionCounts
+        ]) { _, new in new })
+        let mixedGIF = try parsed([gifContext, gifLaunch, gifSpawn, gifExit, mixedGIFCounts, gifFinish]).entries[0]
+        try require(!mixedGIF.localOriginalInspectionWithFileErrors && mixedGIF.statusKey == "result.unconfirmed",
+            "History treated conflicting VID/IMG count records as a pure VID session")
         let cleanupContext = try bound("MFB_HISTORY_CONTEXT", ["schema_version": 1, "inputs": ["/synthetic/input"],
             "output": "/synthetic/output", "mode": "fast-img", "dry_run": false, "in_place": false, "shortest_path": true])
         let cleanup: [String: Any] = ["schema_version": 1, "output_path": "/synthetic/output", "outcome": "residual",

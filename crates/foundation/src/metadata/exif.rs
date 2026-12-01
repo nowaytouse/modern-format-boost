@@ -391,8 +391,10 @@ fn append_source_metadata_copy_args(
             // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
             builder.arg("-api").arg("NoMandatory=1");
             if format == FormatKind::Png {
-                // Copy first so an existing source XMP date takes precedence.
-                builder.arg("-XMP-xmp:CreateDate<PNG:CreationTime");
+                // Copy first so an existing source XMP value takes precedence.
+                for (png, xmp) in super::PNG_TO_XMP {
+                    builder.arg(format!("-{xmp}<{png}"));
+                }
             }
         }
     }
