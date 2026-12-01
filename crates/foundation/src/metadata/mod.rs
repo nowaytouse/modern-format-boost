@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 mod delivery_policy;
 mod exif;
+mod gif_xmp;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -26,16 +27,57 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod network;
 mod output_audit;
+pub(crate) mod quarantine;
 mod source_cleanup;
 #[cfg(target_os = "windows")]
 mod windows;
+mod xmp_sidecar_index;
 
 pub use delivery_policy::{
     MetadataDeliveryReport, MetadataLayerOutcome, apply_file_timestamps_for_delivery,
     preserve_filesystem_for_delivery, preserve_for_delivery,
 };
 pub use exif::preserve_internal;
+
+pub(crate) const MICROSOFT_PHOTO_URI_WARNING: &str =
+    "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto";
+
+pub(crate) const PNG_AFTER_IDAT_WARNING: &str =
+    "[minor] Text/EXIF chunk(s) found after PNG IDAT (may be ignored by some readers)";
+pub(crate) const DOCUMENT_ANCESTORS_LIMIT_WARNING: &str = "[Minor] Extracted only 1000 photoshop:DocumentAncestors items. Ignore minor errors to extract all";
+
+/// `ExifTool` coalesces identical diagnostics by appending an occurrence count.
+pub(crate) fn exiftool_warning_text(warning: &str) -> &str {
+    if let Some((message, suffix)) = warning.rsplit_once(" [x")
+        && let Some(count) = suffix.strip_suffix(']')
+        && !count.starts_with('0')
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && count.parse::<u32>().is_ok_and(|n| n >= 2)
+    {
+        message
+    } else {
+        warning
+    }
+}
+
 pub use source_cleanup::SourceDirectoryCleanupSnapshot;
+
+/// A phase-scoped namespace observation; file contents still require fresh proof.
+pub struct XmpSidecarIndex {
+    include_aae: bool,
+    directories:
+        std::collections::BTreeMap<PathBuf, std::sync::Mutex<xmp_sidecar_index::DirectoryView>>,
+}
+
+pub(crate) fn verify_output_embedded_metadata_with_index(
+    src: &Path,
+    dst: &Path,
+    policy: MetadataOutputPolicy,
+    index: &XmpSidecarIndex,
+) -> io::Result<OutputMetadataAudit> {
+    output_audit::verify_output_embedded_metadata_with_index(src, dst, policy, index)
+}
+
 pub(crate) fn verify_output_embedded_metadata_with_explicit_xmp(
     src: &Path,
     xmp: &Path,
@@ -45,7 +87,7 @@ pub(crate) fn verify_output_embedded_metadata_with_explicit_xmp(
 }
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
-    verify_output_embedded_metadata,
+    has_embedded_icc_profile, verify_output_embedded_metadata,
 };
 
 /// Measure the file emitted by `ExifTool` after removing all embedded metadata.
@@ -84,7 +126,7 @@ pub enum AaeSidecarAction {
 
 /// CONTRACT: xattrs never copied (security / APFS-specific / iCloud import
 /// safety).
-pub(crate) const XATTR_PRESERVE_SKIP_KEYS: &[&str] = &["com.apple.quarantine", "com.apple.decmpfs"];
+pub(crate) const XATTR_PRESERVE_SKIP_KEYS: &[&str] = &[quarantine::ATTRIBUTE, "com.apple.decmpfs"];
 
 /// CONTRACT: minimum macOS keys verified after Spotlight-style copy (M23).
 #[cfg(target_os = "macos")]
@@ -230,7 +272,7 @@ pub(crate) fn should_copy_macos_extended_xattr(key: &str) -> bool {
 const TOKEN_DEBUG: &str = "{:?}";
 
 fn require_existing_directory(path: &Path, label: &str) -> io::Result<std::fs::Metadata> {
-    let metadata = std::fs::metadata(path).map_err(|e| {
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
         crate::media_conversion_gate::delivery_metadata_path_audit(
             "delivery_metadata",
             path,
@@ -244,7 +286,7 @@ fn require_existing_directory(path: &Path, label: &str) -> io::Result<std::fs::M
             ),
         )
     })?;
-    if !metadata.is_dir() {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
         crate::media_conversion_gate::delivery_metadata_path_audit(
             "delivery_metadata",
             path,
@@ -298,12 +340,21 @@ fn system_time_diff_label(
 /// Returns an error when the source metadata cannot be read or the destination
 /// timestamps cannot be fully restored after file mutations.
 pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
+    apply_file_timestamps_inner(src, dst, None)
+}
+
+fn apply_file_timestamps_inner(
+    src: &Path,
+    dst: &Path,
+    handles: Option<(&std::fs::File, &std::fs::File)>,
+) -> io::Result<()> {
     log_detail!(format!(
         "Metadata Audit: Initiating timestamp synchronization flow from {src_path} -> {dst_path}",
         src_path = src.display(),
         dst_path = dst.display(),
     ));
-    let m = std::fs::metadata(src).map_err(|e| {
+    let m = handles.map_or_else(|| std::fs::metadata(src), |(source, _)| source.metadata());
+    let m = m.map_err(|e| {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_METADATA,
             crate::infra::static_logs::messages::MSG_METADATA_SRC_FAIL
@@ -316,10 +367,16 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
             ),
         )
     })?;
+    let times = std::fs::FileTimes::new()
+        .set_accessed(m.accessed()?)
+        .set_modified(m.modified()?);
     let mut failures = Vec::new();
 
     #[cfg(target_os = "macos")]
-    let source_added_time = match macos::get_added_time(src) {
+    let source_added_time = match handles.map_or_else(
+        || macos::get_added_time(src),
+        |(source, _)| macos::get_added_time_on_file(source),
+    ) {
         Ok(added) => Some(added),
         // macOS reports a sentinel when Date Added was never set (e.g. volumes that
         // don't track it). That is absence, not failure: skip the field, never
@@ -348,9 +405,22 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
         }
     };
 
-    // Platform-specific creation time preservation FIRST (before atime/mtime)
-    // This is critical because filetime::set_file_times may reset creation time on
-    // some systems
+    #[cfg(target_os = "macos")]
+    let set_creation_time = |time| {
+        handles.map_or_else(
+            || macos::set_creation_time(dst, time),
+            |(_, target)| macos::set_creation_time_on_file(target, time),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let set_added_time = |time| {
+        handles.map_or_else(
+            || macos::set_added_time(dst, time),
+            |(_, target)| macos::set_added_time_on_file(target, time),
+        )
+    };
+
+    // Apply creation time before atime/mtime for platform-specific timestamp ordering.
     #[cfg(target_os = "macos")]
     {
         match m.created() {
@@ -360,7 +430,7 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
                     &crate::infra::static_logs::messages::MSG_METADATA_CREATION_TIME
                         .replace(TOKEN_DEBUG, &format!("{created:?}")),
                 );
-                if let Err(e) = macos::set_creation_time(dst, created) {
+                if let Err(e) = set_creation_time(created) {
                     crate::media_conversion_gate::delivery_metadata_batch_audit(
                         "delivery_metadata_timestamp",
                         crate::infra::static_logs::messages::MSG_METADATA_SET_CREATION_FAIL
@@ -386,7 +456,7 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
             }
         }
         if let Some(added) = source_added_time {
-            if let Err(e) = macos::set_added_time(dst, added) {
+            if let Err(e) = set_added_time(added) {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_METADATA,
                     &crate::infra::static_logs::messages::MSG_METADATA_SET_ADDED_FAIL
@@ -408,13 +478,14 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows: Use filetime crate's set_file_times which preserves creation time
+        use std::os::windows::fs::FileTimesExt;
         match m.created() {
             Ok(created) => {
-                let ctime = filetime::FileTime::from_system_time(created);
-                let atime = filetime::FileTime::from_last_access_time(&m);
-                // On Windows, filetime::set_file_times also sets creation time
-                if let Err(e) = filetime::set_file_times(dst, atime, ctime) {
+                let creation_time = std::fs::FileTimes::new().set_created(created);
+                if let Err(e) = handles.map_or_else(
+                    || std::fs::set_times(dst, creation_time),
+                    |(_, target)| target.set_times(creation_time),
+                ) {
                     crate::media_conversion_gate::delivery_metadata_batch_audit(
                         "delivery_metadata_platform",
                         &crate::infra::static_logs::messages::MSG_METADATA_WINDOWS_CREATION_FAIL
@@ -456,9 +527,10 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
     }
 
     // Set atime/mtime AFTER creation time
-    let atime = filetime::FileTime::from_last_access_time(&m);
-    let mtime = filetime::FileTime::from_last_modification_time(&m);
-    if let Err(e) = filetime::set_file_times(dst, atime, mtime) {
+    if let Err(e) = handles.map_or_else(
+        || std::fs::set_times(dst, times),
+        |(_, target)| target.set_times(times),
+    ) {
         crate::media_conversion_gate::delivery_metadata_batch_audit(
             "delivery_metadata",
             crate::infra::static_logs::messages::MSG_METADATA_SET_FILE_TIMES_FAIL
@@ -475,8 +547,7 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
         );
     }
 
-    // RE-APPLY creation time on macOS after setting atime/mtime
-    // This is necessary because filetime::set_file_times may reset creation time
+    // macOS may adjust creation time when access and modification times change.
     #[cfg(target_os = "macos")]
     {
         match m.created() {
@@ -486,7 +557,7 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
                     &crate::infra::static_logs::messages::MSG_METADATA_REAPPLY_CREATION
                         .replace(TOKEN_DEBUG, &format!("{created:?}")),
                 );
-                if let Err(e) = macos::set_creation_time(dst, created) {
+                if let Err(e) = set_creation_time(created) {
                     crate::media_conversion_gate::delivery_metadata_batch_audit(
                         "delivery_metadata_timestamp",
                         crate::infra::static_logs::messages::MSG_METADATA_REAPPLY_CREATION_FAIL
@@ -507,7 +578,7 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
             }
         }
         if let Some(added) = source_added_time
-            && let Err(e) = macos::set_added_time(dst, added)
+            && let Err(e) = set_added_time(added)
         {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata_timestamp",
@@ -525,7 +596,9 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
     // Verify creation time was preserved (macOS only)
     #[cfg(target_os = "macos")]
     {
-        match (m.created(), std::fs::metadata(dst)) {
+        let target_metadata =
+            handles.map_or_else(|| std::fs::metadata(dst), |(_, target)| target.metadata());
+        match (m.created(), target_metadata) {
             (Ok(expected_created), Ok(dst_meta)) => match dst_meta.created() {
                 Ok(actual_created) => {
                     log_detail!(format!(
@@ -597,7 +670,10 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
             }
         }
         if let Some(expected_added) = source_added_time {
-            match macos::get_added_time(dst) {
+            match handles.map_or_else(
+                || macos::get_added_time(dst),
+                |(_, target)| macos::get_added_time_on_file(target),
+            ) {
                 Ok(actual_added) => {
                     log_detail!(format!(
                         "Metadata Audit: Verifying Finder added time integrity ({label}) -> \
@@ -665,14 +741,16 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        // copyfile: copies ACL + STAT + xattr in one syscall
-        if let Err(e) = macos::copy_native_metadata(src, dst) {
+        if let Err(e) = macos::copy_native_acl_and_stat(src, dst) {
+            if quarantine::is_unverified_copy(&e) {
+                return Err(e);
+            }
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
                 crate::infra::static_logs::messages::MSG_METADATA_MACOS_COPY_FAIL
                     .replace("{}", &e.to_string()),
             );
-            // Fallback: manual xattr copy if copyfile failed
+            // Fallback: manual xattr copy after native ACL or stat failure.
             copy_preservable_xattrs(src, dst)?;
         }
         // ExifTool: EXIF/IPTC/XMP internal tags
@@ -695,7 +773,7 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
         // byte-for-byte source metadata instead of post-rewrite generated values.
         copy_macos_exact_copy_xattrs(src, dst)?;
 
-        // Unix permission bits (copyfile covers STAT but be explicit)
+        // Reapply Unix permission bits after embedded metadata work.
         let meta = std::fs::metadata(src).map_err(|e| {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
@@ -998,13 +1076,7 @@ pub fn verify_exact_metadata_copy(src: &Path, dst: &Path) -> io::Result<Metadata
             src.display(),
             dst.display()
         );
-        tracing::info!(
-            target: "mfb::report",
-            src = %src.display(),
-            dst = %dst.display(),
-            "{detail}"
-        );
-        crate::log_info!(crate::infra::static_logs::messages::LABEL_METADATA, detail);
+        crate::infra::static_logs::log_metadata_audit_info(src, dst, None, None, &detail);
         Ok(MetadataCopyCheck {
             passed: true,
             mismatches,
@@ -1108,6 +1180,33 @@ pub(crate) fn reapply_macos_exact_copy_xattrs_for_delivery(
     reapply_spotlight_content_creation_date_for_delivery(src, dst, report);
 }
 
+#[cfg(target_os = "macos")]
+fn copy_macos_delivery_xattrs(src: &Path, dst: &Path, report: &mut MetadataDeliveryReport) {
+    record_xattr_delivery_result(network::preserve_network_metadata(src, dst), report);
+    record_xattr_delivery_result(copy_supplemental_xattrs(src, dst), report);
+    record_xattr_delivery_result(
+        macos::apply_spotlight_content_creation_date(src, dst),
+        report,
+    );
+    record_xattr_delivery_result(copy_macos_exact_copy_xattrs(src, dst), report);
+}
+
+/// Copy metadata to a new private original-media transport before applying the source's
+/// potentially read-only mode and ACL. The caller separately verifies the original bytes
+/// and the source and transport quarantine marks.
+#[cfg(target_os = "macos")]
+pub(crate) fn preserve_private_original_transport_metadata(
+    src: &Path,
+    dst: &Path,
+) -> io::Result<MetadataDeliveryReport> {
+    let mut report = MetadataDeliveryReport::default();
+    copy_macos_delivery_xattrs(src, dst, &mut report);
+    apply_file_timestamps_for_delivery(src, dst, &mut report)?;
+    macos::copy_native_acl_and_stat(src, dst)?;
+    verify_exact_metadata_copy(src, dst)?;
+    Ok(report)
+}
+
 /// Best-effort `preserve_pro` for conversion delivery (see
 /// [`preserve_for_delivery`]).
 pub(super) fn preserve_pro_for_delivery(
@@ -1118,7 +1217,10 @@ pub(super) fn preserve_pro_for_delivery(
 ) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        if let Err(e) = macos::copy_native_metadata(src, dst) {
+        if let Err(e) = macos::copy_native_acl_and_stat(src, dst) {
+            if quarantine::is_unverified_copy(&e) {
+                return Err(e);
+            }
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
                 crate::infra::static_logs::messages::MSG_METADATA_MACOS_COPY_FAIL
@@ -1129,13 +1231,7 @@ pub(super) fn preserve_pro_for_delivery(
         if copy_internal_metadata {
             record_exif_delivery_result(exif::preserve_internal(src, dst), report);
         }
-        record_xattr_delivery_result(network::preserve_network_metadata(src, dst), report);
-        record_xattr_delivery_result(copy_supplemental_xattrs(src, dst), report);
-        record_xattr_delivery_result(
-            macos::apply_spotlight_content_creation_date(src, dst),
-            report,
-        );
-        record_xattr_delivery_result(copy_macos_exact_copy_xattrs(src, dst), report);
+        copy_macos_delivery_xattrs(src, dst, report);
 
         match std::fs::metadata(src) {
             Ok(meta) => {
@@ -1278,6 +1374,8 @@ struct JxlFileIdentity {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 fn jxl_file_identity(path: &Path) -> io::Result<JxlFileIdentity> {
@@ -1300,6 +1398,8 @@ fn jxl_file_identity(path: &Path) -> io::Result<JxlFileIdentity> {
         device: metadata.dev(),
         #[cfg(unix)]
         inode: metadata.ino(),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
     })
 }
 
@@ -1361,39 +1461,42 @@ fn format_overlay_id(hash: &str) -> io::Result<String> {
     ))
 }
 
-fn djxl_version_for_overlay_audit() -> &'static str {
+fn djxl_version_for_overlay_audit() -> String {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    VERSION
-        .get_or_init(|| {
-            let path = crate::common_utils::resolve_tool_path_or_audit(crate::constants::TOOL_DJXL);
-            let mut command = std::process::Command::new(path);
-            command.arg("--version");
-            let Ok(output) = crate::process_runner::run_command_with_liveness_timeout(
-                &mut command,
-                std::time::Duration::from_secs(5),
-                std::time::Duration::from_secs(15),
-                "JXL XMP overlay djxl version probe",
-            ) else {
-                return "unavailable".to_string();
-            };
-            if !output.status.success() {
-                return "unavailable".to_string();
-            }
-            let diagnostic = if output.stdout.is_empty() {
-                output.stderr
-            } else {
-                output.stdout
-            };
-            String::from_utf8_lossy(&diagnostic)
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map_or_else(
-                    || "unavailable".to_string(),
-                    |line| line.chars().take(256).collect(),
-                )
-        })
-        .as_str()
+    let probe = || {
+        let path = crate::common_utils::resolve_tool_path_or_audit(crate::constants::TOOL_DJXL);
+        let mut command = std::process::Command::new(path);
+        command.arg("--version");
+        let Ok(output) = crate::process_runner::run_command_with_liveness_timeout(
+            &mut command,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
+            "JXL XMP overlay djxl version probe",
+        ) else {
+            return "unavailable".to_string();
+        };
+        if !output.status.success() {
+            return "unavailable".to_string();
+        }
+        let diagnostic = if output.stdout.is_empty() {
+            output.stderr
+        } else {
+            output.stdout
+        };
+        String::from_utf8_lossy(&diagnostic)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map_or_else(
+                || "unavailable".to_string(),
+                |line| line.chars().take(256).collect(),
+            )
+    };
+    if crate::common_utils::verification_cache_disabled() {
+        probe()
+    } else {
+        VERSION.get_or_init(probe).clone()
+    }
 }
 
 fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlContainer> {
@@ -1600,7 +1703,62 @@ fn jxl_last_xml_payload_matches(
     Ok(true)
 }
 
-fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u64> {
+pub(crate) fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u64> {
+    validate_xmp_document_with(file, path, false)
+}
+
+/// Check extra XML syntax for the read-only preflight without changing archive admission.
+pub(crate) fn validate_xmp_preview_document(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> io::Result<u64> {
+    validate_xmp_document_with(file, path, true)
+}
+
+fn validate_xmp_preview_event(
+    event: &quick_xml::events::Event<'_>,
+    depth: usize,
+) -> Result<(), &'static str> {
+    use quick_xml::events::Event;
+    match event {
+        Event::Start(element) | Event::Empty(element) => {
+            for attribute in element.attributes() {
+                let attribute = attribute.map_err(|_| "invalid or duplicate XML attribute")?;
+                if attribute.value.contains('<')
+                    || quick_xml::escape::unescape(&attribute.value).is_err()
+                {
+                    return Err("invalid XML attribute value");
+                }
+            }
+        }
+        Event::Text(text) => {
+            if (depth == 0
+                && !text
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
+                || text.contains("]]>")
+            {
+                return Err("invalid XML character data");
+            }
+        }
+        Event::CData(_) if depth == 0 => return Err("CDATA outside the XML root"),
+        Event::GeneralRef(reference)
+            if (depth == 0
+                || !(matches!(reference.resolve_char_ref(), Ok(Some(_)))
+                    || quick_xml::escape::resolve_xml_entity(reference.as_ref()).is_some())) =>
+        {
+            return Err("invalid or undefined XML entity reference");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_xmp_document_with(
+    file: &mut std::fs::File,
+    path: &Path,
+    preview: bool,
+) -> io::Result<u64> {
     let payload_size = file.metadata()?.len();
     if payload_size == 0 {
         return Err(io::Error::new(
@@ -1610,7 +1768,7 @@ fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u6
     }
     if payload_size > XMP_OVERLAY_MAX_BYTES {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::FileTooLarge,
             format!(
                 "XMP sidecar exceeds the {}-byte archive safety limit: {}",
                 XMP_OVERLAY_MAX_BYTES,
@@ -1619,17 +1777,28 @@ fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u6
         ));
     }
 
-    let mut reader = quick_xml::Reader::from_reader(BufReader::new(&mut *file));
+    let mut reader =
+        quick_xml::Reader::from_reader(BufReader::new((&mut *file).take(payload_size)));
+    reader.config_mut().check_comments = preview;
     let mut buffer = Vec::new();
     let mut depth = 0_usize;
     let mut roots = 0_usize;
     let mut event_count = 0_usize;
     loop {
-        match reader.read_event_into(&mut buffer) {
+        let event = reader.read_event_into(&mut buffer);
+        if preview && let Ok(event) = &event {
+            validate_xmp_preview_event(event, depth).map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {reason}", path.display()),
+                )
+            })?;
+        }
+        match event {
             Ok(quick_xml::events::Event::Start(_)) => {
                 if depth >= XMP_OVERLAY_MAX_DEPTH {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                        io::ErrorKind::FileTooLarge,
                         format!("XMP nesting exceeds the safety limit: {}", path.display()),
                     ));
                 }
@@ -1658,6 +1827,9 @@ fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u6
             }
             Ok(quick_xml::events::Event::Eof) => break,
             Ok(_) => {}
+            Err(quick_xml::Error::Io(error)) => {
+                return Err(io::Error::new(error.kind(), error));
+            }
             Err(error) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1670,7 +1842,7 @@ fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u6
             .ok_or_else(|| io::Error::other("XMP event counter overflow"))?;
         if event_count > XMP_OVERLAY_MAX_EVENTS {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+                io::ErrorKind::FileTooLarge,
                 format!(
                     "XMP event count exceeds the safety limit: {}",
                     path.display()
@@ -1679,7 +1851,13 @@ fn validate_xmp_document(file: &mut std::fs::File, path: &Path) -> io::Result<u6
         }
         buffer.clear();
     }
-    drop(reader);
+    let unread = reader.into_inner().into_inner().limit();
+    if unread != 0 || file.metadata()?.len() != payload_size {
+        return Err(io::Error::other(format!(
+            "XMP sidecar changed while validating XML: {}",
+            path.display()
+        )));
+    }
     if roots != 1 || depth != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1730,17 +1908,64 @@ pub(crate) fn verify_jxl_xmp_sidecar_custody(xmp_path: &Path, dst: &Path) -> io:
     Ok(())
 }
 
+/// Recheck a recorded final JXL and the complete last XMP packet when the
+/// original sidecar is no longer present. This is not permission to delete media.
+pub(crate) fn verify_jxl_xmp_digest_custody(
+    dst: &Path,
+    expected_output: &str,
+    expected_packet: &str,
+) -> io::Result<()> {
+    let before = jxl_file_identity(dst)?;
+    let container = validate_appendable_jxl_container(dst)?;
+    let packet = container.last_xml.ok_or_else(|| {
+        io::Error::other("recorded JXL has no final XMP overlay; sidecar custody is unknown")
+    })?;
+    if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected_packet
+        || blake3_file_hash(dst)? != expected_output
+        || jxl_file_identity(dst)? != before
+    {
+        return Err(io::Error::other(
+            "recorded JXL/XMP digest changed; sidecar custody is unknown",
+        ));
+    }
+    Ok(())
+}
+
 /// Append one authoritative XMP overlay to a JXL container without rewriting
 /// existing JBRD, Exif, ICC, XMP, JUMBF, unknown, or codestream bytes.
 ///
 /// Returns `Ok(false)` when the same overlay is already the last `xml ` box.
 pub(crate) fn append_xmp_overlay_to_jxl(xmp_path: &Path, dst: &Path) -> io::Result<bool> {
+    append_xmp_overlay(xmp_path, dst, None)
+}
+
+/// A disposable effort candidate has no delivery receipt. Bind its embedded
+/// packet to the search digest and leave durable publication to the winner.
+pub(crate) fn append_effort_xmp_overlay(
+    xmp_path: &Path,
+    dst: &Path,
+    expected_hash: &str,
+) -> io::Result<bool> {
+    append_xmp_overlay(xmp_path, dst, Some(expected_hash))
+}
+
+fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) -> io::Result<bool> {
     let xmp_path = require_regular_sidecar(xmp_path.to_path_buf(), "XMP")?;
     let source_identity = jxl_file_identity(dst)?;
     let container = validate_appendable_jxl_container(dst)?;
     let mut xmp = std::fs::File::open(&xmp_path)?;
     let payload_size = validate_xmp_document(&mut xmp, &xmp_path)?;
     if jxl_last_xml_payload_matches(dst, &container, &mut xmp, payload_size)? {
+        if let Some(expected) = effort_hash {
+            let packet = container
+                .last_xml
+                .ok_or_else(|| io::Error::other("Missing XMP overlay"))?;
+            if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected {
+                return Err(io::Error::other(
+                    "Existing XMP overlay differs from the search packet",
+                ));
+            }
+        }
         return Ok(false);
     }
     if container.xml_box_count >= JXL_APPEND_MAX_XML_BOXES {
@@ -1763,6 +1988,11 @@ pub(crate) fn append_xmp_overlay_to_jxl(xmp_path: &Path, dst: &Path) -> io::Resu
     // sidecar is concurrently replaced, the audit hash still describes the
     // exact bytes copied into the committed overlay.
     let overlay_hash = blake3_open_file_hash(&mut xmp)?;
+    if effort_hash.is_some_and(|expected| expected != overlay_hash) {
+        return Err(io::Error::other(
+            "XMP sidecar changed during JPEG effort search",
+        ));
+    }
 
     // JBRD can reference the exact bytes of an earlier `xml `/`brob` box. Keep
     // every existing box frozen and add the effective XMP as a later overlay;
@@ -1823,7 +2053,9 @@ pub(crate) fn append_xmp_overlay_to_jxl(xmp_path: &Path, dst: &Path) -> io::Resu
         ));
     }
     staged.as_file_mut().flush()?;
-    staged.as_file().sync_all()?;
+    if effort_hash.is_none() {
+        staged.as_file().sync_all()?;
+    }
     let expected_size = original_size
         .checked_add(box_size)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "JXL output size overflow"))?;
@@ -1885,7 +2117,9 @@ pub(crate) fn append_xmp_overlay_to_jxl(xmp_path: &Path, dst: &Path) -> io::Resu
         )));
     }
     staged.persist(dst).map_err(|error| error.error)?;
-    crate::io_utils::sync_committed_file_and_parent(dst)?;
+    if effort_hash.is_none() {
+        crate::io_utils::sync_committed_file_and_parent(dst)?;
+    }
     let overlay_chain_hash = blake3::hash(
         format!(
             "v1:{original_container_hash}:{}:{overlay_hash}:{final_container_hash}",
@@ -1997,20 +2231,14 @@ fn require_regular_sidecar(path: PathBuf, label: &str) -> io::Result<PathBuf> {
 
 /// Find an adjacent Apple Adjustment Envelope sidecar for a source asset.
 ///
-/// Exact `with_extension("AAE")`/`with_extension("aae")` candidates are checked
-/// first, then a case-insensitive directory scan catches mixed-case imports.
+/// A complete case-insensitive directory scan catches mixed-case imports.
+/// More than one candidate is ambiguous, never an instruction to choose one.
 ///
 /// # Errors
-/// Returns an error when a matching path exists but is not a regular file, or
-/// when the source parent cannot be scanned for case-insensitive matches.
+/// Returns an error for ambiguous/non-regular matches or incomplete discovery.
 pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(parent) = src.parent() else {
-        return Ok(None);
-    };
-    let Some(stem) = src.file_stem().and_then(|value| value.to_str()) else {
-        return Ok(None);
-    };
-    let stem_lower = stem.to_lowercase();
+    let parent = crate::media_conversion_gate::path_parent_or_dot(src);
+    let stem_lower = aae_source_stem(src)?;
     let mut matches = Vec::new();
     for entry in std::fs::read_dir(parent).map_err(|e| {
         crate::media_conversion_gate::delivery_metadata_path_audit(
@@ -2031,27 +2259,47 @@ pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
     })? {
         let entry = entry?;
         let path = entry.path();
-        let is_aae = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"));
-        if !is_aae {
-            continue;
-        }
-        let stem_matches = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .is_some_and(|candidate_stem| candidate_stem.to_lowercase() == stem_lower);
-        if stem_matches {
+        if path.file_name() != src.file_name()
+            && aae_candidate_key(&path).is_some_and(|candidate| candidate == stem_lower)
+        {
             matches.push(path);
         }
     }
     matches.sort_by_key(|path| path.file_name().map(std::ffi::OsStr::to_ascii_lowercase));
+    if matches.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ambiguous AAE sidecars for {}; originals retained",
+                src.display()
+            ),
+        ));
+    }
     if let Some(path) = matches.into_iter().next() {
         require_regular_sidecar(path, "AAE").map(Some)
     } else {
         Ok(None)
     }
+}
+
+fn aae_source_stem(src: &Path) -> io::Result<String> {
+    src.file_stem()
+        .and_then(|value| value.to_str())
+        .map(str::to_lowercase)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AAE source has no supported file stem",
+            )
+        })
+}
+
+fn aae_candidate_key(path: &Path) -> Option<String> {
+    path.extension()
+        .filter(|ext| ext.eq_ignore_ascii_case("aae"))
+        .and_then(|_| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::to_lowercase)
 }
 
 /// Compute where an AAE sidecar belongs after conversion.
@@ -2082,6 +2330,23 @@ pub fn aae_sidecar_destination(aae: &Path, output: &Path) -> io::Result<PathBuf>
         ));
     }
     Ok(output.with_extension(ext))
+}
+
+/// Verify complete, current AAE bytes without following either file's leaf link.
+/// # Errors
+/// Rejects unreadable, nonregular, changed, or unequal companions.
+pub fn verify_aae_sidecar_copy(source: &Path, destination: &Path) -> io::Result<()> {
+    use crate::pipeline::verification::FinalInputObservation;
+    let source = FinalInputObservation::capture(source)?;
+    let destination = FinalInputObservation::capture(destination)?;
+    if source.blake3() != destination.blake3() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AAE companion bytes differ",
+        ));
+    }
+    source.verify_unchanged()?;
+    destination.verify_unchanged()
 }
 
 fn regular_files_have_same_contents(left: &Path, right: &Path) -> io::Result<bool> {
@@ -2281,47 +2546,86 @@ pub fn preserve_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
     use std::collections::HashMap;
 
     let mut dir_metadata: HashMap<std::path::PathBuf, std::fs::Metadata> = HashMap::new();
-    let mut failures = Vec::new();
-
     let meta = require_existing_directory(src_dir, "source")?;
     dir_metadata.insert(src_dir.to_path_buf(), meta);
 
     collect_dir_metadata(src_dir, &mut dir_metadata)?;
 
-    for (src_path, metadata) in &dir_metadata {
-        let rel_path = crate::media_conversion_gate::strip_prefix_or_self(
-            src_path,
-            src_dir,
-            "delivery_metadata",
-        );
-        let dst_path = dst_dir.join(rel_path);
+    let mut directories = dir_metadata.into_iter().collect::<Vec<_>>();
+    directories.sort_by_key(|(path, _)| path.components().count());
+    // Creating children changes parent times; finish the tree before applying any metadata.
+    for (src_path, _) in &directories {
+        let relative = src_path.strip_prefix(src_dir).map_err(io::Error::other)?;
+        let target = dst_dir.join(relative);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => {
+                require_existing_directory(&target, "destination mirror")?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for (src_path, _) in &directories {
+        let relative = src_path.strip_prefix(src_dir).map_err(io::Error::other)?;
+        let target = dst_dir.join(relative);
+        std::fs::create_dir_all(&target)?;
+        require_existing_directory(&target, "destination mirror")?;
+    }
 
-        if !dst_path.exists()
-            && let Err(e) = std::fs::create_dir_all(&dst_path)
-        {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata",
-                &dst_path,
-                format!(
-                    "Metadata Audit: Failed to create target directory {dst_display}: {e}",
-                    dst_display = dst_path.display(),
-                ),
-            );
+    apply_existing_directory_metadata(&directories, src_dir, dst_dir)
+}
+
+fn apply_existing_directory_metadata(
+    directories: &[(PathBuf, std::fs::Metadata)],
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    let destination_root = crate::io_utils::open_directory_nofollow(dst_dir)?;
+    let mut failures = Vec::new();
+    for (src_path, metadata) in directories.iter().rev() {
+        let rel_path = src_path.strip_prefix(src_dir).map_err(io::Error::other)?;
+        let dst_path = dst_dir.join(rel_path);
+        require_existing_directory(src_path, "source mirror")?;
+        let observed = require_existing_directory(&dst_path, "destination mirror")?;
+        #[cfg(unix)]
+        let destination = {
+            let file =
+                crate::io_utils::open_descendant_nofollow(&destination_root, rel_path, true)?;
+            crate::io_utils::check_open_file_identity(&observed, &file.metadata()?)?;
+            file
+        };
+        #[cfg(unix)]
+        let prior_permissions = observed.permissions();
+        #[cfg(unix)]
+        let failure_count = failures.len();
+        #[cfg(unix)]
+        let retry_write =
+            prior_permissions.mode() & 0o200 == 0 && metadata.permissions().mode() & 0o200 != 0;
+        // A previous delivery may have mirrored the source's restrictive mode.
+        #[cfg(unix)]
+        if retry_write {
+            destination.set_permissions(std::fs::Permissions::from_mode(
+                prior_permissions.mode() | 0o200,
+            ))?;
+        }
+        #[cfg(unix)]
+        let copied = copy_dir_xattrs_to_handle(src_path, &dst_path, &destination);
+        #[cfg(not(unix))]
+        let copied = copy_xattrs_with_policy(src_path, &dst_path, should_preserve_xattr);
+        if let Err(error) = copied {
             failures.push(format!(
-                "failed to create directory {} while mirroring {}: {e}",
-                dst_path.display(),
-                src_path.display()
+                "failed to preserve directory xattrs on {}: {error}",
+                dst_path.display()
             ));
-            continue;
         }
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode();
-            if let Err(e) =
-                std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(mode))
-            {
+            if let Err(e) = destination.set_permissions(metadata.permissions()) {
                 crate::media_conversion_gate::delivery_metadata_path_audit(
                     "delivery_metadata",
                     &dst_path,
@@ -2378,9 +2682,14 @@ pub fn preserve_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             }
         }
 
-        let atime = filetime::FileTime::from_last_access_time(metadata);
-        let mtime = filetime::FileTime::from_last_modification_time(metadata);
-        if let Err(e) = filetime::set_file_times(&dst_path, atime, mtime) {
+        let atime = metadata.accessed()?;
+        let mtime = metadata.modified()?;
+        if let Err(e) = std::fs::set_times(
+            &dst_path,
+            std::fs::FileTimes::new()
+                .set_accessed(atime)
+                .set_modified(mtime),
+        ) {
             crate::media_conversion_gate::delivery_metadata_path_audit(
                 "delivery_metadata_timestamp",
                 &dst_path,
@@ -2473,10 +2782,67 @@ pub fn preserve_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             }
         }
 
-        if let Err(e) = copy_dir_xattrs(src_path, &dst_path) {
+        // Copy restrictive ACLs last so they cannot block the preceding attribute restoration.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = macos::copy_directory_acl(src_path, &dst_path) {
             failures.push(format!(
-                "failed to preserve directory xattrs from {} to {}: {e}",
+                "failed to preserve directory ACL on {}: {error}",
+                dst_path.display()
+            ));
+        }
+        if let Err(e) = verify_exact_metadata_copy(src_path, &dst_path) {
+            failures.push(format!(
+                "failed to verify directory metadata from {} to {}: {e}",
                 src_path.display(),
+                dst_path.display()
+            ));
+        }
+        let verify = (|| -> io::Result<()> {
+            let actual = require_existing_directory(&dst_path, "verified destination mirror")?;
+            #[cfg(unix)]
+            crate::io_utils::check_open_file_identity(&observed, &actual)?;
+            if actual.accessed()? != atime || actual.modified()? != mtime {
+                failures.push(format!(
+                    "directory timestamps differ after preservation: {}",
+                    dst_path.display()
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(error) = macos::verify_directory_acl(src_path, &dst_path) {
+                    failures.push(format!(
+                        "failed to verify directory ACL on {}: {error}",
+                        dst_path.display()
+                    ));
+                }
+                if actual.created()? != metadata.created()? {
+                    failures.push(format!(
+                        "directory creation time differs: {}",
+                        dst_path.display()
+                    ));
+                }
+                if macos::get_added_time(&dst_path)? != macos::get_added_time(src_path)? {
+                    failures.push(format!(
+                        "directory Finder added time differs: {}",
+                        dst_path.display()
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = verify {
+            failures.push(format!(
+                "failed to recheck directory metadata on {}: {error}",
+                dst_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        if retry_write
+            && failures.len() != failure_count
+            && let Err(error) = destination.set_permissions(prior_permissions)
+        {
+            failures.push(format!(
+                "failed to restore previous directory mode on {}: {error}",
                 dst_path.display()
             ));
         }
@@ -2525,8 +2891,8 @@ pub fn save_directory_timestamps(dir: &Path) -> io::Result<DirectoryTimestampsMa
     use std::collections::HashMap;
     let mut saved = HashMap::new();
     let meta = require_existing_directory(dir, "source timestamp root")?;
-    let atime = filetime::FileTime::from_last_access_time(&meta);
-    let mtime = filetime::FileTime::from_last_modification_time(&meta);
+    let atime = filetime::FileTime::from_system_time(meta.accessed()?);
+    let mtime = filetime::FileTime::from_system_time(meta.modified()?);
     saved.insert(dir.to_path_buf(), (atime, mtime));
     collect_dir_timestamps(dir, &mut saved)?;
     Ok(saved)
@@ -2554,7 +2920,12 @@ where
     for (path, (atime, mtime)) in saved {
         if path.exists() && path.is_dir() {
             total_count += 1_i32;
-            if let Err(e) = filetime::set_file_times(path, *atime, *mtime) {
+            if let Err(e) = std::fs::set_times(
+                path,
+                std::fs::FileTimes::new()
+                    .set_accessed((*atime).into())
+                    .set_modified((*mtime).into()),
+            ) {
                 failed_count += 1_i32;
                 if first_error.is_none() {
                     first_error = Some(io::Error::new(e.kind(), e.to_string()));
@@ -2612,7 +2983,10 @@ where
     let mut first_error: Option<io::Error> = None;
 
     require_existing_directory(src_root, "source root")?;
+    #[cfg(not(unix))]
     require_existing_directory(dst_root, "destination root")?;
+    #[cfg(unix)]
+    let destination_root = crate::io_utils::open_directory_nofollow(dst_root)?;
 
     for (src_path, (atime, mtime)) in saved {
         let rel_path = src_path.strip_prefix(src_root).map_err(|e| {
@@ -2631,7 +3005,11 @@ where
             ))
         })?;
         let dst_path = dst_root.join(rel_path);
-        let dst_metadata = match std::fs::metadata(&dst_path) {
+        #[cfg(unix)]
+        let target = crate::io_utils::open_descendant_nofollow(&destination_root, rel_path, true);
+        #[cfg(not(unix))]
+        let target = require_existing_directory(&dst_path, "destination mirror").map(|_| ());
+        let target = match target {
             Ok(metadata) => metadata,
             Err(e) => {
                 failed_count += 1_i32;
@@ -2658,27 +3036,30 @@ where
                 continue;
             }
         };
-        if !dst_metadata.is_dir() {
-            failed_count += 1_i32;
-            if first_error.is_none() {
-                first_error = Some(io::Error::other(format!(
-                    "missing destination directory mirror: {} is not a directory",
-                    dst_path.display()
-                )));
-            }
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata",
-                &dst_path,
-                format!(
-                    "Metadata Audit: Missing destination directory mirror for saved timestamp \
-                     path {}: destination is not a directory",
-                    src_path.display(),
-                ),
-            );
-            continue;
-        }
         total_count += 1_i32;
-        if let Err(e) = filetime::set_file_times(&dst_path, *atime, *mtime) {
+        #[cfg(unix)]
+        let update = (|| {
+            let before = target.metadata()?;
+            target.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed((*atime).into())
+                    .set_modified((*mtime).into()),
+            )?;
+            let current =
+                crate::io_utils::open_descendant_nofollow(&destination_root, rel_path, true)?;
+            crate::io_utils::check_open_file_identity(&before, &current.metadata()?)
+        })();
+        #[cfg(not(unix))]
+        let update = {
+            let () = target;
+            std::fs::set_times(
+                &dst_path,
+                std::fs::FileTimes::new()
+                    .set_accessed((*atime).into())
+                    .set_modified((*mtime).into()),
+            )
+        };
+        if let Err(e) = update {
             failed_count += 1_i32;
             if first_error.is_none() {
                 first_error = Some(io::Error::new(e.kind(), e.to_string()));
@@ -2712,29 +3093,22 @@ where
         )));
     }
 
+    #[cfg(unix)]
+    crate::io_utils::check_open_file_identity(
+        &destination_root.metadata()?,
+        &crate::io_utils::open_directory_nofollow(dst_root)?.metadata()?,
+    )?;
     Ok(())
-}
-
-fn copy_file_timestamps_only(src: &Path, dst: &Path) -> io::Result<()> {
-    apply_file_timestamps(src, dst).map_err(|e| {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_timestamp",
-            src,
-            format!(
-                "Failed to restore file timestamps from {} to {}: {}",
-                src.display(),
-                dst.display(),
-                e
-            ),
-        );
-        e
-    })
 }
 
 fn copy_file_timestamps_from_source_tree(src_root: &Path, dst_root: &Path) -> io::Result<()> {
     const SOURCE_EXTENSIONS: &[&str] = &[
         "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "tiff", "tif", "bmp", "jxl",
     ];
+    #[cfg(unix)]
+    let source_root = crate::io_utils::open_directory_nofollow(src_root)?;
+    #[cfg(unix)]
+    let destination_root = crate::io_utils::open_directory_nofollow(dst_root)?;
     let mut failed_count = 0_u32;
     let mut first_error: Option<io::Error> = None;
     for entry in walkdir::WalkDir::new(dst_root).follow_links(false) {
@@ -2757,33 +3131,83 @@ fn copy_file_timestamps_from_source_tree(src_root: &Path, dst_root: &Path) -> io
                 continue;
             }
         };
-        let dst_path = entry.path();
-        if !dst_path.is_file() {
+        if !entry.file_type().is_file() {
             continue;
         }
+        let dst_path = entry.path();
         let Ok(rel) = dst_path.strip_prefix(dst_root) else {
             continue;
         };
-        let parent = crate::media_conversion_gate::path_relative_parent_or_self(rel);
-        let stem = crate::media_conversion_gate::path_file_stem_or_empty(
-            dst_path,
-            "metadata:timestamp_restore",
-        );
-        if stem.is_empty() {
+        if rel.file_stem().is_none() {
             continue;
         }
-        let src_parent = src_root.join(parent);
+        let source_path = src_root.join(rel);
+        #[cfg(unix)]
+        let source_parent = match crate::io_utils::open_descendant_nofollow(
+            &source_root,
+            rel.parent()
+                .ok_or_else(|| io::Error::other("missing timestamp source parent"))?,
+            true,
+        ) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         for ext in SOURCE_EXTENSIONS {
-            let src_file = src_parent.join(format!("{stem}.{ext}"));
-            if src_file.exists() && src_file.is_file() {
-                if let Err(e) = copy_file_timestamps_only(&src_file, dst_path) {
+            let src_file = source_path.with_extension(ext);
+            #[cfg(unix)]
+            let result = (|| {
+                use std::os::unix::fs::MetadataExt;
+                let name = src_file
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing timestamp source name"))?;
+                let source = match crate::io_utils::open_entry_nofollow(&source_parent, name, false)
+                {
+                    Ok(file) if file.metadata()?.is_file() => file,
+                    Ok(_) => return Ok(false),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                let target =
+                    crate::io_utils::open_descendant_nofollow(&destination_root, rel, false)?;
+                let metadata = target.metadata()?;
+                if !metadata.is_file() || metadata.nlink() != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "timestamp destination must be a standalone file",
+                    ));
+                }
+                apply_file_timestamps_inner(&src_file, dst_path, Some((&source, &target)))?;
+                let current =
+                    crate::io_utils::open_descendant_nofollow(&destination_root, rel, false)?;
+                crate::io_utils::check_open_file_identity(&metadata, &current.metadata()?)?;
+                Ok(true)
+            })();
+            #[cfg(not(unix))]
+            let result = if src_file.is_file() {
+                apply_file_timestamps(&src_file, dst_path).map(|()| true)
+            } else {
+                Ok(false)
+            };
+            match result {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => {
+                    crate::media_conversion_gate::delivery_metadata_path_audit(
+                        "delivery_metadata_timestamp",
+                        dst_path,
+                        format!(
+                            "Failed to restore timestamps from {}: {error}",
+                            src_file.display()
+                        ),
+                    );
                     failed_count += 1;
                     if first_error.is_none() {
-                        first_error = Some(e);
+                        first_error = Some(error);
                     }
                 }
-                break;
             }
+            break;
         }
     }
 
@@ -2798,19 +3222,30 @@ fn copy_file_timestamps_from_source_tree(src_root: &Path, dst_root: &Path) -> io
         )));
     }
 
+    #[cfg(unix)]
+    crate::io_utils::check_open_file_identity(
+        &destination_root.metadata()?,
+        &crate::io_utils::open_directory_nofollow(dst_root)?.metadata()?,
+    )?;
     Ok(())
 }
 
-/// Restore timestamps from source directory to output directory.
+/// Copy directory and matched file timestamps from the source tree to the output tree.
 ///
 /// # Errors
 /// Returns an `io::Result` if restoration fails.
 pub fn restore_timestamps_from_source_to_output(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    let source = src_dir.canonicalize()?;
+    let destination = dst_dir.canonicalize()?;
+    if destination.starts_with(&source) || source.starts_with(&destination) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source and destination timestamp trees overlap",
+        ));
+    }
     let saved = save_directory_timestamps(src_dir)?;
     apply_saved_timestamps_to_dst(&saved, src_dir, dst_dir)?;
-    copy_file_timestamps_from_source_tree(src_dir, dst_dir)?;
-    restore_directory_timestamps(&saved)?;
-    Ok(())
+    copy_file_timestamps_from_source_tree(src_dir, dst_dir)
 }
 
 /// Restore source and destination directory metadata after a destructive
@@ -2856,6 +3291,90 @@ where
     apply_saved_timestamps_to_dst(saved, src_dir, dst_dir)
 }
 
+/// Apply source directory metadata only to existing delivery ancestors.
+/// # Errors
+/// Rejects invalid, linked and non-directory ancestors before writing metadata.
+/// Missing directories may only be skipped under the caller's verified recovery or Gate 1 scope.
+pub fn apply_scoped_delivery_directory_metadata(
+    saved: &DirectoryTimestampsMap,
+    src_root: &Path,
+    dst_root: &Path,
+    ancestors: &std::collections::BTreeSet<PathBuf>,
+    scope: ScopedDeliveryDirectoryMetadata,
+) -> io::Result<()> {
+    use crate::pipeline::verification::validate_no_symlink_components;
+
+    let mut directories = Vec::with_capacity(ancestors.len());
+    let mut timestamps = DirectoryTimestampsMap::with_capacity(ancestors.len());
+    for relative in ancestors {
+        validate_no_symlink_components(src_root, relative).map_err(io::Error::other)?;
+        validate_no_symlink_components(dst_root, relative).map_err(io::Error::other)?;
+        let source = src_root.join(relative);
+        let destination = dst_root.join(relative);
+        let times = saved.get(&source);
+        let source_metadata = scoped_delivery_directory(
+            &source,
+            scope.allow_removed_source && !relative.as_os_str().is_empty() && times.is_none(),
+        )?;
+        let destination_metadata = scoped_delivery_directory(
+            &destination,
+            scope.defer_missing_output_to_gate && !relative.as_os_str().is_empty(),
+        )?;
+        let Some(metadata) = source_metadata else {
+            continue;
+        };
+        let times = times.ok_or_else(|| {
+            io::Error::other(format!(
+                "missing saved source directory timestamps: {}",
+                source.display()
+            ))
+        })?;
+        if destination_metadata.is_none() {
+            continue;
+        }
+        timestamps.insert(source.clone(), *times);
+        directories.push((source, metadata));
+    }
+    if directories.is_empty() {
+        return Ok(());
+    }
+    directories.sort_by_key(|(path, _)| path.components().count());
+    apply_existing_directory_metadata(&directories, src_root, dst_root)?;
+    apply_saved_timestamps_to_dst(&timestamps, src_root, dst_root)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ScopedDeliveryDirectoryMetadata {
+    /// Only after existing cleanup admission accepts previously removed source files.
+    pub allow_removed_source: bool,
+    /// Only when the next Gate 1 will verify the recorded outputs itself.
+    pub defer_missing_output_to_gate: bool,
+}
+
+fn scoped_delivery_directory(
+    path: &Path,
+    allow_missing: bool,
+) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(metadata)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "scoped delivery path is not a directory: {}",
+                path.display(),
+            ),
+        )),
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "inspect scoped delivery directory {}: {error}",
+                path.display(),
+            ),
+        )),
+    }
+}
+
 fn collect_dir_timestamps<S>(
     dir: &Path,
     map: &mut std::collections::HashMap<
@@ -2871,10 +3390,19 @@ where
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            let meta = std::fs::metadata(&path)?;
-            let atime = filetime::FileTime::from_last_access_time(&meta);
-            let mtime = filetime::FileTime::from_last_modification_time(&meta);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "directory timestamp snapshot refuses symlink: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            let atime = filetime::FileTime::from_system_time(meta.accessed()?);
+            let mtime = filetime::FileTime::from_system_time(meta.modified()?);
             map.insert(path.clone(), (atime, mtime));
             collect_dir_timestamps(&path, map)?;
         }
@@ -2893,8 +3421,17 @@ where
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            let meta = std::fs::metadata(&path)?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "directory metadata snapshot refuses symlink: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
             map.insert(path.clone(), meta);
             collect_dir_metadata(&path, map)?;
         }
@@ -2907,6 +3444,17 @@ fn copy_xattrs_with_policy(
     src: &Path,
     dst: &Path,
     should_copy: impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    copy_xattrs_using(src, dst, should_copy, |name, value| {
+        xattr::set(dst, name, value)
+    })
+}
+
+fn copy_xattrs_using(
+    src: &Path,
+    dst: &Path,
+    should_copy: impl Fn(&str) -> bool,
+    set: impl Fn(&str, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     const AUDIT: &str = "delivery_metadata";
     let mut failures = Vec::new();
@@ -2921,7 +3469,7 @@ fn copy_xattrs_with_policy(
                 }
                 match xattr::get(src, name_str) {
                     Ok(Some(value)) => {
-                        if let Err(e) = xattr::set(dst, name_str, &value) {
+                        if let Err(e) = set(name_str, &value) {
                             crate::media_conversion_gate::delivery_metadata_path_audit(
                                 AUDIT,
                                 dst,
@@ -2985,8 +3533,17 @@ fn copy_xattrs_with_policy(
     }
 }
 
-fn copy_dir_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_xattrs_with_policy(src, dst, should_preserve_xattr)
+#[cfg(unix)]
+fn copy_dir_xattrs_to_handle(
+    src: &Path,
+    dst: &Path,
+    destination: &std::fs::File,
+) -> io::Result<()> {
+    use xattr::FileExt;
+
+    copy_xattrs_using(src, dst, should_preserve_xattr, |name, value| {
+        destination.set_xattr(name, value)
+    })
 }
 
 /// All non-skipped xattrs (Linux/Windows and macOS fallback).
@@ -3192,29 +3749,25 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
 }
 
 fn xmp_candidate_matches_source(path: &Path, stem: &str, full_name: &str) -> bool {
+    xmp_candidate_key(path).is_some_and(|candidate| candidate == stem || candidate == full_name)
+}
+
+pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
     if !path
         .extension()
         .is_some_and(|value| value.eq_ignore_ascii_case("xmp"))
     {
-        return false;
+        return None;
     }
     let Some(candidate_stem) = path.file_stem().and_then(|value| value.to_str()) else {
         // A valid UTF-8 source name cannot match this stem. Do not guess by
         // replacing invalid bytes with a visible Unicode character.
-        return false;
+        return None;
     };
-    let candidate_stem = candidate_stem.to_lowercase();
-    candidate_stem == stem || candidate_stem == full_name
+    Some(candidate_stem.to_lowercase())
 }
 
-/// Find a unique adjacent XMP candidate using supported stem or compound names.
-/// Names identify candidates, not historical ownership or valid XMP content.
-///
-/// # Errors
-/// Refuses ambiguous matches, non-regular sidecars and incomplete directory reads.
-/// A failed discovery must never be interpreted as proof that no sidecar exists.
-pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
-    let parent = crate::media_conversion_gate::path_parent_or_dot(src);
+pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
     let stem = src
         .file_stem()
         .and_then(|value| value.to_str())
@@ -3235,6 +3788,18 @@ pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
             )
         })?
         .to_lowercase();
+    Ok((stem, full_name))
+}
+
+/// Find a unique adjacent XMP candidate using supported stem or compound names.
+/// Names identify candidates, not historical ownership or valid XMP content.
+///
+/// # Errors
+/// Refuses ambiguous matches, non-regular sidecars and incomplete directory reads.
+/// A failed discovery must never be interpreted as proof that no sidecar exists.
+pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
+    let parent = crate::media_conversion_gate::path_parent_or_dot(src);
+    let (stem, full_name) = xmp_source_names(src)?;
     let mut selected: Option<PathBuf> = None;
     for entry in std::fs::read_dir(parent).map_err(|error| {
         io::Error::new(
@@ -3243,7 +3808,9 @@ pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
         )
     })? {
         let path = entry?.path();
-        if !xmp_candidate_matches_source(&path, &stem, &full_name) {
+        if path.file_name() == src.file_name()
+            || !xmp_candidate_matches_source(&path, &stem, &full_name)
+        {
             continue;
         }
         let path = require_regular_sidecar(path, "XMP")?;

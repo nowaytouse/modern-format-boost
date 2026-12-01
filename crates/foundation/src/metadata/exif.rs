@@ -382,8 +382,21 @@ fn append_source_metadata_copy_args(
     src: &Path,
     is_jxl_output: bool,
 ) {
+    builder.tags_from_file(src);
+    if is_jxl_output {
+        use crate::image::format_detect::{FormatKind, detect_true_format};
+        if let Ok(format @ (FormatKind::Png | FormatKind::WebP | FormatKind::Avif)) =
+            detect_true_format(src)
+        {
+            // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
+            builder.arg("-api").arg("NoMandatory=1");
+            if format == FormatKind::Png {
+                // Copy first so an existing source XMP date takes precedence.
+                builder.arg("-XMP-xmp:CreateDate<PNG:CreationTime");
+            }
+        }
+    }
     builder
-        .tags_from_file(src)
         .arg("-all:all")
         .arg(crate::constants::EXIFTOOL_ARG_UNSAFE);
     if is_jxl_output {
@@ -480,15 +493,12 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     // source). Fallback: if JXL has no ICC (source had no container ICC, only
     // EXIF ColorSpace tag), allow exiftool to inject it as a safety net so the
     // output is never ICC-less.
-    let jxl_already_has_icc = if is_jxl_output {
-        crate::jxl_utils::verify_jxl_has_icc(dst).map_err(|err| {
+    let jxl_already_has_icc = is_jxl_output
+        && crate::jxl_utils::verify_jxl_has_icc(dst).map_err(|err| {
             io::Error::other(format!(
                 "JXL ICC probe failed before metadata preservation: {err}"
             ))
-        })?
-    } else {
-        false
-    };
+        })?;
     if jxl_already_has_icc {
         log_detail!(&format!(
             "{} JXL already has authoritative embedded ICC — skipping ExifTool injection (path={})",
@@ -1126,13 +1136,21 @@ mod tests {
             "write stale destination thumbnail orientation",
         );
 
+        let codestream_orientation = exiftool_tag_value(&dst_path, "-JXL:Orientation");
         preserve_internal(&src_path, &dst_path)
             .unwrap_or_else(|err| panic!("preserve JXL metadata: {err}"));
 
+        for tag in ["-EXIF:Orientation", "-XMP:Orientation"] {
+            assert_eq!(
+                exiftool_tag_value(&dst_path, tag),
+                "",
+                "JXL delivery metadata copy must not import {tag}"
+            );
+        }
         assert_eq!(
-            exiftool_tag_value(&dst_path, "-Orientation"),
-            "",
-            "JXL delivery metadata copy must not import Orientation"
+            exiftool_tag_value(&dst_path, "-JXL:Orientation"),
+            codestream_orientation,
+            "JXL delivery metadata copy must preserve codestream Orientation"
         );
         assert_eq!(exiftool_tag_value(&dst_path, "-Make"), "MFBTestMake");
         assert_eq!(exiftool_tag_value(&dst_path, "-Model"), "MFBTestModel");

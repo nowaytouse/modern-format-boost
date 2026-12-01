@@ -137,8 +137,12 @@ fn jxl_compression_evidence_from_real_cjxl_output() -> anyhow::Result<()> {
         "positive libjxl evidence must admit modular-lossy JXL"
     );
     let tier2_scan =
-        scan_modern_lossy_static_candidates(dir.path(), &[modular, modular_lossy.clone()])?;
+        scan_modern_lossy_static_candidates(dir.path(), &[modular.clone(), modular_lossy.clone()])?;
     assert_eq!(tier2_scan.probe_failures, Vec::new());
+    assert_eq!(
+        tier2_scan.retained.get(&modular),
+        Some(&foundation::image::modern_lossy_static::ModernRetention::CompressionUnproven)
+    );
     assert_eq!(tier2_scan.candidates.len(), 1);
     assert_eq!(tier2_scan.candidates[0].path, modular_lossy);
     let imports = foundation::fast_img::build_modern_lossy_static_import_candidates(
@@ -220,19 +224,21 @@ fn avif_compression_evidence_from_real_avifenc_output() -> anyhow::Result<()> {
         CompressionType::Lossy,
         "subsampled AVIF must classify as ConfirmedLossy"
     );
-    let tier2_scan =
-        scan_modern_lossy_static_candidates(dir.path(), std::slice::from_ref(&lossy420))?;
-    assert_eq!(tier2_scan.probe_failures, []);
-    assert_eq!(tier2_scan.candidates.len(), 1);
-    let imports = foundation::fast_img::build_modern_lossy_static_import_candidates(
-        dir.path(),
-        &tier2_scan.candidates,
-    );
-    assert_eq!(imports[0].path, lossy420);
-    assert_eq!(
-        imports[0].blake3,
-        foundation::common_utils::calculate_blake3_hash(&lossy420)?
-    );
+    if tool_available("avifdec") {
+        let tier2_scan =
+            scan_modern_lossy_static_candidates(dir.path(), std::slice::from_ref(&lossy420))?;
+        assert_eq!(tier2_scan.probe_failures, []);
+        assert_eq!(tier2_scan.candidates.len(), 1);
+        let imports = foundation::fast_img::build_modern_lossy_static_import_candidates(
+            dir.path(),
+            &tier2_scan.candidates,
+        );
+        assert_eq!(imports[0].path, lossy420);
+        assert_eq!(
+            imports[0].blake3,
+            foundation::common_utils::calculate_blake3_hash(&lossy420)?
+        );
+    }
 
     // 4:4:4 (even at max quality): pixel format is not quantization proof.
     let y444 = run_encoder(
@@ -255,5 +261,192 @@ fn avif_compression_evidence_from_real_avifenc_output() -> anyhow::Result<()> {
         CompressionType::Unknown,
         "4:4:4 AVIF has no container-level lossless/lossy proof; must stay Unknown"
     );
+    let gray = dir.path().join("grayscale.png");
+    image::GrayImage::from_raw(16, 16, (0..=u8::MAX).collect())
+        .ok_or_else(|| anyhow::anyhow!("invalid grayscale fixture dimensions"))?
+        .save(&gray)?;
+    let mono = run_encoder(
+        &dir,
+        "avifenc",
+        &[
+            "--lossless",
+            "-s",
+            "8",
+            "-y",
+            "400",
+            utf8(&gray)?,
+            utf8(&dir.path().join("mono.avif"))?,
+        ],
+        "mono.avif",
+    )?;
+    assert_eq!(
+        detect_compression(&DetectedFormat::AVIF, &mono)?,
+        if tool_available("avifdec") && tool_available("ffmpeg") {
+            CompressionType::Lossless
+        } else {
+            CompressionType::Unknown
+        },
+        "monochrome AV1 requires frame-level lossless evidence"
+    );
+    if tool_available("avifdec") {
+        let scan = scan_modern_lossy_static_candidates(dir.path(), &[mono])?;
+        anyhow::ensure!(
+            scan.is_empty(),
+            "monochrome AVIF must be retained outside the destructive lossy route"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn avif_quantized_gray_and_444_are_detected_from_real_frame_headers() -> anyhow::Result<()> {
+    if !["avifenc", "avifdec", "ffmpeg"]
+        .into_iter()
+        .all(tool_available)
+    {
+        eprintln!("Skipping AVIF frame evidence test: encoder or forensic tools unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let gray = dir.path().join("gray.png");
+    image::GrayImage::from_raw(16, 16, (0..=u8::MAX).collect())
+        .ok_or_else(|| anyhow::anyhow!("invalid grayscale fixture"))?
+        .save(&gray)?;
+    let color = dir.path().join("color.png");
+    image::RgbImage::from_fn(16, 16, |x, y| {
+        image::Rgb([(x * 16) as u8, (y * 16) as u8, ((x + y) * 8) as u8])
+    })
+    .save(&color)?;
+    for (input, sampling) in [(&gray, "400"), (&color, "444")] {
+        let name = format!("lossy-{sampling}.avif");
+        let output = dir.path().join(&name);
+        let path = run_encoder(
+            &dir,
+            "avifenc",
+            &[
+                "-s",
+                "8",
+                "-q",
+                "50",
+                "-y",
+                sampling,
+                utf8(input)?,
+                utf8(&output)?,
+            ],
+            &name,
+        )?;
+        assert_eq!(
+            detect_compression(&DetectedFormat::AVIF, &path)?,
+            CompressionType::Lossy
+        );
+        let scan = scan_modern_lossy_static_candidates(dir.path(), std::slice::from_ref(&path))?;
+        assert_eq!(scan.probe_failures, []);
+        assert_eq!(scan.candidates.len(), 1);
+        assert_eq!(scan.candidates[0].path, path);
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_img_retains_animation_even_when_png_only_contains_one_timed_frame() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for frames in [1, 2] {
+        let path = dir.path().join(format!("synthetic-{frames}.png"));
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_animated(frames, 1)?;
+        let mut writer = encoder.write_header()?;
+        for _ in 0..frames {
+            writer.write_image_data(&[12, 34, 56, 78])?;
+        }
+        writer.finish()?;
+        assert!(!foundation::probe_fast_img_lossless_static(&path)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_img_avif_requires_lossless_color_and_alpha_frames() -> anyhow::Result<()> {
+    if ["avifenc", "avifdec", "ffmpeg", "ffprobe"]
+        .iter()
+        .any(|tool| foundation::common_utils::resolve_tool_path(tool).is_none())
+    {
+        eprintln!("Skipping AVIF frame-evidence test: AVIF/FFmpeg toolchain unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut image = image::RgbaImage::new(16, 16);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let x = u8::try_from(x * 15)?;
+        let y = u8::try_from(y * 15)?;
+        *pixel = image::Rgba([x, y, x ^ y, x.wrapping_add(y)]);
+    }
+    let rgba = dir.path().join("alpha-pattern.png");
+    let rgb = dir.path().join("color-pattern.png");
+    image.save(&rgba)?;
+    image::DynamicImage::ImageRgba8(image)
+        .to_rgb8()
+        .save(&rgb)?;
+    for (name, input, q, qa, expect_lossless) in [
+        ("color.avif", &rgb, "100", "100", true),
+        ("color-alpha.avif", &rgba, "100", "100", true),
+        ("quantized-color.avif", &rgb, "45", "100", false),
+        ("quantized-alpha.avif", &rgba, "100", "45", false),
+    ] {
+        let encoded = run_encoder(
+            &dir,
+            "avifenc",
+            &[
+                "-s",
+                "8",
+                "-y",
+                "444",
+                "--cicp",
+                "1/13/0",
+                "-q",
+                q,
+                "--qalpha",
+                qa,
+                utf8(input)?,
+                utf8(&dir.path().join(name))?,
+            ],
+            name,
+        )?;
+        // Some older demuxers expose only the primary item. A lossless
+        // fixture must remain original whenever its alpha cannot be inspected.
+        let streams = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v",
+                "-show_entries",
+                "stream=id",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&encoded)
+            .output()?;
+        anyhow::ensure!(streams.status.success(), "fixture stream inventory failed");
+        let ids = String::from_utf8(streams.stdout)?;
+        let complete = ids.lines().any(|id| id == "0x1")
+            && (input == &rgb || ids.lines().any(|id| id == "0x2"));
+        assert_eq!(
+            foundation::probe_fast_img_lossless_static(&encoded)?,
+            expect_lossless && complete,
+            "{name}, item IDs {ids:?}"
+        );
+    }
+    // Contradict the lossless frame's RGB matrix only in the container profile.
+    let mut mismatched = std::fs::read(dir.path().join("color.avif"))?;
+    let nclx = mismatched
+        .windows(4)
+        .position(|prefix| prefix == b"nclx")
+        .ok_or_else(|| anyhow::anyhow!("expected synthetic nclx profile"))?;
+    mismatched[nclx + 8..nclx + 10].copy_from_slice(&1u16.to_be_bytes());
+    let changed = dir.path().join("matrix-conflict.avif");
+    std::fs::write(&changed, mismatched)?;
+    assert!(!foundation::probe_fast_img_lossless_static(&changed)?);
     Ok(())
 }

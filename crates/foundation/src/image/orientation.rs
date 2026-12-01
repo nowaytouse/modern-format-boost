@@ -1,6 +1,8 @@
 //! Pipeline-agnostic orientation correction and pixel-diff verification.
 
-use crate::image::format_detect::FormatKind;
+use crate::image::format_detect::{
+    FormatKind, detect_regular_file_format, read_expected_raster_dimensions,
+};
 use crate::unified_error::{ImgQualityError, Result};
 use std::path::Path;
 
@@ -207,12 +209,11 @@ pub fn verify_orientation_pixel_diff(
         );
         return Ok(PixelDiffResult::SkippedToolAbsent { tool: decoder_tool });
     };
-    let float_source = if matches!(
+    let float_source = matches!(
         diff_tolerance,
         DiffTolerance::Exact | DiffTolerance::JxlOrientation | DiffTolerance::JxlPixelEquivalent
     ) && fmt == FormatKind::Jxl
-    {
-        match crate::image_detection::open_image_with_limits(source_image) {
+        && match crate::image_detection::open_image_with_limits(source_image) {
             Ok(image) => matches!(
                 image.color(),
                 image::ColorType::Rgb32F | image::ColorType::Rgba32F
@@ -228,10 +229,7 @@ pub fn verify_orientation_pixel_diff(
                 );
                 false
             }
-        }
-    } else {
-        false
-    };
+        };
     let decode_cmd = |inp: &Path, out: &Path| {
         let mut command = std::process::Command::new(&decoder_path);
         command.arg(inp);
@@ -240,6 +238,25 @@ pub fn verify_orientation_pixel_diff(
         }
         command.arg(out).output()
     };
+
+    if diff_tolerance == DiffTolerance::JxlReconstructionOrientation {
+        let source_orientation = read_exif_orientation(source_image)?;
+        let source_dimensions = read_expected_raster_dimensions(source_image, FormatKind::Jpeg)
+            .map_err(|error| {
+                ImgQualityError::AnalysisError(format!(
+                    "pixel-diff: cannot read source JPEG geometry: {error}"
+                ))
+            })?;
+        let codestream = read_jxl_codestream_info(output)?;
+        let dimensions = decode_jxl_display_dimensions(&decoder_path, output)?;
+        verify_reconstruction_geometry(
+            source_orientation,
+            source_dimensions,
+            codestream,
+            dimensions,
+        )?;
+        return Ok(PixelDiffResult::Match);
+    }
 
     let primary_temp_suffix = decode_temp_extension_for_format(fmt).ok_or_else(|| {
         ImgQualityError::AnalysisError(format!(
@@ -277,27 +294,81 @@ pub fn verify_orientation_pixel_diff(
         &decode_output.stderr,
     );
 
-    if diff_tolerance == DiffTolerance::JxlReconstructionOrientation {
-        let source_orientation = read_exif_orientation(source_image)?;
-        let source_dimensions = image::image_dimensions(source_image).map_err(|error| {
-            ImgQualityError::AnalysisError(format!(
-                "pixel-diff: cannot read source JPEG geometry: {error}"
-            ))
-        })?;
-        let decoded_dimensions = image::image_dimensions(tmp_decoded.path()).map_err(|error| {
-            ImgQualityError::AnalysisError(format!(
-                "pixel-diff: cannot read independently decoded JXL geometry: {error}"
-            ))
-        })?;
-        verify_reconstruction_geometry(
-            source_orientation,
-            source_dimensions,
-            read_jxl_codestream_info(output)?,
-            decoded_dimensions,
-        )?;
-        return Ok(PixelDiffResult::Match);
-    }
     verify_pixel_diff_against_decoded_image(source_image, tmp_decoded.path(), diff_tolerance)
+}
+
+/// The rendered raster proves display geometry. PNG would impose an additional,
+/// unrelated iCCP serialization requirement on the original JPEG profile.
+pub(crate) fn decode_jxl_display_dimensions(decoder: &Path, output: &Path) -> Result<(u32, u32)> {
+    let mut command = std::process::Command::new(decoder);
+    command
+        .arg(output)
+        .args(["-", "--output_format=pam", "--num_threads"])
+        .arg(
+            crate::thread_manager::calculate_optimal_threads(
+                &crate::thread_manager::ThreadConfig::conservative(),
+            )
+            .max(1)
+            .to_string(),
+        );
+    let (process, raster) =
+        crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(&mut command)?;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || read_jxl_display_raster(raster));
+        let result = process.wait_liveness_timeout_for_short_task(
+            std::time::Duration::from_secs(120),
+            crate::process_runner::image_process_hard_timeout(),
+            "JXL display raster",
+        )?;
+        if !result.status.success() {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "pixel-diff: djxl display decode failed ({}): {}",
+                result.status,
+                result.stderr.trim()
+            )));
+        }
+        reader
+            .join()
+            .map_err(|_| {
+                ImgQualityError::AnalysisError("pixel-diff: display raster reader failed".into())
+            })?
+            .map_err(|error| {
+                ImgQualityError::AnalysisError(format!(
+                    "pixel-diff: invalid decoded JXL display raster: {error}"
+                ))
+            })
+    })
+}
+
+fn read_jxl_display_raster(input: impl std::io::Read) -> anyhow::Result<(u32, u32)> {
+    use image::codecs::pnm::PnmDecoder;
+    use std::io::{BufReader, Read};
+
+    let mut input = BufReader::new(input);
+    // djxl emits one PAM raster, including alpha when present. Bound header parsing independently
+    // of image size and count the whole payload without storing pixels on disk.
+    let decoder = PnmDecoder::new((&mut input).take(4096))?;
+    let header = decoder
+        .header()
+        .as_arbitrary()
+        .ok_or_else(|| anyhow::anyhow!("expected a binary PAM raster"))?;
+    let dimensions = (header.width, header.height);
+    let channels = u64::from(header.depth);
+    let bytes_per_sample = match header.maxval {
+        1..=255 => 1,
+        256..=65535 => 2,
+        _ => anyhow::bail!("invalid sample depth"),
+    };
+    let expected = (u64::from(dimensions.0) * u64::from(dimensions.1))
+        .checked_mul(channels * bytes_per_sample)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid raster dimensions"))?;
+    let bytes = std::io::copy(&mut input, &mut std::io::sink())?;
+    anyhow::ensure!(
+        bytes == expected,
+        "expected {expected} raster bytes, received {bytes}"
+    );
+    Ok(dimensions)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -334,6 +405,39 @@ fn verify_reconstruction_geometry(
     Ok(())
 }
 
+/// Pixel JXL display orientation belongs to its codestream. A second rotation
+/// in portable metadata could make different readers display different images.
+///
+/// # Errors
+/// Rejects incomplete tag reads and EXIF/XMP orientations other than identity.
+pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
+    use crate::ToolBuilder;
+    let mut command = crate::ExiftoolBuilder::new()
+        .arg("-a")
+        .arg("-n")
+        .arg("-s3")
+        .arg("-EXIF:Orientation")
+        .arg("-XMP:Orientation")
+        .input(path)
+        .build();
+    let result = crate::process_runner::run_command_with_liveness_timeout(
+        &mut command,
+        std::time::Duration::from_secs(30),
+        crate::process_runner::image_process_hard_timeout(),
+        "pixel JXL orientation metadata",
+    )?;
+    if !result.status.success()
+        || !result.stderr.is_empty()
+        || !std::str::from_utf8(&result.stdout)
+            .is_ok_and(|tags| tags.lines().all(|value| value.trim() == "1"))
+    {
+        return Err(ImgQualityError::AnalysisError(
+            "pixel JXL contains conflicting or unreadable orientation metadata".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_jxl_codestream_info(path: &Path) -> Result<JxlCodestreamInfo> {
     use crate::builder_base::ToolBuilder;
 
@@ -346,11 +450,9 @@ fn read_jxl_codestream_info(path: &Path) -> Result<JxlCodestreamInfo> {
         .input(path)
         .build();
     command.arg("-v");
+    let timeout = std::time::Duration::from_secs(30);
     let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command)?
-        .wait_timeout(
-            std::time::Duration::from_secs(30),
-            "JXL codestream orientation",
-        )?;
+        .wait_liveness_timeout_for_short_task(timeout, timeout, "JXL codestream orientation")?;
     if !output.status.success() {
         return Err(ImgQualityError::AnalysisError(format!(
             "pixel-diff: jxlinfo failed for {}: {}",
@@ -566,6 +668,23 @@ fn decode_source_with_official_tool(
             "pixel-diff: cannot open official {tool} decoded source image: {e}"
         ))
     })
+}
+
+/// Compare full integer samples in losslessly decoded PNG intermediates, including hidden RGB.
+/// Orientation belongs to the original container and may be absent from its decoded PNG.
+/// # Errors
+/// Returns an error if either raster or its orientation evidence cannot be read.
+pub fn verify_lossless_png_rasters(
+    original: &Path,
+    decoded_source: &Path,
+    decoded_output: &Path,
+) -> Result<PixelDiffResult> {
+    let source = crate::image_detection::open_image_with_limits(decoded_source)
+        .map_err(|e| ImgQualityError::AnalysisError(format!("cannot open source raster: {e}")))?;
+    let output = crate::image_detection::open_image_with_limits(decoded_output)
+        .map_err(|e| ImgQualityError::AnalysisError(format!("cannot open JXL raster: {e}")))?;
+    let reference = apply_orientation_transform(source, read_exif_orientation(original)?);
+    diff_dynamic_images(&reference, &output, DiffTolerance::Exact, decoded_output)
 }
 
 fn verify_pixel_diff_against_decoded_image(
@@ -996,7 +1115,14 @@ fn max_rgb_delta(ref_img: &image::DynamicImage, out_img: &image::DynamicImage) -
 }
 
 /// Read the EXIF Orientation value (1–8) from a file.
-fn read_exif_orientation(path: &Path) -> Result<u8> {
+///
+/// A missing tag means orientation 1 only after a complete orientation read.
+/// An explicit zero also uses identity for a content-confirmed JPEG, matching the decoder.
+/// Known unrelated metadata diagnostics remain recorded warnings.
+///
+/// # Errors
+/// Rejects unreadable, conflicting or invalid orientation evidence.
+pub fn read_exif_orientation(path: &Path) -> Result<u8> {
     use crate::ToolBuilder;
     use crate::image_builders::ExiftoolBuilder;
 
@@ -1008,9 +1134,13 @@ fn read_exif_orientation(path: &Path) -> Result<u8> {
     }
     let out = ExiftoolBuilder::new()
         .arg("-n")
-        .arg("-s3")
+        .arg("-j")
+        // Family 4 preserves every duplicate tag/warning as a distinct member.
+        .arg("-G1:4")
         .arg("-a")
         .arg("-IFD0:Orientation")
+        .arg("-Warning")
+        .arg("-Error")
         .input(path)
         .build()
         .output()
@@ -1031,21 +1161,127 @@ fn parse_exif_orientation_evidence(
 ) -> Result<u8> {
     if !succeeded {
         return Err(ImgQualityError::AnalysisError(format!(
-            "pixel-diff: exiftool exited non-zero reading source orientation for {}: {}",
+            "pixel-diff: exiftool exited non-zero reading source orientation for {}: stderr={} stdout={}",
             path.display(),
-            String::from_utf8_lossy(stderr).trim()
+            String::from_utf8_lossy(stderr).trim(),
+            String::from_utf8_lossy(stdout).trim()
         )));
     }
-    if stdout.iter().all(u8::is_ascii_whitespace)
-        && stderr.iter().any(|byte| !byte.is_ascii_whitespace())
+    let invalid = |detail: &str| {
+        ImgQualityError::AnalysisError(format!(
+            "pixel-diff: source orientation absent or unproven from incomplete metadata read for {}: {detail}",
+            path.display()
+        ))
+    };
+    if stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        return Err(invalid(String::from_utf8_lossy(stderr).trim()));
+    }
+    crate::common_utils::validate_unique_json_members(stdout)
+        .map_err(|error| invalid(&format!("invalid JSON orientation evidence: {error}")))?;
+    let records: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_slice(stdout)
+            .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
+    let [record] = records.as_slice() else {
+        return Err(invalid("expected exactly one orientation record"));
+    };
+    let expected_source = crate::safe_path_arg(path);
+    if path.to_str().is_none()
+        || record
+            .get("SourceFile")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+            != Some(Path::new(expected_source.as_ref()))
     {
-        return Err(ImgQualityError::AnalysisError(format!(
-            "pixel-diff: source orientation absent from incomplete metadata read for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(stderr).trim()
-        )));
+        return Err(invalid(
+            "SourceFile identity differs from the requested file",
+        ));
     }
-    parse_exif_orientation_stdout(path, stdout)
+    let mut orientation = None;
+    let mut warnings = Vec::new();
+    for (key, value) in record {
+        if key == "SourceFile" {
+            continue;
+        }
+        if orientation_evidence_key(key, "IFD0", "Orientation") {
+            if orientation.replace(value).is_some() {
+                return Err(invalid("duplicate or conflicting IFD0 Orientation tags"));
+            }
+        } else if orientation_evidence_key(key, "ExifTool", "Warning") {
+            warnings.push(value);
+        } else {
+            return Err(invalid(&format!(
+                "unexpected orientation evidence {key}: {value}"
+            )));
+        }
+    }
+    // Report an explicit invalid direction before unrelated metadata diagnostics.
+    // A valid direction still cannot override a structural or unknown warning.
+    let orientation = match orientation {
+        // libjxl displays a JPEG with this unset sentinel at its stored geometry.
+        // The JPEG reconstruction proof still requires the original metadata bytes.
+        Some(value)
+            if value.as_u64() == Some(0)
+                && matches!(detect_regular_file_format(path), Ok(FormatKind::Jpeg)) =>
+        {
+            1
+        }
+        Some(value) if value.is_u64() => {
+            parse_exif_orientation_stdout(path, value.to_string().as_bytes())?
+        }
+        Some(value) => return Err(invalid(&format!("invalid numeric orientation: {value}"))),
+        None => 1,
+    };
+    for value in warnings {
+        let warning = value
+            .as_str()
+            .ok_or_else(|| invalid("non-text metadata warning"))?;
+        if !unrelated_orientation_warning(warning) {
+            return Err(invalid(warning));
+        }
+        tracing::info!(
+            source = %path.display(),
+            diagnostic = warning,
+            "IFD0 orientation verified with unrelated source metadata diagnostic"
+        );
+    }
+    Ok(orientation)
+}
+
+fn orientation_evidence_key(key: &str, group: &str, tag: &str) -> bool {
+    let parts: Vec<_> = key.split(':').collect();
+    match parts.as_slice() {
+        [actual_group, actual_tag] => *actual_group == group && *actual_tag == tag,
+        [actual_group, copy, actual_tag] => {
+            *actual_group == group
+                && *actual_tag == tag
+                && copy.strip_prefix("Copy").is_some_and(|number| {
+                    !number.is_empty()
+                        && !number.starts_with('0')
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        }
+        _ => false,
+    }
+}
+
+fn unrelated_orientation_warning(warning: &str) -> bool {
+    let warning = crate::metadata::exiftool_warning_text(warning);
+    // These exact diagnostics concern fields outside the IFD0 orientation entry.
+    // Structural and unknown diagnostics still reject the orientation evidence.
+    matches!(
+        warning,
+        "IPTCDigest is not current. XMP may be out of sync"
+            | "Invalid EXIF text encoding for UserComment"
+            | "[minor] Unrecognized MakerNotes"
+            | crate::metadata::MICROSOFT_PHOTO_URI_WARNING
+            | crate::metadata::PNG_AFTER_IDAT_WARNING
+            | crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
+    ) || warning
+        .strip_prefix("Bad length ICC_Profile (length ")
+        .and_then(|length| length.strip_suffix(')'))
+        .is_some_and(|length| {
+            !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 fn parse_exif_orientation_stdout(path: &Path, stdout: &[u8]) -> Result<u8> {
@@ -1090,7 +1326,7 @@ mod tests {
     use super::{
         DiffTolerance, PixelDiffResult, decode_temp_extension_for_format, diff_dynamic_images,
         diff_orientation_images, official_source_decoder, orientation_diff_tolerance_for_format,
-        parse_exif_orientation_stdout, read_exif_orientation,
+        parse_exif_orientation_stdout, read_exif_orientation, read_expected_raster_dimensions,
         verify_pixel_diff_against_decoded_image,
     };
     use crate::image::format_detect::FormatKind;
@@ -1211,6 +1447,44 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_reconstruction_geometry_uses_the_shared_content_format() {
+        use crate::image::format_detect::detect_true_format;
+
+        let root = tempfile::tempdir().unwrap();
+        let image = patterned_image(32, 48);
+        for name in ["source", "source.png"] {
+            let source = root.path().join(name);
+            image
+                .save_with_format(&source, image::ImageFormat::Jpeg)
+                .unwrap();
+            assert_eq!(detect_true_format(&source).unwrap(), FormatKind::Jpeg);
+            assert_eq!(
+                read_expected_raster_dimensions(&source, FormatKind::Jpeg).unwrap(),
+                (32, 48)
+            );
+            assert!(read_expected_raster_dimensions(&source, FormatKind::Png).is_err());
+        }
+        let png = root.path().join("not-a-jpeg.jpg");
+        image
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(detect_true_format(&png).unwrap(), FormatKind::Png);
+        assert_eq!(
+            read_expected_raster_dimensions(&png, FormatKind::Png).unwrap(),
+            (32, 48)
+        );
+        assert!(read_expected_raster_dimensions(&png, FormatKind::Jpeg).is_err());
+
+        let pnm = root.path().join("decoded.pnm");
+        std::fs::write(&pnm, b"P5\n2 3\n255\n\x00\x20\x40\x60\x80\xff").unwrap();
+        assert_eq!(
+            read_expected_raster_dimensions(&pnm, FormatKind::Pnm).unwrap(),
+            (2, 3)
+        );
+        assert!(read_expected_raster_dimensions(&pnm, FormatKind::Png).is_err());
+    }
+
+    #[test]
     fn jpeg_reconstruction_does_not_hide_short_exif_orientation_loss() {
         use crate::ToolBuilder;
 
@@ -1243,7 +1517,11 @@ mod tests {
             source_bytes.extend(u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
             source_bytes.extend(exif);
             source_bytes.extend_from_slice(&jpeg[2..]);
-            let source = root.path().join(format!("ifd-{complete_ifd}.jpg"));
+            let source = root.path().join(if complete_ifd {
+                "complete-ifd"
+            } else {
+                "short-ifd.jpg"
+            });
             let output = source.with_extension("jxl");
             std::fs::write(&source, &source_bytes).unwrap();
             assert_eq!(read_exif_orientation(&source).unwrap(), 6);
@@ -1322,6 +1600,21 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rendered_geometry_requires_one_complete_binary_raster() {
+        for (raster, dimensions) in [
+            (b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x00\xff".as_slice(), (2, 1)),
+            (b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n\x00\x00\x00\x01\x00\xff\x00\xff", (1, 1)),
+        ] {
+            assert_eq!(super::read_jxl_display_raster(raster).unwrap(), dimensions);
+            assert!(super::read_jxl_display_raster(&raster[..raster.len() - 1]).is_err());
+            assert!(super::read_jxl_display_raster([raster, b"x"].concat().as_slice()).is_err());
+        }
+        for invalid in [b"".as_slice(), b"P2\n1 1\n255\n0", b"P6\n1 1\n255\n"] {
+            assert!(super::read_jxl_display_raster(invalid).is_err());
         }
     }
 
@@ -1987,13 +2280,208 @@ mod tests {
             );
         }
         assert_eq!(
-            super::parse_exif_orientation_evidence(source, true, b"\n", b"").unwrap(),
+            super::parse_exif_orientation_evidence(
+                source,
+                true,
+                br#"[{"SourceFile":"source.jpg"}]"#,
+                b"",
+            )
+            .unwrap(),
             1
         );
         assert_eq!(
-            super::parse_exif_orientation_evidence(source, true, b"6\n", b"").unwrap(),
+            super::parse_exif_orientation_evidence(
+                source,
+                true,
+                br#"[{"SourceFile":"source.jpg","IFD0:Orientation":6}]"#,
+                b"",
+            )
+            .unwrap(),
             6
         );
+    }
+
+    #[test]
+    fn orientation_json_keeps_non_orientation_warnings_separate_from_read_failures() {
+        let source = std::path::Path::new("source.jpg");
+        let accepted = serde_json::json!([{
+            "SourceFile": "source.jpg",
+            "ExifTool:Warning": "Bad length ICC_Profile (length 548)",
+            "ExifTool:Copy1:Warning": "Invalid EXIF text encoding for UserComment",
+            "ExifTool:Copy2:Warning": "IPTCDigest is not current. XMP may be out of sync",
+            "ExifTool:Copy3:Warning": "[minor] Unrecognized MakerNotes",
+            "ExifTool:Copy5:Warning": "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2]",
+            "ExifTool:Copy6:Warning": format!("{} [x3]", crate::metadata::PNG_AFTER_IDAT_WARNING),
+            "ExifTool:Copy7:Warning": crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
+        }]);
+        let parse = |record: &serde_json::Value| {
+            super::parse_exif_orientation_evidence(
+                source,
+                true,
+                &serde_json::to_vec(record).unwrap(),
+                b"",
+            )
+        };
+        assert_eq!(parse(&accepted).unwrap(), 1);
+        let mut explicit = accepted.clone();
+        explicit[0]["IFD0:Orientation"] = serde_json::json!(6);
+        assert_eq!(parse(&explicit).unwrap(), 6);
+        for warning in [
+            "Bad IFD0 directory",
+            "Bad offset for IFD0 Orientation",
+            "First entry for IFD0 has an invalid format. Ignoring possibly corrupted IFD",
+            "Unknown future metadata warning",
+            "Bad length ICC_Profile (length 548) trailing diagnostic",
+            "[minor] Unrecognized MakerNotes trailing diagnostic",
+            "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto truncated IFD0",
+            "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x02]",
+            "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2] [x3]",
+            "Bad IFD0 directory [x2]",
+        ] {
+            for evidence in [&accepted, &explicit] {
+                let mut record = evidence.clone();
+                record[0]["ExifTool:Copy4:Warning"] = serde_json::json!(warning);
+                assert!(parse(&record).is_err(), "{warning}");
+            }
+        }
+        for orientation in [
+            serde_json::json!(0),
+            serde_json::json!(9),
+            serde_json::json!("6"),
+        ] {
+            let mut record = accepted.clone();
+            record[0]["IFD0:Orientation"] = orientation;
+            assert!(parse(&record).is_err());
+        }
+        let mut invalid = accepted.clone();
+        invalid[0]["IFD0:Orientation"] = serde_json::json!(0);
+        invalid[0]["ExifTool:Copy4:Warning"] = serde_json::json!("Bad IFD0 directory");
+        let detail = parse(&invalid).unwrap_err().to_string();
+        assert!(detail.contains("EXIF orientation out of range"), "{detail}");
+        assert!(detail.ends_with(": 0"), "{detail}");
+        let mut duplicate = explicit.clone();
+        duplicate[0]["IFD0:Copy1:Orientation"] = serde_json::json!(6);
+        assert!(parse(&duplicate).is_err());
+        let mut error = accepted;
+        error[0]["ExifTool:Error"] = serde_json::json!("read failed");
+        assert!(parse(&error).is_err());
+    }
+
+    #[test]
+    fn zero_orientation_identity_requires_jpeg_contents_and_complete_metadata() {
+        // Keep the system alias in the path even when the test runner sets a canonical TMPDIR.
+        #[cfg(target_os = "macos")]
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let root = tempfile::tempdir().unwrap();
+        let jpeg = root.path().join("extensionless");
+        let png = root.path().join("misleading.jpeg");
+        let image = patterned_image(19, 11);
+        image
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        image
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let parse = |source: &std::path::Path, warning: Option<&str>| {
+            let mut record = serde_json::json!([{
+                "SourceFile": source,
+                "IFD0:Orientation": 0
+            }]);
+            if let Some(warning) = warning {
+                record[0]["ExifTool:Warning"] = serde_json::json!(warning);
+            }
+            super::parse_exif_orientation_evidence(
+                source,
+                true,
+                &serde_json::to_vec(&record).unwrap(),
+                b"",
+            )
+        };
+        assert_eq!(parse(&jpeg, None).unwrap(), 1);
+        assert!(parse(&jpeg, Some("Bad IFD0 directory")).is_err());
+        assert!(parse(&png, None).is_err());
+    }
+
+    #[test]
+    fn orientation_json_requires_one_identified_complete_record() {
+        let source = std::path::Path::new("source.jpg");
+        for json in [
+            b"[]".as_slice(),
+            b"[{},{}]",
+            br#"[{"IFD0:Orientation":6}]"#,
+            br#"[{"SourceFile":"other.jpg"}]"#,
+            br#"[{"SourceFile":"source.jpg","IFD0:Orientation":6,"IFD0:Orientation":1}]"#,
+            br#"[{"SourceFile":"source.jpg","ExifTool:Warning":"Bad IFD0 directory","ExifTool:Warning":"IPTCDigest is not current. XMP may be out of sync"}]"#,
+            br#"[{"SourceFile":"source.jpg","ExifTool:Copy1:Warning":null}]"#,
+            br#"[{"SourceFile":"source.jpg","Unexpected":6}]"#,
+        ] {
+            assert!(super::parse_exif_orientation_evidence(source, true, json, b"").is_err());
+        }
+        let valid = br#"[{"SourceFile":"source.jpg","IFD0:Orientation":6}]"#;
+        for (succeeded, stderr) in [(false, b"".as_slice()), (true, b"unexpected warning")] {
+            assert!(
+                super::parse_exif_orientation_evidence(source, succeeded, valid, stderr).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_orientation_read_reports_but_does_not_confuse_unrelated_metadata_warnings() {
+        crate::tools::require(&["exiftool"]).expect("exiftool fixture requirement");
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("orientation evidence[1].jpg");
+        image::RgbImage::from_pixel(8, 8, Rgb([23, 51, 89]))
+            .save(&source)
+            .unwrap();
+        let jpeg = std::fs::read(&source).unwrap();
+        fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xff, marker];
+            out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn photoshop_resource(tag: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = b"8BIM".to_vec();
+            out.extend_from_slice(&tag.to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        // IFD0 contains only an ExifIFD pointer. Its opaque MakerNotes and
+        // invalid UserComment encoding leave all directory offsets readable.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0\x02\0\x7c\x92\x07\0\x4c\0\0\0\x38\0\0\0\x86\x92\x07\0\x08\0\0\0\x84\0\0\0\0\0\0\0".to_vec();
+        exif.extend_from_slice(&[0xff; 76]);
+        exif.extend_from_slice(b"INVALID!");
+        let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+        icc.extend_from_slice(&548u32.to_be_bytes());
+        icc.extend_from_slice(&[0; 128]);
+        let mut iptc = b"Photoshop 3.0\0".to_vec();
+        iptc.extend(photoshop_resource(0x0404, b"\x1c\x02\x78\0\x04test"));
+        iptc.extend(photoshop_resource(0x0425, &[0; 16]));
+        let mut fixture = jpeg[..2].to_vec();
+        fixture.extend(segment(0xe2, &icc));
+        fixture.extend(segment(0xe1, &exif));
+        fixture.extend(segment(0xed, &iptc));
+        fixture.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&source, &fixture).unwrap();
+        assert_eq!(read_exif_orientation(&source).unwrap(), 1);
+        assert_eq!(std::fs::read(&source).unwrap(), fixture);
+        // An unreadable IFD0 must still reject when the same unrelated ICC
+        // warning is present. No warning suppression is part of this proof.
+        let mut broken_exif = exif.clone();
+        broken_exif[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut broken = jpeg[..2].to_vec();
+        broken.extend(segment(0xe2, &icc));
+        broken.extend(segment(0xe1, &broken_exif));
+        broken.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&source, &broken).unwrap();
+        assert!(read_exif_orientation(&source).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), broken);
     }
 
     #[test]

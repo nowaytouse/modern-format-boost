@@ -1412,14 +1412,11 @@ pub fn determine_output_path_with_base(
     let up_ext = extension.to_uppercase();
     let output = match output_dir {
         Some(dir) => {
-            let rel_path = crate::media_conversion_gate::strip_prefix_or_self(
+            let out_subdir = crate::media_conversion_gate::resolve_output_dir_for_delivery(
                 input,
-                base_dir,
-                "strip_base_dir",
+                Some(base_dir),
+                Some(dir),
             );
-            let parent = crate::media_conversion_gate::path_parent_or_dot(rel_path);
-
-            let out_subdir = dir.join(parent);
             fs::create_dir_all(&out_subdir).map_err(|e| {
                 format!(
                     "Failed to create output directory {}: {}",
@@ -1619,8 +1616,7 @@ impl Drop for TempOutputGuard {
 /// **LEAKY**: Returns a path for temporary output in the same directory as
 /// `output`.
 ///
-/// \[WARNING\] This function pollutes the user's folder with intermediate
-/// files. For Ghost Mode (Zero Pollution), use
+/// This function stages intermediate files in the output directory. For search, use
 /// `foundation::path_safety::isolated_temp_path_for_search` instead.
 ///
 /// Ensures `fs::rename(temp, output)` is atomic on the same filesystem. Use
@@ -1824,6 +1820,61 @@ pub fn commit_reconstructible_jxl_to_output_with_metadata(
 /// # Errors
 /// Returns an error if gain-map or filesystem/XMP metadata enrichment fails.
 pub fn enrich_reconstructible_jxl_candidate(source: &Path, output: &Path) -> std::io::Result<()> {
+    validate_jpeg_metadata_candidate(source, output)?;
+    crate::image::gain_map::attach_jpeg_gain_map(source, output).map_err(std::io::Error::other)?;
+    prepare_output_metadata(output, Some(source), true, true)
+}
+
+/// Container metadata used for ranking temporary files in one exact effort search.
+pub struct JpegEffortMetadata<'a> {
+    source: &'a Path,
+    gain_map: crate::image::gain_map::PreparedJpegGainMap,
+    sidecar: Option<(PathBuf, String)>,
+}
+
+impl<'a> JpegEffortMetadata<'a> {
+    fn read_sidecar(source: &Path) -> anyhow::Result<Option<(PathBuf, String)>> {
+        crate::metadata::find_xmp_sidecar(source)?
+            .map(|path| crate::common_utils::calculate_blake3_hash(&path).map(|hash| (path, hash)))
+            .transpose()
+    }
+
+    /// # Errors
+    /// Rejects changed source bytes or a gain-map bundle that cannot be proved.
+    pub fn prepare(source: &'a Path, input_blake3: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            source,
+            gain_map: crate::image::gain_map::PreparedJpegGainMap::new(source, input_blake3)?,
+            sidecar: Self::read_sidecar(source)?,
+        })
+    }
+
+    /// # Errors
+    /// Rejects changed sidecar bytes, failed attachment or a candidate alias.
+    pub fn enrich(&self, output: &Path) -> std::io::Result<()> {
+        validate_jpeg_metadata_candidate(self.source, output)?;
+        self.gain_map
+            .attach(output)
+            .map_err(std::io::Error::other)?;
+        if let Some((path, hash)) = &self.sidecar {
+            crate::metadata::append_effort_xmp_overlay(path, output, hash)?;
+        }
+        Ok(())
+    }
+
+    /// Rediscover the live sidecar, including an initially absent or now ambiguous name.
+    /// # Errors
+    /// Rejects any change in the selected name or bytes before accepting a winner.
+    pub fn verify_sidecar_unchanged(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::read_sidecar(self.source)? == self.sidecar,
+            "JPEG full effort search incomplete: XMP sidecar changed"
+        );
+        Ok(())
+    }
+}
+
+fn validate_jpeg_metadata_candidate(source: &Path, output: &Path) -> std::io::Result<()> {
     if !fs::symlink_metadata(output)?.file_type().is_file()
         || crate::checkpoint::files_alias_same_inode(source, output)?
     {
@@ -1832,10 +1883,7 @@ pub fn enrich_reconstructible_jxl_candidate(source: &Path, output: &Path) -> std
             "JPEG metadata candidate must be a regular file distinct from its source",
         ));
     }
-    crate::image::gain_map::attach_jpeg_gain_map(source, output).map_err(|error| {
-        std::io::Error::other(format!("Native gain-map preservation failed: {error:#}"))
-    })?;
-    prepare_output_metadata(output, Some(source), true, true)
+    Ok(())
 }
 
 fn prepare_reconstructible_jxl_candidate(source: &Path, output: &Path) -> std::io::Result<()> {
@@ -3707,6 +3755,38 @@ mod tests {
     use tempfile::{NamedTempFile, tempdir_in};
 
     #[test]
+    fn jpeg_effort_search_binds_xmp_bytes_and_rechecks_the_directory() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.jpg");
+        let xmp = source.with_extension("xmp");
+        fs::write(&source, [0xff, 0xd8, 0xff, 0xd9])?;
+        let hash = crate::common_utils::calculate_blake3_hash(&source)?;
+        let absent = JpegEffortMetadata::prepare(&source, &hash)?;
+        fs::write(&xmp, b"<first/>")?;
+        assert!(absent.verify_sidecar_unchanged().is_err());
+        let prepared = JpegEffortMetadata::prepare(&source, &hash)?;
+        let output = root.path().join("candidate.jxl");
+        let mut container = crate::constants::JXL_CONTAINER_MAGIC.to_vec();
+        container.extend_from_slice(b"\x00\x00\x00\x0ajxlc\xff\x0a");
+        fs::write(&output, &container)?;
+        fs::write(&xmp, b"<other/>")?;
+        assert!(prepared.enrich(&output).is_err());
+        assert_eq!(fs::read(&output)?, container);
+        crate::metadata::append_xmp_overlay_to_jxl(&xmp, &output)?;
+        assert!(
+            prepared.enrich(&output).is_err(),
+            "even an existing overlay must match the search digest"
+        );
+        assert!(prepared.verify_sidecar_unchanged().is_err());
+        fs::write(&xmp, b"<first/>")?;
+        prepared.enrich(&output)?;
+        prepared.verify_sidecar_unchanged()?;
+        fs::write(root.path().join("source.jpg.XMP"), b"<first/>")?;
+        assert!(prepared.verify_sidecar_unchanged().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn jpeg_metadata_enrichment_rejects_source_aliases_before_writing() -> std::io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("source.jpg");
@@ -4120,7 +4200,7 @@ mod tests {
             .expect("synthetic JPEG");
         command_status_success(
             Command::new(crate::constants::TOOL_EXIFTOOL)
-                .args(["-overwrite_original", "-IFD0:Orientation#=0"])
+                .args(["-overwrite_original", "-IFD0:Orientation#=9"])
                 .arg(&source),
             "create invalid source orientation",
         );
@@ -4411,6 +4491,7 @@ mod tests {
                 .arg(&temp),
             "copy source metadata to JXL",
         );
+        let codestream_orientation = exiftool_tag_value(&temp, "-JXL:Orientation");
         replace_jxl_exif_brob_with_corrupt_payload(&temp);
         let before = exiftool_validate_text(&temp);
         assert!(
@@ -4432,10 +4513,17 @@ mod tests {
             !after.contains("Corrupted Brotli 'Exif' data"),
             "delivery repair must remove corrupt JXL EXIF box: {after}"
         );
-        let orientation = exiftool_tag_value(&output, "-Orientation");
+        for tag in ["-EXIF:Orientation", "-XMP:Orientation"] {
+            assert_eq!(
+                exiftool_tag_value(&output, tag),
+                "",
+                "JXL corrupt EXIF repair must not rehydrate {tag}"
+            );
+        }
         assert_eq!(
-            orientation, "",
-            "JXL corrupt EXIF repair must not rehydrate Orientation"
+            exiftool_tag_value(&output, "-JXL:Orientation"),
+            codestream_orientation,
+            "JXL corrupt EXIF repair must preserve codestream Orientation"
         );
         assert_eq!(exiftool_tag_value(&output, "-Make"), "MFBTestMake");
         assert_eq!(exiftool_tag_value(&output, "-Model"), "MFBTestModel");

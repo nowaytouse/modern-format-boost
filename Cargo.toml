@@ -144,6 +144,7 @@ chrono = { git = "https://github.com/chronotope/chrono", features = [
 ], version = ">= 0.4" }
 
 # Image processing
+png = "0.18"
 image = { git = "https://github.com/image-rs/image", default-features = false, features = [
   "bmp",
   "png",
@@ -174,7 +175,7 @@ bitflags = { git = "https://github.com/bitflags/bitflags", features = [
 ], version = ">= 2.0" }
 
 # Database and Caching
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 blake3 = { git = "https://github.com/BLAKE3-team/BLAKE3" }
 rmp-serde = { git = "https://github.com/3Hren/msgpack-rust" }
 postgres = { features = ["with-serde_json-1"], version = ">= 0.19" }
@@ -184,6 +185,7 @@ pgvector = { git = "https://github.com/pgvector/pgvector-rust", features = [
 
 # File type detection
 infer = { git = "https://github.com/bojand/infer" }
+goblin = { version = "0.10.7", default-features = false, features = ["std", "mach32", "mach64"] }
 crc32fast = { git = "https://github.com/srijs/rust-crc32fast" }
 quick-xml = { git = "https://github.com/tafia/quick-xml" }
 exr = { git = "https://github.com/johannesvollmer/exrs" }
@@ -202,11 +204,34 @@ vid = { path = "crates/vid" }
 
 
 [profile.release]
-lto = true
+lto = "thin"
 opt-level = 3
 codegen-units = 1
-strip = "symbols"
+panic = "abort"
+# Preserve linker layout. Smart Build applies native stripping to final macOS executables.
+strip = "none"
 overflow-checks = true
 
 [profile.dev]
+opt-level = 1
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.num-rational]
+opt-level = 3
+
+[profile.dev-fast]
+inherits = "dev"
 opt-level = 0
+debug = 0
+
+[profile.test]
+opt-level = 2
+debug = true
+
+[profile.profiling]
+inherits = "release"
+debug = true
+lto = false
+codegen-units = 16

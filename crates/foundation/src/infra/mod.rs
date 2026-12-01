@@ -20,6 +20,8 @@ pub mod logging;
 
 pub mod common_utils;
 
+pub mod tool_snapshot;
+
 pub mod io_utils;
 
 pub mod path_safety;
@@ -37,6 +39,8 @@ pub mod performance_schedule;
 pub mod ctrlc_guard;
 
 pub mod process_lock;
+
+pub mod production_lock;
 
 pub mod restore_jpeg_manifest;
 

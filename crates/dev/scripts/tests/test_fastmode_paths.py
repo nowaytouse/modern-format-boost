@@ -16,38 +16,6 @@ import mfb_log_paths
 
 
 class TestFastModePaths(unittest.TestCase):
-    def test_fastmode_output_dir_uses_adjacent_optimized_suffix(self):
-        src = Path("/Users/example/Pictures/Album")
-
-        self.assertEqual(
-            fastmode_paths.fast_img_output_dir_for_target(src),
-            Path("/Users/example/Pictures/Album_optimized"),
-        )
-
-    def test_fastmode_output_collision_uses_numbered_optimized_suffix(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "Album"
-            src.mkdir()
-            (Path(tmp) / "Album_optimized").mkdir()
-
-            self.assertEqual(
-                fastmode_paths.fast_img_output_dir_for_target(src),
-                Path(tmp) / "Album_optimized_2",
-            )
-
-    def test_fastmode_output_dir_allows_legacy_mfb_wc_resume_for_cleanup(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "Album"
-            src.mkdir()
-            optimized = Path(tmp) / "Album_optimized"
-            optimized.mkdir()
-            (optimized / ".mfb_wc").write_text("legacy marker")
-
-            self.assertEqual(
-                fastmode_paths.fast_img_output_dir_for_target(src),
-                optimized,
-            )
-
     def test_fastmode_state_root_defaults_to_user_home_for_app_launch(self):
         with tempfile.TemporaryDirectory() as home:  # noqa: SIM117
             with patch.dict(os.environ, {"HOME": home, "FROM_APP": "1"}, clear=True):
@@ -188,51 +156,17 @@ class TestFastModePaths(unittest.TestCase):
             ],
         )
 
-    def test_fast_vid_dirs_use_adjacent_suffixes(self):
-        src = Path("/Users/example/Movies/Clips")
-
+    def test_fast_vid_command_imports_only_when_selected(self):
+        target = Path("/tmp/synthetic/animated.data")
+        binary = Path("/bin/vid")
         self.assertEqual(
-            fastmode_paths.fast_vid_output_dir_for_target(src),
-            Path("/Users/example/Movies/Clips_optimized"),
+            fastmode_paths.build_fast_vid_command(binary, target),
+            ["/bin/vid", "fast-vid", "--", str(target)],
         )
-
-    def test_fast_vid_command_uses_full_loop_intent_run_pipeline(self):
-        command = fastmode_paths.build_fast_vid_command(
-            Path("/opt/mfb/vid"),
-            Path("/Users/example/Movies/Clips"),
-            output_dir=Path("/Users/example/Movies/Clips_optimized"),
-            shortest_path=False,
-        )
-
         self.assertEqual(
-            command,
-            [
-                "/opt/mfb/vid",
-                "run",
-                "/Users/example/Movies/Clips",
-                "--output",
-                "/Users/example/Movies/Clips_optimized",
-                "--base-dir",
-                "/Users/example/Movies/Clips",
-                "--recursive",
-                "--apple-compat",
-                "--ultimate",
-                "--archive",
-            ],
+            fastmode_paths.build_fast_vid_command(binary, target, shortest_path=True),
+            ["/bin/vid", "fast-vid", "--shortest-path", "--", str(target)],
         )
-
-    def test_fast_vid_shortest_path_command_stays_on_full_run_pipeline(self):
-        command = fastmode_paths.build_fast_vid_command(
-            Path("/opt/mfb/vid"),
-            Path("/Users/example/Movies/Clips"),
-            output_dir=Path("/Users/example/Movies/Clips_optimized"),
-            shortest_path=True,
-        )
-
-        self.assertIn("run", command)
-        self.assertNotIn("fast-gif", command)
-        self.assertNotIn("--shortest-path", command)
-        self.assertNotIn("--auto-import", command)
 
     def test_drag_processor_wires_shortest_path_fastmode_to_rust_flags(self):
         rust_source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(
@@ -265,10 +199,15 @@ class TestFastModePaths(unittest.TestCase):
         source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(
             encoding="utf-8"
         )
+        session = (SCRIPT_DIR.parent / "src" / "app" / "session.rs").read_text(
+            encoding="utf-8"
+        )
 
-        self.assertIn("ensure_unified_log_dir", source)
-        self.assertIn("archive_drag_drop_session_bundle", source)
-        self.assertIn("SESSION_ARCHIVE_DONE", source)
+        self.assertIn("AppSession::start,", source)
+        self.assertIn("session.archive()", source)
+        self.assertIn("ensure_unified_log_dir", session)
+        self.assertIn("archive_drag_drop_session_bundle", session)
+        self.assertIn("SESSION_ARCHIVE_DONE", session)
 
     def test_named_session_archive_preserves_collision_and_legacy_fallback(self):
         stamp = "20261007_120000"
@@ -306,11 +245,3 @@ class TestFastModePaths(unittest.TestCase):
         self.assertIn("fn run_fast_img_post_success", source)
         self.assertIn("run_fast_img_post_success(", source)
         self.assertIn("VerifyFastImgMode::Delivery", source)
-
-    def test_drag_processor_wires_videos_only_fastmode_to_full_vid_run(self):
-        rust_source = (RUST_BIN_DIR / "drag_and_drop_processor.rs").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("choose_fast_vid_shortest_path(strategy)?", rust_source)
-        self.assertIn("LaunchMode::FastVid", rust_source)
-        self.assertIn("build_fast_vid_command(", rust_source)

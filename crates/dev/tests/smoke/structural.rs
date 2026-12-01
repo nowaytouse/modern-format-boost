@@ -23,7 +23,7 @@ fn photos_live_test_helpers_match_their_macos_only_callers() {
 
 #[test]
 fn ci_health_reserves_cold_build_time_and_restores_cache_before_cargo() {
-    let source = include_str!("../../../../.github/workflows/ci-quality.yml");
+    let source = include_str!("../../../../.github/workflows/desktop-quality.yml");
     let health = source
         .split_once("\n  health-check:\n")
         .unwrap()
@@ -51,9 +51,138 @@ fn ci_health_reserves_cold_build_time_and_restores_cache_before_cargo() {
     assert!(!health.contains("--no-expensive"));
 }
 
+#[cfg(unix)]
+#[test]
+fn ci_scope_routes_commit_weekly_daily_and_manual_runs() {
+    let source = include_str!("../../../../.github/workflows/desktop-quality.yml");
+    let script = source
+        .split_once("      - name: Select CI scope\n")
+        .unwrap()
+        .1
+        .split_once("\n      - name: Checkout\n")
+        .unwrap()
+        .0
+        .split_once("        run: |\n")
+        .unwrap()
+        .1
+        .lines()
+        .map(|line| line.strip_prefix("          ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (event, schedule, requested, full, code) in [
+        ("push", "", "", false, true),
+        ("pull_request", "", "", false, true),
+        ("workflow_dispatch", "", "false", false, true),
+        ("workflow_dispatch", "", "true", true, true),
+        ("schedule", "17 3 * * 0", "", true, true),
+        ("schedule", "17 3 * * 1-6", "", false, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let output_path = temp.path().join("outputs");
+        let output = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("EVENT_NAME", event)
+            .env("EVENT_SCHEDULE", schedule)
+            .env("FULL_AUDIT_REQUESTED", requested)
+            .env("GITHUB_OUTPUT", &output_path)
+            .env("GITHUB_STEP_SUMMARY", temp.path().join("summary"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{event}: {output:?}");
+        let outputs = std::fs::read_to_string(output_path).unwrap();
+        let values = outputs
+            .lines()
+            .map(|line| line.split_once('=').unwrap())
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(values["full_audit"], full.to_string());
+        assert_eq!(values["run_code"], code.to_string());
+        let groups: Vec<String> = serde_json::from_str(values["health_groups"]).unwrap();
+        assert_eq!(
+            groups,
+            if full {
+                vec!["compile", "clippy", "tests", "audit", "coverage"]
+            } else {
+                vec!["compile", "clippy", "tests"]
+            }
+        );
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let unknown = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("EVENT_NAME", "schedule")
+        .env("EVENT_SCHEDULE", "unrecognized")
+        .env("FULL_AUDIT_REQUESTED", "")
+        .env("GITHUB_OUTPUT", temp.path().join("outputs"))
+        .env("GITHUB_STEP_SUMMARY", temp.path().join("summary"))
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(!temp.path().join("outputs").exists());
+}
+
+#[test]
+fn ci_scheduled_audits_and_formatting_retain_separate_gates() {
+    let source = include_str!("../../../../.github/workflows/desktop-quality.yml");
+    let format = source
+        .split_once("\n  format-check:\n")
+        .unwrap()
+        .1
+        .split_once("\n  health-check:\n")
+        .unwrap()
+        .0;
+    assert!(format.contains("run: cargo fmt --all --check"));
+    assert!(!format.contains("cargo run"));
+    assert!(!format.contains("install_media_dependencies"));
+    let security = source
+        .split_once("\n  security-audit:\n")
+        .unwrap()
+        .1
+        .split_once("\n  nightly-release:\n")
+        .unwrap()
+        .0;
+    assert!(security.contains("needs: validation"));
+    assert!(security.contains("run: cargo audit --deny warnings"));
+    let release = source
+        .split_once("\n  nightly-release:\n")
+        .unwrap()
+        .1
+        .split_once("\n  deep-audit:\n")
+        .unwrap()
+        .0;
+    for gate in [
+        "needs.validation.outputs.full_audit == 'true'",
+        "needs.format-check.result == 'success'",
+        "needs.health-check.result == 'success'",
+        "needs.package-quality.result == 'success'",
+        "needs.security-audit.result == 'success'",
+        "needs.deep-audit.result == 'success'",
+    ] {
+        assert!(release.contains(gate), "release lost gate: {gate}");
+    }
+    assert!(source.contains(
+        "if: ${{ false && !cancelled() && needs.validation.outputs.full_audit == 'true' }}"
+    ));
+    assert_eq!(
+        source
+            .matches("if: ${{ !cancelled() && needs.validation.outputs.run_code == 'true' }}")
+            .count(),
+        1
+    );
+    assert_eq!(
+        source
+            .matches(
+                "if: ${{ false && !cancelled() && needs.validation.outputs.run_code == 'true' }}"
+            )
+            .count(),
+        4
+    );
+    assert!(release.contains("false && github.ref"));
+    assert!(security.contains("if: ${{ false && !cancelled() }}"));
+}
+
 #[test]
 fn ci_and_installer_pin_libheif_required_by_the_rust_binding() {
-    let workflow = include_str!("../../../../.github/workflows/ci-quality.yml");
+    let workflow = include_str!("../../../../.github/workflows/desktop-quality.yml");
     let installer = include_str!("../../src/bin/install_media_dependencies.rs");
     assert!(workflow.contains("MFB_LIBHEIF_ONLY"));
     assert!(!workflow.contains("libheif-1.23.1"));
@@ -130,8 +259,8 @@ fn mpc_bootstrap_runs_cargo_from_workspace_and_propagates_failure() {
 #[test]
 fn product_release_workflows_publish_only_macos_arm64() {
     for source in [
-        include_str!("../../../../.github/workflows/cd-nightly.yml"),
-        include_str!("../../../../.github/workflows/cd-stable.yml"),
+        include_str!("../../../../.github/workflows/desktop-nightly.yml"),
+        include_str!("../../../../.github/workflows/desktop-release.yml"),
     ] {
         assert!(source.contains("aarch64-apple-darwin"));
         assert!(source.contains("libheif"));
@@ -152,9 +281,9 @@ fn product_release_workflows_publish_only_macos_arm64() {
 #[test]
 fn ci_runners_and_homebrew_keep_explicit_supported_boundaries() {
     for source in [
-        include_str!("../../../../.github/workflows/ci-quality.yml"),
-        include_str!("../../../../.github/workflows/cd-nightly.yml"),
-        include_str!("../../../../.github/workflows/cd-stable.yml"),
+        include_str!("../../../../.github/workflows/desktop-quality.yml"),
+        include_str!("../../../../.github/workflows/desktop-nightly.yml"),
+        include_str!("../../../../.github/workflows/desktop-release.yml"),
     ] {
         assert!(!source.contains("HOMEBREW_NO_REQUIRE_TAP_TRUST"));
         for runner in source
@@ -167,6 +296,23 @@ fn ci_runners_and_homebrew_keep_explicit_supported_boundaries() {
             );
         }
     }
+    for source in [
+        include_str!("../../../../.github/workflows/desktop-nightly.yml"),
+        include_str!("../../../../.github/workflows/desktop-release.yml"),
+    ] {
+        let dependencies = source
+            .split_once("      - name: Install dependencies (")
+            .expect("release must declare its dependency installation step")
+            .1
+            .split("\n      - name:")
+            .next()
+            .unwrap();
+        assert!(
+            dependencies.contains("\n        env:\n          HOMEBREW_NO_INSTALL_CLEANUP: \"1\"\n")
+        );
+        assert!(dependencies.contains("brew install --formula \"${MISSING[@]}\""));
+        assert!(dependencies.contains("brew upgrade --formula homebrew/core/libheif"));
+    }
 }
 
 #[cfg(unix)]
@@ -176,8 +322,8 @@ fn release_openssl_shim_migration_preserves_only_the_known_legacy_link() {
     use std::process::Command;
 
     for source in [
-        include_str!("../../../../.github/workflows/cd-nightly.yml"),
-        include_str!("../../../../.github/workflows/cd-stable.yml"),
+        include_str!("../../../../.github/workflows/desktop-nightly.yml"),
+        include_str!("../../../../.github/workflows/desktop-release.yml"),
     ] {
         let block = source
             .split_once("          OPENSSL_SHIM=")
@@ -248,13 +394,23 @@ fn release_openssl_shim_migration_preserves_only_the_known_legacy_link() {
 
 #[test]
 fn nightly_release_excludes_unrelated_ci_artifacts() {
-    let source = include_str!("../../../../.github/workflows/cd-nightly.yml");
-    assert!(source.lines().any(|line| {
-        line.split_once('#')
-            .map_or(line, |(action, _)| action)
-            .trim()
-            == "uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64"
-    }));
+    let source = include_str!("../../../../.github/workflows/desktop-nightly.yml");
+    let release = source
+        .split_once("uses: softprops/action-gh-release@")
+        .expect("nightly must publish with a pinned GitHub release action")
+        .1;
+    let release_ref = release
+        .lines()
+        .next()
+        .unwrap()
+        .split('#')
+        .next()
+        .unwrap()
+        .trim();
+    assert!(
+        release_ref.len() == 40 && release_ref.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "nightly release action must be pinned to a full commit SHA"
+    );
     let download = source
         .split_once("uses: actions/download-artifact@")
         .expect("nightly must download its build artifact")

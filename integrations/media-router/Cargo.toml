@@ -1,0 +1,12 @@
+[workspace]
+members = ["media-jpeg", "media-animation", "worker"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "warn"

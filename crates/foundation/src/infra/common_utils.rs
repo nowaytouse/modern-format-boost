@@ -18,6 +18,12 @@ use crate::types::ProcessHistory;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+#[path = "json_evidence.rs"]
+mod json_evidence;
+
+pub(crate) fn validate_unique_json_members(bytes: &[u8]) -> Result<()> {
+    json_evidence::validate_unique_json_members(bytes)
+}
 #[inline]
 #[must_use]
 pub fn get_extension_lowercase(path: &Path) -> String {
@@ -631,7 +637,7 @@ pub fn find_all_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Vec<&[u8]>
     }
 }
 
-fn parse_isobmff_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+pub(crate) fn parse_isobmff_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     if data.len().checked_sub(pos)? < 8 {
         return None;
     }
@@ -821,24 +827,79 @@ pub(crate) fn tool_identity(path: &Path) -> std::io::Result<ToolIdentity> {
 }
 
 const TOOL_HEALTH_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const TOOL_HEALTH_SUCCESS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+static UNCACHED_VERIFICATION_SCOPES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Disable reusable verification and tool-health results across final workers.
+#[must_use]
+pub struct UncachedVerificationScope {
+    _private: (),
+}
+
+impl UncachedVerificationScope {
+    pub fn new() -> Result<Self> {
+        use std::sync::atomic::Ordering;
+        UNCACHED_VERIFICATION_SCOPES
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                active.checked_add(1)
+            })
+            .map_err(|_| anyhow::anyhow!("uncached verification scope counter overflow"))?;
+        Ok(Self { _private: () })
+    }
+}
+
+#[must_use]
+pub fn verification_cache_disabled() -> bool {
+    UNCACHED_VERIFICATION_SCOPES.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
+
+impl Drop for UncachedVerificationScope {
+    fn drop(&mut self) {
+        let previous =
+            UNCACHED_VERIFICATION_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            previous > 0,
+            "uncached verification scope counter underflow"
+        );
+    }
+}
 
 #[derive(Clone, Debug)]
-struct FailedToolProbe {
+struct ToolHealthProbe {
     identity: ToolIdentity,
     checked_at: std::time::Instant,
 }
 
-impl FailedToolProbe {
+impl ToolHealthProbe {
     fn suppresses(&self, identity: &ToolIdentity, now: std::time::Instant) -> bool {
         self.identity == *identity && now.duration_since(self.checked_at) < TOOL_HEALTH_FAILURE_TTL
     }
 }
 
 static FAILED_TOOL_IDENTITIES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, FailedToolProbe>>,
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ToolHealthProbe>>,
+> = std::sync::OnceLock::new();
+
+// This only amortizes executable availability probes. Every requested media
+// command still runs, and its output/error must establish its own fresh proof.
+static HEALTHY_TOOL_IDENTITIES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ToolHealthProbe>>,
 > = std::sync::OnceLock::new();
 
 fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
+    if verification_cache_disabled() {
+        if let Err(error) = tool_identity(path) {
+            crate::media_conversion_gate::delivery_runtime_path_audit(
+                "fresh_tool_identity_metadata",
+                path,
+                format!("final tool identity unavailable: {error}"),
+            );
+            return false;
+        }
+        return probe_multimedia_tool_health(path);
+    }
     let failures = FAILED_TOOL_IDENTITIES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let identity = match tool_identity(path) {
@@ -858,6 +919,24 @@ fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
         }
     };
     let checked_at = std::time::Instant::now();
+    let successes = HEALTHY_TOOL_IDENTITIES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut successes = crate::media_conversion_gate::mutex_guard_or_recover(
+            "healthy_tool_identity_cache",
+            successes.lock(),
+        );
+        successes.retain(|_, probe| {
+            checked_at.duration_since(probe.checked_at) < TOOL_HEALTH_SUCCESS_TTL
+        });
+        if successes
+            .get(path)
+            .is_some_and(|probe| probe.identity == identity)
+        {
+            return true;
+        }
+        successes.remove(path);
+    }
     {
         let mut failures = crate::media_conversion_gate::mutex_guard_or_recover(
             "failed_tool_identity_cache_read",
@@ -874,36 +953,37 @@ fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
         }
     }
 
-    let healthy = match std::process::Command::new(path).arg("-version").output() {
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            !stderr.contains("Library not loaded")
-                && !stderr.contains("dyld:")
-                && !stdout.contains("Library not loaded")
-                && !stdout.contains("dyld:")
-        }
-        Err(err) => {
-            crate::media_conversion_gate::delivery_runtime_batch_audit(
-                "dyld_smoke_err",
-                format!("dyld/version smoke check failed with IO error: {err:?}"),
-            );
-            false
-        }
-    };
+    let healthy = probe_multimedia_tool_health(path);
     let mut failures = crate::media_conversion_gate::mutex_guard_or_recover(
         "failed_tool_identity_cache_write",
         failures.lock(),
     );
     if healthy {
         failures.remove(path);
+        drop(failures);
+        // A replacement during the smoke check cannot populate the memo.
+        if tool_identity(path).is_ok_and(|observed| observed == identity) {
+            let mut successes = crate::media_conversion_gate::mutex_guard_or_recover(
+                "healthy_tool_identity_cache",
+                successes.lock(),
+            );
+            if successes.len() < 64 {
+                successes.insert(
+                    path.to_path_buf(),
+                    ToolHealthProbe {
+                        identity,
+                        checked_at,
+                    },
+                );
+            }
+        }
     } else {
         let newly_failed = !failures
             .get(path)
             .is_some_and(|failed| failed.identity == identity);
         failures.insert(
             path.to_path_buf(),
-            FailedToolProbe {
+            ToolHealthProbe {
                 identity,
                 checked_at,
             },
@@ -922,6 +1002,26 @@ fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
     healthy
 }
 
+fn probe_multimedia_tool_health(path: &Path) -> bool {
+    match std::process::Command::new(path).arg("-version").output() {
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            !stderr.contains("Library not loaded")
+                && !stderr.contains("dyld:")
+                && !stdout.contains("Library not loaded")
+                && !stdout.contains("dyld:")
+        }
+        Err(err) => {
+            crate::media_conversion_gate::delivery_runtime_batch_audit(
+                "dyld_smoke_err",
+                format!("dyld/version smoke check failed with IO error: {err:?}"),
+            );
+            false
+        }
+    }
+}
+
 fn tool_override_env_name(name: &str) -> String {
     let mut key = String::from("MFB_TOOL_");
     for ch in name.chars() {
@@ -934,8 +1034,478 @@ fn tool_override_env_name(name: &str) -> String {
     key
 }
 
+/// An explicit configuration/CLI/environment override, excluding default PATH discovery.
+#[must_use]
+pub fn explicit_tool_override(name: &str) -> Option<PathBuf> {
+    match crate::runtime_config::active().and_then(|config| config.tools.paths.get(name)) {
+        Some(path) => Some(path.clone()),
+        None => std::env::var_os(tool_override_env_name(name)).map(PathBuf::from),
+    }
+}
+
+/// A shared runtime prerequisite failed; this is not an individual media failure.
+#[derive(Clone, Debug)]
+pub struct ToolRuntimeError {
+    pub cause_code: &'static str,
+    pub tool: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ToolRuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Shared IMG tool runtime blocked: {}",
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for ToolRuntimeError {}
+
+#[derive(Debug)]
+struct BoundTool {
+    path: PathBuf,
+    identity: ToolIdentity,
+}
+
+impl BoundTool {
+    fn capture(path: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            path.is_absolute(),
+            "bound tool invocation path must be absolute"
+        );
+        let identity = tool_identity(path)?;
+        Ok(Self {
+            // Aliases such as identify/convert select behavior through argv[0].
+            // Observe their resolved identity without changing the invocation name.
+            path: path.to_path_buf(),
+            identity,
+        })
+    }
+
+    fn unchanged(&self) -> bool {
+        match tool_identity(&self.path) {
+            Ok(identity) => identity == self.identity,
+            Err(error) => {
+                crate::media_conversion_gate::delivery_runtime_batch_audit(
+                    "bound_tool_identity",
+                    format!("could not recheck {}: {error:#}", self.path.display()),
+                );
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BoundToolRuntime {
+    snapshot: Option<crate::tool_snapshot::Snapshot>,
+    tools: std::collections::BTreeMap<String, BoundTool>,
+    failure: std::sync::Mutex<Option<ToolRuntimeError>>,
+    used: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+static BOUND_TOOL_RUNTIME: std::sync::OnceLock<BoundToolRuntime> = std::sync::OnceLock::new();
+
+fn runtime_failure(
+    cause_code: &'static str,
+    tool: Option<&str>,
+    message: String,
+) -> ToolRuntimeError {
+    ToolRuntimeError {
+        cause_code,
+        tool: tool.map(str::to_owned),
+        message,
+    }
+}
+
+/// Install one immutable selection after effective configuration resolution.
+/// Optional, uncaptured tools cannot later escape to a newer PATH selection.
+///
+/// # Errors
+/// Rejects changed snapshots, unavailable selections, duplicate binding, and failed probes.
+pub fn bind_tool_runtime(
+    snapshot: Option<crate::tool_snapshot::Snapshot>,
+    observed: std::collections::BTreeMap<String, PathBuf>,
+    required: &[&str],
+) -> Result<()> {
+    if let Some(snapshot) = &snapshot {
+        snapshot.verify()?;
+    }
+    let mut paths = observed;
+    if let Some(snapshot) = &snapshot {
+        paths.extend(snapshot.tools.clone());
+    }
+    anyhow::ensure!(!paths.is_empty(), "cannot bind an empty tool runtime");
+    let tools = paths
+        .into_iter()
+        .map(|(name, path)| {
+            BoundTool::capture(&path)
+                .with_context(|| format!("bind selected tool {name} at {}", path.display()))
+                .map(|binding| (name, binding))
+        })
+        .collect::<Result<_>>()?;
+    BOUND_TOOL_RUNTIME
+        .set(BoundToolRuntime {
+            snapshot,
+            tools,
+            failure: std::sync::Mutex::new(None),
+            used: std::sync::Mutex::new(required.iter().map(|name| (*name).to_owned()).collect()),
+        })
+        .map_err(|_| anyhow::anyhow!("IMG tool runtime was already bound"))?;
+    verify_tool_runtime_after_failure()
+}
+
+/// The exact persisted authority to save in a checkpoint, never a fresh selection.
+#[must_use]
+pub fn active_tool_snapshot() -> Option<&'static crate::tool_snapshot::Snapshot> {
+    BOUND_TOOL_RUNTIME
+        .get()
+        .and_then(|runtime| runtime.snapshot.as_ref())
+}
+
+#[must_use]
+pub fn tool_runtime_is_bound() -> bool {
+    BOUND_TOOL_RUNTIME.get().is_some()
+}
+
+fn latch_tool_runtime_failure(error: ToolRuntimeError) -> ToolRuntimeError {
+    if let Some(runtime) = BOUND_TOOL_RUNTIME.get() {
+        let mut failure = crate::media_conversion_gate::mutex_guard_or_recover(
+            "tool_runtime_failure",
+            runtime.failure.lock(),
+        );
+        if failure.is_none() {
+            *failure = Some(error.clone());
+        }
+    }
+    error
+}
+
+/// Cheap per-file boundary: no media work begins with a missing or changed tool.
+///
+/// # Errors
+/// Returns a typed shared error if a bound executable changed or a failure was latched.
+pub fn verify_tool_runtime() -> Result<()> {
+    let Some(runtime) = BOUND_TOOL_RUNTIME.get() else {
+        return Ok(());
+    };
+    let latched = crate::media_conversion_gate::mutex_guard_or_recover(
+        "tool_runtime_failure",
+        runtime.failure.lock(),
+    )
+    .clone();
+    if let Some(error) = latched {
+        return Err(error.into());
+    }
+    for (name, tool) in &runtime.tools {
+        let used = crate::media_conversion_gate::mutex_guard_or_recover(
+            "tool_runtime_used",
+            runtime.used.lock(),
+        )
+        .contains(name);
+        if !used
+            && runtime
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| !snapshot.tools.contains_key(name))
+        {
+            continue;
+        }
+        if !tool.unchanged() {
+            return Err(latch_tool_runtime_failure(runtime_failure(
+                "tool_changed",
+                Some(name),
+                format!(
+                    "bound tool was removed or modified: {}",
+                    tool.path.display()
+                ),
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Recheck shared prerequisites after a failed operation, before labelling media.
+/// Full snapshot hashes and real bounded version commands detect broken dylibs.
+///
+/// # Errors
+/// Returns a typed shared error for damaged snapshots or failed executable probes.
+pub fn verify_tool_runtime_after_failure() -> Result<()> {
+    verify_tool_runtime_after_failure_with_budget(
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(crate::constants::FFPROBE_TIMEOUT_SECS),
+    )
+}
+
+fn verify_tool_runtime_after_failure_with_budget(
+    soft: std::time::Duration,
+    hard: std::time::Duration,
+) -> Result<()> {
+    verify_tool_runtime_snapshot()?;
+    let Some(runtime) = BOUND_TOOL_RUNTIME.get() else {
+        return Ok(());
+    };
+    for (name, tool) in &runtime.tools {
+        let used = crate::media_conversion_gate::mutex_guard_or_recover(
+            "tool_runtime_used",
+            runtime.used.lock(),
+        )
+        .contains(name);
+        if !used
+            && runtime
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| !snapshot.tools.contains_key(name))
+        {
+            continue;
+        }
+        if let Err(error) = probe_tool_runtime_with_budget(&tool.path, name, soft, hard) {
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+            }) {
+                return Err(error);
+            }
+            // Recheck immutable evidence before classifying an inconclusive
+            // probe; a real identity/hash failure remains a hard shared error.
+            verify_tool_runtime_snapshot()?;
+            if let Some(shared) = error.downcast_ref::<ToolRuntimeError>()
+                && shared.cause_code == "tool_unavailable"
+            {
+                return Err(latch_tool_runtime_failure(shared.clone()).into());
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Probe one selected executable with the existing external-probe budget.
+/// A slow or incomplete observation never proves that the tool is damaged.
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_tool_runtime(program: &Path, name: &str) -> Result<()> {
+    probe_tool_runtime_with_budget(
+        program,
+        name,
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(crate::constants::FFPROBE_TIMEOUT_SECS),
+    )
+}
+
+fn probe_tool_runtime_with_budget(
+    program: &Path,
+    name: &str,
+    soft: std::time::Duration,
+    hard: std::time::Duration,
+) -> Result<()> {
+    let flag = match name {
+        "exiftool" => "-ver",
+        "jxlinfo" => "--help",
+        "avifgainmaputil" => "help",
+        "opj_decompress" | "pngcheck" => "-h",
+        "sf" | "ffmpeg" | "ffprobe" | "magick" | "convert" | "identify" | "cwebp" | "dwebp"
+        | "webpmux" | "gif2webp" => "-version",
+        _ => "--version",
+    };
+    let mut command = Command::new(program);
+    command.arg(flag);
+    let result = crate::process_runner::ManagedProcess::spawn_captured_isolated(&mut command)
+        .map_err(|error| (error, true))
+        .and_then(|child| {
+            child
+                .wait_liveness_timeout_cancellable(
+                    soft,
+                    hard,
+                    "bound tool runtime check",
+                    crate::batch_control::is_cancelled,
+                )
+                .map_err(|error| (error, false))
+        });
+    match result {
+        Ok(output)
+            if output.status.success()
+                // OpenJPEG's documented help path exits 1 even when healthy;
+                // require its exact help identity, never accept an arbitrary failure.
+                || (name == "opj_decompress" && output.status.code() == Some(1)
+                    && output.stderr.trim().is_empty()
+                    && output.stdout.lines().any(|line| line == "This is the opj_decompress utility from the OpenJPEG project.")) =>
+            {}
+        Ok(output) => {
+            return Err(runtime_failure(
+                "tool_unavailable",
+                Some(name),
+                format!(
+                    "{} failed its runtime probe ({}): {}",
+                    program.display(),
+                    output.status,
+                    crate::logging::combined_tool_output(&output.stdout, &output.stderr)
+                ),
+            )
+            .into());
+        }
+        Err((error, failed_to_spawn)) => {
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+            }) {
+                return Err(error);
+            }
+            let confirmed_unavailable = failed_to_spawn
+                && error.chain().any(|cause| {
+                    cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        )
+                    })
+                });
+            return Err(runtime_failure(if confirmed_unavailable { "tool_unavailable" } else { "tool_probe_unconfirmed" }, Some(name), format!("{} runtime probe did not complete reliably; media and pending work are retained for retry: {error:#}", program.display())).into());
+        }
+    }
+    Ok(())
+}
+
+/// Strong private-material verification at encoding waves and delivery boundaries.
+/// Metadata observations alone are not a content proof.
+///
+/// # Errors
+/// Returns a typed shared error if any captured private member is changed or unreadable.
+pub fn verify_tool_runtime_snapshot() -> Result<()> {
+    verify_tool_runtime()?;
+    if let Some(snapshot) = active_tool_snapshot() {
+        snapshot.verify().map_err(|error| {
+            latch_tool_runtime_failure(runtime_failure(
+                "snapshot_invalid",
+                None,
+                format!("{error:#}"),
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Preserve a control event independently from media counts and diagnostics.
+///
+/// # Errors
+/// Propagates stdout write and flush failures; these control events must not disappear.
+pub fn emit_tool_runtime_status(state: &str, error: Option<&ToolRuntimeError>) -> Result<()> {
+    use std::io::Write;
+    let runtime = BOUND_TOOL_RUNTIME.get();
+    let snapshot = runtime.and_then(|runtime| runtime.snapshot.as_ref());
+    let names = snapshot
+        .into_iter()
+        .flat_map(|snapshot| snapshot.tools.keys().cloned());
+    let observed = runtime.into_iter().flat_map(|runtime| {
+        runtime
+            .tools
+            .keys()
+            .filter(move |name| snapshot.is_none_or(|snapshot| !snapshot.tools.contains_key(*name)))
+            .cloned()
+    });
+    let (boundary, boundary_message) =
+        tool_runtime_boundary_text(state, snapshot.is_some(), cfg!(target_os = "macos"));
+    let event = crate::tool_snapshot::SnapshotEvent {
+        schema_version: 1,
+        pipeline: "img".to_owned(),
+        state: state.to_owned(),
+        boundary: boundary.to_owned(),
+        identity: snapshot.map(|snapshot| snapshot.identity.clone()),
+        manifest_path: snapshot.map(|snapshot| snapshot.manifest_path.clone()),
+        tool_names: names.collect(),
+        observed_tool_names: observed.collect(),
+        cause_code: error.map(|error| error.cause_code.to_owned()),
+        tool: error.and_then(|error| error.tool.clone()),
+        message: error.map_or_else(
+            || boundary_message.to_owned(),
+            |error| error.message.chars().take(2048).collect::<String>(),
+        ),
+    };
+    let event = serde_json::to_string(&event)?;
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    writeln!(output, "MFB_TOOL_SNAPSHOT={event}")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn tool_runtime_boundary_text(
+    state: &str,
+    has_snapshot: bool,
+    supports_snapshot: bool,
+) -> (&'static str, &'static str) {
+    if has_snapshot {
+        (
+            "persisted-external",
+            "Listed tools use a verified private runtime; ancillary tools are observed at fixed executable paths, while system libraries and external user configuration remain outside the snapshot.",
+        )
+    } else if state == "preparing" && supports_snapshot {
+        (
+            "persisted-external",
+            "Preparing a private IMG tool runtime; no tool snapshot has been verified or bound yet.",
+        )
+    } else if state == "preparing" {
+        (
+            "live-observed",
+            "Preparing observed IMG executable selections; verification is not complete.",
+        )
+    } else if supports_snapshot {
+        (
+            "live-observed",
+            "No verified private IMG tool snapshot is active; executable observations alone do not freeze dependencies.",
+        )
+    } else {
+        (
+            "live-observed",
+            "Executable selections are observed and checked; this platform has no independent external dependency snapshot.",
+        )
+    }
+}
+
+pub(crate) fn media_tool_binding_applies(name: &str) -> bool {
+    BOUND_TOOL_RUNTIME.get().is_some()
+        && crate::runtime_config::IMG_MEDIA_TOOL_NAMES.contains(&name)
+}
+
+/// An absolute unavailable path prevents legacy builders from falling through
+/// to a different PATH tool when a bound runtime is missing a requested tool.
+// shortcut: legacy PathBuf builders cannot propagate Result; latch the typed
+// shared error and use a non-executable path until their APIs migrate to Result.
+#[must_use]
+pub fn bound_tool_unavailable_path(name: &str) -> Option<PathBuf> {
+    if !media_tool_binding_applies(name) {
+        return None;
+    }
+    BOUND_TOOL_RUNTIME.get().and_then(|runtime| {
+        latch_tool_runtime_failure(runtime_failure("tool_unavailable", Some(name), format!("tool {name} was not available in the selected IMG runtime; PATH reselection is prohibited")));
+        // A component below an existing regular executable cannot execute.
+        runtime.tools.values().next().map(|tool| tool.path.join("unavailable").join(name.replace(['/', '\\'], "_")))
+    })
+}
+
 #[must_use]
 pub fn resolve_tool_path(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(runtime) = BOUND_TOOL_RUNTIME
+        .get()
+        .filter(|_| media_tool_binding_applies(name))
+    {
+        if runtime.tools.contains_key(name) {
+            crate::media_conversion_gate::mutex_guard_or_recover(
+                "tool_runtime_used",
+                runtime.used.lock(),
+            )
+            .insert(name.to_owned());
+        }
+        return runtime
+            .tools
+            .get(name)
+            .filter(|tool| tool.unchanged())
+            .map(|tool| tool.path.clone());
+    }
     resolve_tool_path_with_health(name, multimedia_tool_is_healthy)
 }
 
@@ -1266,11 +1836,21 @@ pub(crate) fn isolated_test_process() -> bool {
     if std::env::var_os(CHILD_TEST).as_deref() == Some(std::ffi::OsStr::new(name)) {
         return false;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    command
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_TEST, name)
-        .output()
-        .expect("spawn isolated environment test");
+        .env(CHILD_TEST, name);
+    #[cfg(target_os = "macos")]
+    let child_temp = tempfile::tempdir().expect("create isolated test temporary directory");
+    #[cfg(target_os = "macos")]
+    command.env(
+        "TMPDIR",
+        child_temp
+            .path()
+            .canonicalize()
+            .expect("resolve macOS temporary directory aliases"),
+    );
+    let output = command.output().expect("spawn isolated environment test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("running 1 test"),
@@ -1341,6 +1921,276 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_probe_slow_soft_success_and_unconfirmed_budget_do_not_poison_runtime() -> Result<()> {
+        if isolated_test_process() {
+            return Ok(());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TempDir::new()?;
+        let _state = EnvGuard::set("MFB_HOME_ROOT", &directory.path().to_string_lossy());
+        let delay = directory.path().join("delay");
+        let _delay = EnvGuard::set("MFB_PROBE_DELAY_FLAG", &delay.to_string_lossy());
+        let program = directory.path().join("probe");
+        fs::write(
+            &program,
+            "#!/bin/sh\nif [ -f \"$MFB_PROBE_DELAY_FLAG\" ]; then sleep 0.15; fi\nexit 0\n",
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        bind_tool_runtime(
+            None,
+            std::collections::BTreeMap::from([("cjxl".to_owned(), program.clone())]),
+            &["cjxl"],
+        )?;
+        fs::write(&delay, b"wait")?;
+        let soft = std::time::Duration::from_millis(5);
+        probe_tool_runtime_with_budget(&program, "cjxl", soft, std::time::Duration::from_secs(1))?;
+        let error = verify_tool_runtime_after_failure_with_budget(
+            soft,
+            std::time::Duration::from_millis(30),
+        )
+        .expect_err("the observation budget must be inconclusive, not success");
+        assert_eq!(
+            error
+                .downcast_ref::<ToolRuntimeError>()
+                .map(|error| error.cause_code),
+            Some("tool_probe_unconfirmed")
+        );
+        verify_tool_runtime()?;
+        fs::remove_file(&delay)?;
+        verify_tool_runtime_after_failure_with_budget(soft, std::time::Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_bound_tool_probe_latches_one_shared_failure_without_reselection() -> Result<()> {
+        if isolated_test_process() {
+            return Ok(());
+        }
+        use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+        let directory = TempDir::new()?;
+        let _state = EnvGuard::set("MFB_HOME_ROOT", &directory.path().to_string_lossy());
+        let flag = directory.path().join("kill");
+        let invocations = directory.path().join("invocations");
+        let _flag = EnvGuard::set("MFB_TOOL_KILL_FLAG", &flag.to_string_lossy());
+        let _invocations = EnvGuard::set("MFB_TOOL_PROBE_LOG", &invocations.to_string_lossy());
+        let program = directory.path().join("cjxl");
+        let script = b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$MFB_TOOL_PROBE_LOG\"\nif [ -f \"$MFB_TOOL_KILL_FLAG\" ]; then kill -KILL \"$$\"; fi\nexit 0\n";
+        fs::write(&program, script)?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        bind_tool_runtime(
+            None,
+            std::collections::BTreeMap::from([("cjxl".to_owned(), program.clone())]),
+            &["cjxl"],
+        )?;
+        assert_eq!(fs::read_to_string(&invocations)?, "--version\n");
+        fs::write(&flag, b"kill candidate and probe")?;
+        let candidate = Command::new(&program).arg("candidate.jpg").output()?;
+        assert_eq!(candidate.status.signal(), Some(libc::SIGKILL));
+        verify_tool_runtime()?;
+        let error = verify_tool_runtime_after_failure()
+            .expect_err("a killed version probe must block the shared runtime");
+        let shared = error.downcast_ref::<ToolRuntimeError>().unwrap();
+        assert_eq!(shared.cause_code, "tool_unavailable");
+        assert_eq!(shared.tool.as_deref(), Some("cjxl"));
+        assert!(shared.message.contains("signal: 9"), "{shared}");
+        let expected_invocations = "--version\ncandidate.jpg\n--version\n";
+        assert_eq!(fs::read_to_string(&invocations)?, expected_invocations);
+        for recover_external_flag in [false, true] {
+            if recover_external_flag {
+                fs::remove_file(&flag)?;
+            }
+            let error = verify_tool_runtime_after_failure()
+                .expect_err("a shared failure must remain latched until a new run");
+            let repeated = error.downcast_ref::<ToolRuntimeError>().unwrap();
+            assert_eq!(repeated.cause_code, shared.cause_code);
+            assert_eq!(repeated.message, shared.message);
+            assert_eq!(fs::read_to_string(&invocations)?, expected_invocations);
+        }
+        assert_eq!(fs::read(&program)?, script);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bound_runtime_never_reselects_path_and_latches_shared_failure() -> Result<()> {
+        const CHILD: &str = "MFB_BOUND_RUNTIME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = TempDir::new()?;
+            let output = Command::new(std::env::current_exe()?)
+                .args(["--exact", "infra::common_utils::tests::bound_runtime_never_reselects_path_and_latches_shared_failure", "--nocapture"])
+                .env(CHILD, "1").env("MFB_HOME_ROOT", isolated.path()).output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "isolated runtime test failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TempDir::new()?;
+        let executable = directory.path().join("selected-tool");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let executable = executable.canonicalize()?;
+        bind_tool_runtime(
+            None,
+            std::collections::BTreeMap::from([("cjxl".into(), executable.clone())]),
+            &["cjxl"],
+        )?;
+        assert_eq!(resolve_tool_path("cjxl"), Some(executable.clone()));
+        for helper in [
+            "sysctl",
+            "vm_stat",
+            "ps",
+            "kill",
+            "hostname",
+            "osascript",
+            "getfacl",
+            "setfacl",
+            "rsync",
+            "taskkill",
+        ] {
+            assert!(!media_tool_binding_applies(helper));
+            assert!(bound_tool_unavailable_path(helper).is_none());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = crate::ToolBuilder::build(&crate::tool_builders::SysctlBuilder::new())
+                .args(["-n", "hw.ncpu"])
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "bound media runtime blocked the actual system builder"
+            );
+            anyhow::ensure!(
+                std::str::from_utf8(&output.stdout)?
+                    .trim()
+                    .parse::<usize>()?
+                    > 0,
+                "sysctl did not report actual CPU capacity"
+            );
+        }
+        assert!(!crate::DjxlBuilder::check_available());
+        assert!(!crate::tools::check_tool("djxl"));
+        assert!(!crate::tools::check_tool_alt("djxl"));
+        verify_tool_runtime()?;
+        assert_eq!(resolve_tool_path("djxl"), None);
+        let unavailable = crate::media_conversion_gate::delivery_tool_path_or_bare_name("djxl");
+        assert!(unavailable.is_absolute());
+        assert_ne!(unavailable, PathBuf::from("djxl"));
+        let magick = crate::ToolBuilder::build(&crate::MagickBuilder::new());
+        assert!(Path::new(magick.get_program()).is_absolute());
+        assert_ne!(magick.get_program(), std::ffi::OsStr::new("magick"));
+        let error =
+            verify_tool_runtime().expect_err("unbound required tool must latch a shared failure");
+        assert_eq!(
+            error
+                .downcast_ref::<ToolRuntimeError>()
+                .map(|error| error.cause_code),
+            Some("tool_unavailable")
+        );
+        fs::remove_file(executable)?;
+        assert_eq!(resolve_tool_path("cjxl"), None);
+        assert!(verify_tool_runtime_after_failure().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn observed_tool_replacement_is_detected_before_media_admission() -> Result<()> {
+        let directory = TempDir::new()?;
+        let executable = directory.path().join("tool");
+        fs::write(&executable, "original")?;
+        let binding = BoundTool::capture(&executable)?;
+        assert!(binding.unchanged());
+        #[cfg(unix)]
+        {
+            fs::write(&executable, "changed!")?;
+            fs::File::options()
+                .write(true)
+                .open(&executable)?
+                .set_times(std::fs::FileTimes::new().set_modified(binding.identity.modified))?;
+            assert_eq!(fs::metadata(&executable)?.len(), binding.identity.len);
+            assert_eq!(
+                fs::metadata(&executable)?.modified()?,
+                binding.identity.modified
+            );
+            assert!(
+                !binding.unchanged(),
+                "restoring length and mtime must not conceal a changed native identity"
+            );
+        }
+        fs::write(&executable, "replaced by an upgrade")?;
+        assert!(!binding.unchanged());
+        fs::remove_file(&executable)?;
+        assert!(!binding.unchanged());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_tool_keeps_invocation_alias_and_detects_retargeting() -> Result<()> {
+        if isolated_test_process() {
+            return Ok(());
+        }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = TempDir::new()?;
+        let executable = directory.path().join("canonical-tool");
+        let alias = directory.path().join("identify");
+        let convert = directory.path().join("convert");
+        fs::write(&executable, "#!/bin/sh\nprintf '%s' \"$0\"\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        symlink(&executable, &alias)?;
+        symlink(&executable, &convert)?;
+        let _identify = EnvGuard::set("MFB_TOOL_IDENTIFY", &alias.to_string_lossy());
+        let _convert = EnvGuard::set("MFB_TOOL_CONVERT", &convert.to_string_lossy());
+        let selected = ["identify", "convert"]
+            .into_iter()
+            .map(|name| {
+                resolve_tool_path(name)
+                    .map(|path| (name.to_owned(), path))
+                    .ok_or_else(|| anyhow::anyhow!("selected alias {name}"))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        assert_eq!(selected["identify"], alias);
+        assert_eq!(selected["convert"], convert);
+        bind_tool_runtime(None, selected, &[])?;
+        let outputs = [
+            crate::ToolBuilder::build(&crate::IdentifyBuilder::new()).output()?,
+            crate::ToolBuilder::build(&crate::MagickBuilder::new()).output()?,
+        ];
+        for (output, expected) in outputs.iter().zip([&alias, &convert]) {
+            assert!(output.status.success());
+            assert_eq!(
+                std::str::from_utf8(&output.stdout)?,
+                expected
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("fixture alias"))?
+            );
+        }
+        verify_tool_runtime()?;
+        let replacement = directory.path().join("replacement");
+        fs::copy(&executable, &replacement)?;
+        fs::remove_file(&alias)?;
+        symlink(&replacement, &alias)?;
+        assert!(verify_tool_runtime().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preparing_tool_runtime_text_does_not_claim_missing_platform_support_or_completion() {
+        let (boundary, message) = tool_runtime_boundary_text("preparing", false, true);
+        assert_eq!(boundary, "persisted-external");
+        assert!(message.contains("no tool snapshot has been verified or bound yet"));
+        assert!(!message.contains("this platform has no"));
+        let (boundary, message) = tool_runtime_boundary_text("preparing", false, false);
+        assert_eq!(boundary, "live-observed");
+        assert!(message.contains("verification is not complete"));
+    }
 
     #[test]
     fn test_get_extension_lowercase() {
@@ -1444,6 +2294,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(tool_health_cache)]
     fn failed_multimedia_tool_retries_replacement_expiry_and_missing_identity() -> anyhow::Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1475,9 +2326,9 @@ mod tests {
         assert_eq!(original.len(), replacement.len());
         fs::write(&tool, &replacement)?;
         fs::set_permissions(&tool, permissions)?;
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &tool,
-            filetime::FileTime::from_last_modification_time(&metadata),
+            std::fs::FileTimes::new().set_modified(metadata.modified()?),
         )?;
         assert_eq!(metadata.len(), fs::metadata(&tool)?.len());
         assert_eq!(metadata.modified()?, fs::metadata(&tool)?.modified()?);
@@ -1505,10 +2356,125 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(counter)?, "xxxx");
         assert!(!failures.lock().expect("cache lock").contains_key(&tool));
+        HEALTHY_TOOL_IDENTITIES
+            .get()
+            .expect("health memo initialized")
+            .lock()
+            .expect("health memo lock")
+            .remove(&tool);
         assert!(!multimedia_tool_is_healthy(&tool));
         fs::remove_file(&tool)?;
         assert!(!multimedia_tool_is_healthy(&tool));
         assert!(!failures.lock().expect("cache lock").contains_key(&tool));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(tool_health_cache)]
+    fn successful_tool_smoke_checks_are_brief_and_identity_bound() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new()?;
+        let tool = tmp.path().join("djxl");
+        // Keep the fixture independent of process-wide environment changes.
+        fs::write(&tool, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 0\n")?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
+        assert!(multimedia_tool_is_healthy(&tool));
+        assert!(multimedia_tool_is_healthy(&tool));
+        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "x");
+        let successes = HEALTHY_TOOL_IDENTITIES
+            .get()
+            .expect("health memo initialized");
+        successes
+            .lock()
+            .expect("health memo lock")
+            .get_mut(&tool)
+            .expect("successful probe")
+            .checked_at = std::time::Instant::now()
+            .checked_sub(TOOL_HEALTH_SUCCESS_TTL)
+            .expect("representable deadline");
+        assert!(multimedia_tool_is_healthy(&tool));
+        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "xx");
+        fs::write(
+            &tool,
+            "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 1\n",
+        )?;
+        assert!(!multimedia_tool_is_healthy(&tool));
+        assert!(
+            !successes
+                .lock()
+                .expect("health memo lock")
+                .contains_key(&tool)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(tool_health_cache)]
+    fn final_tool_health_disables_both_caches_across_workers_and_nested_scopes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "MFB_TEST_UNCACHED_TOOL_HEALTH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args(["--exact", "infra::common_utils::tests::final_tool_health_disables_both_caches_across_workers_and_nested_scopes", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "uncached verification child failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let tmp = TempDir::new()?;
+        let script = "#!/bin/sh\nprintf x >> \"$0.count\"\nif [ -f \"$0.fail\" ]; then echo 'dyld: Library not loaded' >&2; exit 1; fi\nexit 0\n";
+        let good = tmp.path().join("good");
+        let bad = tmp.path().join("bad");
+        for path in [&good, &bad] {
+            fs::write(path, script)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(tmp.path().join("bad.fail"), b"missing dependency")?;
+        assert!(multimedia_tool_is_healthy(&good));
+        assert!(!multimedia_tool_is_healthy(&bad));
+        let good_receipt = HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].clone();
+        let bad_receipt = FAILED_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&bad].clone();
+        fs::write(tmp.path().join("good.fail"), b"dependency changed")?;
+        fs::remove_file(tmp.path().join("bad.fail"))?;
+        let outer = UncachedVerificationScope::new()?;
+        {
+            let _inner = UncachedVerificationScope::new()?;
+            let worker_good = good.clone();
+            let worker_bad = bad.clone();
+            assert_eq!(
+                std::thread::spawn(move || (
+                    multimedia_tool_is_healthy(&worker_good),
+                    multimedia_tool_is_healthy(&worker_bad),
+                ))
+                .join()
+                .expect("verification worker"),
+                (false, true)
+            );
+        }
+        assert!(verification_cache_disabled());
+        assert!(!multimedia_tool_is_healthy(&good));
+        assert!(multimedia_tool_is_healthy(&bad));
+        assert_eq!(fs::read_to_string(tmp.path().join("good.count"))?, "xxx");
+        assert_eq!(fs::read_to_string(tmp.path().join("bad.count"))?, "xxx");
+        assert_eq!(
+            HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].checked_at,
+            good_receipt.checked_at,
+            "final checks wrote a reusable success"
+        );
+        assert_eq!(
+            FAILED_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&bad].checked_at,
+            bad_receipt.checked_at,
+            "final checks wrote a reusable failure"
+        );
+        drop(outer);
+        assert!(!verification_cache_disabled());
         Ok(())
     }
 

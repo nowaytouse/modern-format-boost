@@ -274,6 +274,15 @@ fn isolate_conversion_tools(command: &mut Command, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_production_cli(command: &mut Command) -> Result<std::process::Output> {
+    // The subprocesses contend for the real per-user production lease.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL
+        .lock()
+        .map_err(|_| anyhow!("production matrix launch lock poisoned"))?;
+    Ok(command.output()?)
+}
+
 fn verify_original_archive_cli(source: &Path, root: &Path) -> Result<()> {
     let destination = root.join("native-archive");
     let before = fs::read(source)?;
@@ -284,15 +293,15 @@ fn verify_original_archive_cli(source: &Path, root: &Path) -> Result<()> {
     // executable prevents host tool installations from hiding a codec preflight.
     #[cfg(unix)]
     isolate_conversion_tools(&mut command, root)?;
-    let output = command
+    command
         .arg("run")
         .arg(source)
         .arg("--output")
         .arg(&destination)
         .arg("--force")
         .env("MFB_HOME_ROOT", root.join("isolated-home"))
-        .env("MFB_INVOKER", "test-harness")
-        .output()?;
+        .env("MFB_INVOKER", "test-harness");
+    let output = run_production_cli(&mut command)?;
     ensure!(
         output.status.success(),
         "native archive CLI failed for {} ({}):\nstdout: {}\nstderr: {}",
@@ -328,15 +337,15 @@ fn conversion_preflight_failure_is_visible_and_preserves_source() -> Result<()> 
     let before = fs::read(&source)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_img"));
     isolate_conversion_tools(&mut command, root.path())?;
-    let output = command
+    command
         .arg("run")
         .arg(&source)
         .arg("--output")
         .arg(&destination)
         .arg("--force")
         .env("MFB_HOME_ROOT", root.path().join("isolated-home"))
-        .env("MFB_INVOKER", "test-harness")
-        .output()?;
+        .env("MFB_INVOKER", "test-harness");
+    let output = run_production_cli(&mut command)?;
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     ensure!(
         !output.status.success()
@@ -430,6 +439,13 @@ fn provenance_png_and_cursor_use_byte_preserving_archive_delivery() -> Result<()
     ensure!(
         foundation::image_detection::open_image_with_limits(&png).is_ok(),
         "provenance fixture must still decode"
+    );
+    let scan =
+        foundation::scan_fast_img_static_candidates(root.path(), std::slice::from_ref(&png))?;
+    ensure!(scan.lossless_sources.is_empty() && scan.candidates.is_empty());
+    ensure!(
+        scan.probe_failures.is_empty(),
+        "protected PNG must be retained at admission"
     );
     verify_original_archive_cli(&png, root.path())?;
 
@@ -611,6 +627,61 @@ fn convert_exact_jpeg_fixture(source: &Path, output_dir: &Path) -> Result<PathBu
 }
 
 #[test]
+fn jpeg_with_bad_icc_length_has_separate_display_and_metadata_verdicts() -> Result<()> {
+    for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
+        if !tool_available(tool) {
+            eprintln!("Skipping ICC fixture: {tool} is unavailable");
+            return Ok(());
+        }
+    }
+    let Some(profile) = find_icc_profile() else {
+        eprintln!("Skipping ICC fixture: no system RGB profile available");
+        return Ok(());
+    };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("padded-profile.jpg");
+    let output = root.path().join("padded-profile.jxl");
+    let mut magick = Command::new(tool_path("magick")?);
+    magick
+        .args(["-size", "2100x2000", "gradient:navy-orange"])
+        .arg(&source);
+    run_status(magick, "generate large synthetic JPEG")?;
+    let mut app2 = b"ICC_PROFILE\0\x01\x01".to_vec();
+    app2.extend(fs::read(profile)?);
+    app2.extend([0; 4]); // Declared ICC length differs from the APP2 profile payload.
+    let length = u16::try_from(app2.len() + 2)?.to_be_bytes();
+    let jpeg = fs::read(&source)?;
+    ensure!(jpeg.starts_with(&[0xff, 0xd8]), "invalid JPEG fixture");
+    let mut tagged = vec![0xff, 0xd8, 0xff, 0xe2];
+    tagged.extend(length);
+    tagged.extend(app2);
+    tagged.extend_from_slice(&jpeg[2..]);
+    fs::write(&source, &tagged)?;
+    let mut cjxl = Command::new(tool_path("cjxl")?);
+    cjxl.arg(&source).arg(&output).arg("--lossless_jpeg=1");
+    run_status(cjxl, "reversibly encode padded-profile JPEG")?;
+
+    verify_final_jxl_delivery_integrity(&source, &output)?;
+    let audit = foundation::metadata::verify_output_embedded_metadata(
+        &source,
+        &output,
+        foundation::metadata::MetadataOutputPolicy::PreserveSource,
+    )
+    .err()
+    .context("a malformed ICC profile must block delivery")?;
+    ensure!(
+        audit.kind() == std::io::ErrorKind::InvalidData
+            && audit.to_string().contains("Bad length ICC_Profile"),
+        "unexpected profile verdict: {audit}"
+    );
+    ensure!(
+        fs::read(&source)? == tagged,
+        "source changed during verification"
+    );
+    Ok(())
+}
+
+#[test]
 fn jpeg_orientation_matrix_and_encoding_variants_are_fail_closed() -> Result<()> {
     for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
         if !tool_available(tool) {
@@ -627,7 +698,9 @@ fn jpeg_orientation_matrix_and_encoding_variants_are_fail_closed() -> Result<()>
 
     let baseline = input_root.join("orientation-base.jpg");
     write_jpeg_variant(&baseline, "baseline")?;
-    for orientation in 1..=8 {
+    // Include the unset JPEG sentinel alongside the eight defined transforms.
+    // Zero displays without a transform but must survive exact reconstruction.
+    for orientation in 0..=8 {
         let source = input_root.join(format!("orientation-{orientation}.jpg"));
         fs::copy(&baseline, &source)?;
         set_orientation(&source, orientation)?;
@@ -662,7 +735,7 @@ fn jpeg_orientation_matrix_and_encoding_variants_are_fail_closed() -> Result<()>
         let exiftool = tool_path("exiftool")?;
         let orientation_output = Command::new(exiftool)
             .arg("-s3")
-            .arg("-Orientation#")
+            .arg("-IFD0:Orientation#")
             .arg(&reconstructed)
             .output()?;
         ensure!(orientation_output.status.success());
@@ -1989,6 +2062,8 @@ fn tier2_cleanup_prunes_only_verified_source_directories() -> Result<()> {
         photos_uuid: Some("uuid".to_string()),
         library_blake3: None,
         xmp_sidecar_blake3: None,
+        gif_source_quarantine_blake3: None,
+        gif_photos_quarantine_blake3: None,
     }];
     let pruned =
         foundation::prune_empty_source_dirs_for_tier2_assets(&source_root, &imported, true)?;

@@ -42,10 +42,11 @@ const APP_BUNDLE_RESOURCE_BINARIES: &[&str] = &[
 ];
 const NATIVE_APP_BUNDLE_RESOURCES: &[(&str, &str)] = &[
     ("docs/LICENSES.json", "LICENSES.json"),
+    ("docs/THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
     ("LICENSE", "LICENSE"),
 ];
 const RUST_SOURCE_EXTENSIONS: &[&str] = &["rs", "sql", "c", "h", "cpp", "cc", "proto", "py", "sh"];
-const GUI_SOURCE_EXTENSIONS: &[&str] = &["icns", "plist", "sh", "strings", "swift"];
+const GUI_SOURCE_EXTENSIONS: &[&str] = &["icns", "json", "plist", "sh", "strings", "swift"];
 const IGNORED_SOURCE_DIRECTORIES: &[&str] = &[
     ".git",
     "node_modules",
@@ -145,7 +146,7 @@ struct Args {
     #[arg(long, short = 'u')]
     update: bool,
 
-    /// Build the native macOS GUI and sync the .app bundle
+    /// Incrementally refresh all App binaries and the native macOS host
     #[arg(long)]
     gui: bool,
 
@@ -171,6 +172,18 @@ struct Args {
     /// Fast path after a manual cargo build.
     #[arg(long, short = 's', conflicts_with_all = ["gui", "all"])]
     sync: bool,
+}
+
+impl Args {
+    fn wants_app_build(&self) -> bool {
+        (self.gui || self.all) && !self.rust_only
+    }
+
+    fn quiet_app_check(&self) -> bool {
+        self.wants_app_build()
+            && self.quiet
+            && !(self.force || self.clean || self.verbose || self.update)
+    }
 }
 
 fn command_exists(cmd: &str) -> bool {
@@ -425,11 +438,16 @@ fn newest_source_mtime_in_dir(dir: &Path, extensions: &[&str]) -> f64 {
         return 0.0;
     }
 
-    let mut newest = get_mtime(&dir.join("Cargo.toml"));
+    let manifest = dir.join("Cargo.toml");
+    let is_crate = manifest.is_file();
+    let mut newest = get_mtime(&manifest);
     for entry in walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_entry(|entry| {
-            !entry.file_type().is_dir() || !is_ignored_source_directory(entry.path())
+            // Cargo builds top-level integration tests separately from the packaged binaries.
+            let integration_tests = is_crate && entry.depth() == 1 && entry.file_name() == "tests";
+            !entry.file_type().is_dir()
+                || (!integration_tests && !is_ignored_source_directory(entry.path()))
         })
         .filter_map(Result::ok)
     {
@@ -513,7 +531,13 @@ fn get_newest_binary_source_mtime(
         &project_root.join("vendor/jxl-jbr"),
         RUST_SOURCE_EXTENSIONS,
     ));
-    for config in ["Cargo.toml", "Cargo.lock", RUST_TOOLCHAIN_FILE] {
+    for config in [
+        "Cargo.toml",
+        "Cargo.lock",
+        RUST_TOOLCHAIN_FILE,
+        ".cargo/config.toml",
+        ".cargo/config",
+    ] {
         newest = newest.max(get_mtime(&project_root.join(config)));
     }
     newest
@@ -534,10 +558,24 @@ fn gui_needs_rebuild(project_root: &Path) -> bool {
         || newest_input > get_mtime(&completed)
 }
 
+fn gui_needs_publication(project_root: &Path) -> bool {
+    let assembled =
+        native_app_bundle_path(project_root).join("Contents/Resources/native-build-complete.txt");
+    let published = project_root.join("Modern Format Boost.app/Contents");
+    !published.join("MacOS/Modern Format Boost").is_file()
+        || bundle_file_needs_sync(
+            &assembled,
+            &published.join("Resources/native-build-complete.txt"),
+        )
+}
+
 fn quiet_can_skip(args: &Args, project_root: &Path, targets: &[(&str, String, bool)]) -> bool {
+    let resources = project_root.join("Modern Format Boost.app/Contents/Resources");
     args.quiet
         && !args.force
-        && (!(args.gui || args.all) || args.rust_only || !gui_needs_rebuild(project_root))
+        && !args.wants_app_build()
+        && (!resources.is_dir()
+            || app_bundle_changed_bins(project_root, &resources, false).is_empty())
         && targets.iter().all(|(project_dir, binary_name, _)| {
             decide_build_action(project_root, project_dir, binary_name, false).0 == "skip"
         })
@@ -634,6 +672,20 @@ fn decide_build_action(
     }
 
     ("skip", "")
+}
+
+fn selected_build_action(
+    project_root: &Path,
+    project_dir: &str,
+    binary_name: &str,
+    args: &Args,
+) -> (&'static str, &'static str) {
+    let action = decide_build_action(project_root, project_dir, binary_name, args.force);
+    if action.0 == "skip" && args.wants_app_build() {
+        // A successful link can postdate an edit rustc did not see. Ask Cargo which units are fresh.
+        return ("check", "cargo-fingerprint");
+    }
+    action
 }
 
 fn set_artifact_target(command: &mut Command, project_root: &Path) {
@@ -772,15 +824,14 @@ fn build_project(
     Ok(true)
 }
 
-/// Compile several changed single-binary workspace members in one Cargo
-/// invocation. This keeps the common img + vid + verify path incremental while
-/// avoiding repeated Cargo process startup and dependency graph resolution.
+/// Ask Cargo to resolve and build the selected single-binary targets together.
+/// Returns the release artifacts that changed, or None on a failed build.
 fn build_workspace_projects(
     project_root: &Path,
     projects: &[(&str, String, bool)],
     args: &Args,
     style: Style,
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     if projects.len() < 2
         || projects
             .iter()
@@ -793,6 +844,10 @@ fn build_workspace_projects(
         Ok(d) => d.as_secs_f64(),
         Err(_err) => 0.0,
     };
+    let before: Vec<_> = projects
+        .iter()
+        .map(|(_, name, _)| release_artifact_observation(&get_binary_path(project_root, name)))
+        .collect();
     let toolchain = resolve_rust_toolchain_from(&current_toolchain_input());
     let manifest = project_root.join("Cargo.toml");
     let mut packages = Vec::new();
@@ -837,6 +892,9 @@ fn build_workspace_projects(
         .arg("--locked")
         .arg("--manifest-path")
         .arg(&manifest);
+    if args.quiet_app_check() {
+        command.arg("--quiet");
+    }
     for package in packages {
         command.arg("-p").arg(package);
     }
@@ -852,44 +910,55 @@ fn build_workspace_projects(
             projects.len(),
             style.reset
         );
-        return Ok(false);
+        return Ok(None);
     }
 
+    let mut changed = Vec::new();
     let mut any_updated = false;
     let mut newest_mtime = 0.0_f64;
-    for (_, binary_name, _) in projects {
+    for ((_, binary_name, _), previous) in projects.iter().zip(before) {
         let path = get_binary_path(project_root, binary_name);
         if !path.is_file() {
             println!(
                 "{}ERROR: TIMESTAMP VERIFICATION FAILED: Binary not found{}",
                 style.red, style.reset
             );
-            return Ok(false);
+            return Ok(None);
+        }
+        if release_artifact_observation(&path) != previous {
+            changed.push(binary_name.clone());
         }
         let mtime = get_mtime(&path);
         newest_mtime = newest_mtime.max(mtime);
         any_updated |= mtime >= (compile_start_time - 2.0);
     }
-    if !any_updated && !args.force {
+    if !any_updated && !args.force && !args.wants_app_build() {
         println!(
             "{}FAILURE: Cargo returned success but did not refresh an expected binary{}",
             style.red, style.reset
         );
-        return Ok(false);
+        return Ok(None);
     }
-    let datetime: chrono::DateTime<chrono::Local> = std::time::SystemTime::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_secs_f64(newest_mtime))
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-        .into();
-    println!(
-        "   {}\u{2713} batched outputs ready{}  {}{}{}",
-        style.green,
-        style.reset,
-        style.dim,
-        datetime.format("%Y-%m-%d %H:%M:%S"),
-        style.reset
-    );
-    Ok(true)
+    if !args.quiet_app_check() || !changed.is_empty() {
+        let datetime: chrono::DateTime<chrono::Local> = std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs_f64(newest_mtime))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            .into();
+        println!(
+            "   {}\u{2713} batched outputs ready{}  {}{}{}",
+            style.green,
+            style.reset,
+            style.dim,
+            datetime.format("%Y-%m-%d %H:%M:%S"),
+            style.reset
+        );
+    }
+    Ok(Some(changed))
+}
+
+fn release_artifact_observation(path: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 fn run_update_step(label: &str, cmd: &mut Command, style: &Style, required: bool) -> bool {
@@ -1170,7 +1239,102 @@ fn bundle_file_needs_sync(src: &Path, dest: &Path) -> bool {
     }
 }
 
-fn sync_foundation_dylib_artifact(project_root: &Path, style: &Style, force: bool) -> Result<bool> {
+fn app_bundle_changed_bins(
+    project_root: &Path,
+    resources: &Path,
+    compare_images: bool,
+) -> Vec<&'static str> {
+    let release = project_root.join("target/release");
+    APP_BUNDLE_RESOURCE_BINARIES
+        .iter()
+        .copied()
+        .filter(|bin| {
+            let source = release.join(bin);
+            let destination = resources.join(bin);
+            source.is_file()
+                && if compare_images {
+                    app_binary_needs_sync(&source, &destination)
+                } else {
+                    bundle_file_needs_sync(&source, &destination)
+                }
+        })
+        .collect()
+}
+
+fn app_artifacts_current(project_root: &Path) -> Result<bool> {
+    let app = project_root.join("Modern Format Boost.app");
+    let resources = app.join("Contents/Resources");
+    let dylib_name = if cfg!(target_os = "macos") {
+        "libfoundation.dylib"
+    } else if cfg!(target_os = "windows") {
+        "foundation.dll"
+    } else {
+        "libfoundation.so"
+    };
+    let dylib = project_root.join("target/release").join(dylib_name);
+    let shared = foundation::process_lock::get_mfb_root()?
+        .join("artifacts")
+        .join(dylib_name);
+    Ok(dylib.is_file()
+        && [
+            shared,
+            resources.join(dylib_name),
+            app.join("Contents/Frameworks").join(dylib_name),
+        ]
+        .iter()
+        .all(|path| !bundle_file_needs_sync(&dylib, path))
+        && NATIVE_APP_BUNDLE_RESOURCES.iter().all(|(source, name)| {
+            let source = project_root.join(source);
+            source.is_file() && !bundle_file_needs_sync(&source, &resources.join(name))
+        })
+        && app_bundle_changed_bins(project_root, &resources, true).is_empty())
+}
+
+fn app_binary_needs_sync(source: &Path, destination: &Path) -> bool {
+    if bundle_file_needs_sync(source, destination) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Signing changes bytes but preserves the Mach-O image UUID.
+        match (macho_image_ids(source), macho_image_ids(destination)) {
+            (Some(source), Some(destination)) => source != destination,
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macho_image_ids(path: &Path) -> Option<Vec<String>> {
+    let output = Command::new("/usr/bin/dwarfdump")
+        .arg("--uuid")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut identities = String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .map(|line| {
+            let parts = line.strip_prefix("UUID: ")?;
+            let (uuid, rest) = parts.split_once(" (")?;
+            let (architecture, _) = rest.split_once(") ")?;
+            Some(format!("{uuid} {architecture}"))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    identities.sort_unstable();
+    (!identities.is_empty()).then_some(identities)
+}
+
+fn sync_foundation_dylib_artifact(
+    project_root: &Path,
+    style: &Style,
+    force: bool,
+) -> Result<PathBuf> {
     let dylib_name = if cfg!(target_os = "macos") {
         "libfoundation.dylib"
     } else if cfg!(target_os = "windows") {
@@ -1237,62 +1401,77 @@ fn sync_foundation_dylib_artifact(project_root: &Path, style: &Style, force: boo
         );
     }
 
-    let app_bundle = project_root.join("Modern Format Boost.app");
-    if !app_bundle.is_dir() {
-        return Ok(false);
-    }
-
-    let app_res = app_bundle
-        .join("Contents")
-        .join("Resources")
-        .join(dylib_name);
-    let app_fw_dir = app_bundle.join("Contents").join("Frameworks");
-    fs::create_dir_all(&app_fw_dir)
-        .with_context(|| format!("create framework dir {}", app_fw_dir.display()))?;
-    let app_fw = app_fw_dir.join(dylib_name);
-    let mut app_changed = false;
-    for destination in [&app_res, &app_fw] {
-        if force || bundle_file_needs_sync(&target_dylib, destination) {
-            fs::copy(&target_dylib, destination).with_context(|| {
-                format!(
-                    "copy {} to {}",
-                    target_dylib.display(),
-                    destination.display()
-                )
-            })?;
-            app_changed = true;
-        }
-    }
-
-    if app_changed && cfg!(target_os = "macos") {
-        if !command_exists("codesign") {
-            anyhow::bail!("codesign not found; cannot sign foundation dylib");
-        }
-        for destination in [&app_res, &app_fw] {
-            let status = Command::new("codesign")
-                .arg("--force")
-                .arg("--sign")
-                .arg(app_bundle_codesign_identity()?)
-                .arg(destination)
-                .status()
-                .with_context(|| format!("codesign {}", destination.display()))?;
-            if !status.success() {
-                anyhow::bail!("codesign failed for {}", destination.display());
-            }
-        }
-    }
-
-    Ok(app_changed)
+    Ok(target_dylib)
 }
 
-fn sync_app_bundle(project_root: &Path, style: &Style, force: bool) -> Result<()> {
-    let foundation_changed = sync_foundation_dylib_artifact(project_root, style, force)?;
+fn sync_app_bundle(
+    project_root: &Path,
+    style: &Style,
+    force: bool,
+    native_build: bool,
+    source_baseline: Option<&[f64]>,
+    quiet: bool,
+) -> Result<()> {
+    if quiet && !native_build && app_artifacts_current(project_root)? {
+        return Ok(());
+    }
+    let _production_lease = foundation::production_lock::acquire_production_lease()
+        .context("cannot refresh app artifacts while a production task is active")?;
+    let native_bundle = if native_build {
+        if force || gui_needs_rebuild(project_root) {
+            println!(
+                "\n{}{} Building native macOS GUI...{}",
+                style.bold, style.cyan, style.reset
+            );
+            compile_swift_native_host(project_root, style)?;
+        }
+        Some(native_app_bundle_path(project_root))
+    } else {
+        None
+    };
+    let foundation = sync_foundation_dylib_artifact(project_root, style, force)?;
 
-    let app_res_dir = project_root
-        .join("Modern Format Boost.app")
-        .join("Contents")
-        .join("Resources");
+    let app_bundle = project_root.join("Modern Format Boost.app");
+    let source_bundle = native_bundle.as_deref().unwrap_or(&app_bundle);
+    let app_res_dir = source_bundle.join("Contents/Resources");
     if !app_res_dir.is_dir() {
+        anyhow::ensure!(!native_build, "built app bundle is missing its Resources");
+        return Ok(());
+    }
+    for directory in [source_bundle, &source_bundle.join("Contents"), &app_res_dir] {
+        anyhow::ensure!(
+            directory.symlink_metadata()?.is_dir(),
+            "App bundle directory must be real: {}",
+            directory.display()
+        );
+    }
+
+    let target_release = project_root.join("target/release");
+    let changed_bins =
+        app_bundle_changed_bins(project_root, &app_res_dir, source_baseline.is_some());
+    let dylib_name = foundation
+        .file_name()
+        .context("foundation dylib has no filename")?;
+    let foundation_paths =
+        ["Contents/Resources", "Contents/Frameworks"].map(|dir| Path::new(dir).join(dylib_name));
+    let foundation_changed = force
+        || foundation_paths
+            .iter()
+            .any(|path| bundle_file_needs_sync(&foundation, &source_bundle.join(path)));
+    let mut resources_changed = false;
+    for (source, name) in NATIVE_APP_BUNDLE_RESOURCES {
+        let source = project_root.join(source);
+        anyhow::ensure!(
+            source.is_file(),
+            "required App bundle resource is missing: {}",
+            source.display()
+        );
+        resources_changed |= bundle_file_needs_sync(&source, &app_res_dir.join(name));
+    }
+    if !native_build && changed_bins.is_empty() && !foundation_changed && !resources_changed {
+        if !quiet {
+            println!("{}App Bundle already current.{}", style.dim, style.reset);
+        }
         return Ok(());
     }
 
@@ -1300,24 +1479,65 @@ fn sync_app_bundle(project_root: &Path, style: &Style, force: bool) -> Result<()
         "\n{}Syncing binaries to App Bundle...{}",
         style.dim, style.reset
     );
-    let target_release = project_root.join("target").join("release");
+    let staging = tempfile::Builder::new()
+        .prefix("mfb-app-staging-")
+        .tempdir_in(project_root.join("target"))
+        .context("create private App bundle staging directory")?;
+    let staged = staging.path().join("Modern Format Boost.app");
+    let status = Command::new("ditto")
+        .arg(source_bundle)
+        .arg(&staged)
+        .status()?;
+    anyhow::ensure!(status.success(), "copy App bundle into staging failed");
 
-    let mut changed_bins = Vec::new();
-    for bin in APP_BUNDLE_RESOURCE_BINARIES {
-        let src = target_release.join(bin);
-        if src.is_file() {
-            let dest = app_res_dir.join(bin);
-            if bundle_file_needs_sync(&src, &dest) {
-                fs::copy(&src, &dest)
-                    .with_context(|| format!("sync {} to App bundle", src.display()))?;
-                changed_bins.push(*bin);
+    let staged_resources = staged.join("Contents/Resources");
+    for bin in &changed_bins {
+        let source = target_release.join(bin);
+        copy_bundle_file(&source, &staged_resources.join(bin))?;
+    }
+    if foundation_changed {
+        let frameworks = staged.join("Contents/Frameworks");
+        fs::create_dir_all(&frameworks)?;
+        anyhow::ensure!(
+            frameworks.symlink_metadata()?.is_dir(),
+            "App Frameworks must be a real directory"
+        );
+        for path in foundation_paths {
+            let destination = staged.join(path);
+            copy_bundle_file(&foundation, &destination)?;
+            if cfg!(target_os = "macos") {
+                let status = Command::new("codesign")
+                    .args(["--force", "--sign"])
+                    .arg(app_bundle_codesign_identity()?)
+                    .arg(&destination)
+                    .status()?;
+                anyhow::ensure!(
+                    status.success(),
+                    "codesign failed for {}",
+                    destination.display()
+                );
             }
         }
     }
-    let resources_changed = sync_native_app_bundle_resources(project_root, &app_res_dir)?;
-    if changed_bins.is_empty() && !foundation_changed && !resources_changed {
-        println!("{}App Bundle already current.{}", style.dim, style.reset);
-        return Ok(());
+    sync_native_app_bundle_resources(project_root, &staged_resources)?;
+    sign_app_bundle(project_root, &staged, style, &changed_bins)?;
+    verify_app_bundle_signature(&staged)?;
+    if let Some(source_baseline) = source_baseline {
+        require_current_app_bundle_targets(project_root, source_baseline)?;
+    }
+    ensure_app_bundle_idle(project_root, &app_bundle)?;
+
+    let backups = foundation::process_lock::get_mfb_root()?.join("backups");
+    if let Err(error) = publish_app_bundle(
+        &staged,
+        &app_bundle,
+        &backups,
+        style,
+        verify_app_bundle_signature,
+    ) {
+        let retained = staging.keep();
+        return Err(error)
+            .with_context(|| format!("App bundle staging retained at {}", retained.display()));
     }
 
     if foundation_changed {
@@ -1334,9 +1554,23 @@ fn sync_app_bundle(project_root: &Path, style: &Style, force: bool) -> Result<()
             style.reset
         );
     }
+    Ok(())
+}
 
-    sign_app_bundle(project_root, style, &changed_bins)?;
-
+fn copy_bundle_file(source: &Path, destination: &Path) -> Result<()> {
+    match destination.symlink_metadata() {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "App bundle file must be regular: {}",
+            destination.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {}", destination.display()));
+        }
+    }
+    fs::copy(source, destination)
+        .with_context(|| format!("sync {} to {}", source.display(), destination.display()))?;
     Ok(())
 }
 
@@ -1349,16 +1583,139 @@ fn sync_native_app_bundle_resources(project_root: &Path, resources_dir: &Path) -
             anyhow::bail!("required App bundle resource is missing: {}", src.display());
         }
         if bundle_file_needs_sync(&src, &dest) {
-            fs::copy(&src, &dest)
-                .with_context(|| format!("copy {} to App bundle", src.display()))?;
+            copy_bundle_file(&src, &dest)?;
             changed = true;
         }
     }
     Ok(changed)
 }
 
-fn sign_app_bundle(project_root: &Path, style: &Style, changed_bins: &[&str]) -> Result<()> {
-    let app_bundle = project_root.join("Modern Format Boost.app");
+fn ensure_app_bundle_idle(project_root: &Path, app_bundle: &Path) -> Result<()> {
+    let system = sysinfo::System::new_all().context("initialize running application inventory")?;
+    let app_bundle = app_bundle
+        .canonicalize()
+        .unwrap_or_else(|_| app_bundle.to_path_buf());
+    for process in system.processes().values() {
+        let name = process.name().to_string_lossy();
+        let command = process_cmd_joined_lower(process);
+        if process_path_is_under_project(process.exe(), &app_bundle)
+            || (matches!(name.as_ref(), "Modern Format Boost" | "mfb-photos-import")
+                && process_belongs_to_project(process, project_root, &command))
+        {
+            anyhow::bail!(
+                "close the project App and let its helpers exit before refreshing {}",
+                app_bundle.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_app_bundle_signature(bundle: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let status = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(bundle)
+            .status()
+            .with_context(|| format!("verify signature of {}", bundle.display()))?;
+        anyhow::ensure!(
+            status.success(),
+            "signature verification failed for {}",
+            bundle.display()
+        );
+    }
+    Ok(())
+}
+
+fn publish_app_bundle(
+    staged: &Path,
+    destination: &Path,
+    backups: &Path,
+    style: &Style,
+    verify_published: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    match destination.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(staged, destination)
+                .with_context(|| format!("publish signed App bundle {}", destination.display()))?;
+            if let Err(error) = verify_published(destination) {
+                fs::rename(destination, staged).with_context(|| {
+                    format!("withdraw App bundle after publication failure: {error:#}")
+                })?;
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error).context("inspect current App bundle"),
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "App destination is not a real directory: {}",
+                destination.display()
+            );
+            fs::create_dir_all(backups).context("create App backup directory")?;
+            let backup = tempfile::Builder::new()
+                .prefix("app-build-")
+                .tempdir_in(backups)
+                .context("allocate App backup directory")?;
+            let backup_bundle = backup.path().join("Modern Format Boost.app");
+            swap_app_bundles(staged, destination)
+                .context("exchange staged and current App bundles")?;
+            let finish = verify_published(destination).and_then(|()| {
+                fs::rename(staged, &backup_bundle).context("retain previous App bundle")
+            });
+            if let Err(error) = finish {
+                swap_app_bundles(staged, destination).with_context(|| {
+                    format!("restore previous App bundle after publication failure: {error:#}")
+                })?;
+                return Err(error);
+            }
+            let retained = backup.keep();
+            println!(
+                "{}Previous App bundle retained at {}.{}",
+                style.dim,
+                retained.join("Modern Format Boost.app").display(),
+                style.reset
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn swap_app_bundles(left: &Path, right: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let left = std::ffi::CString::new(left.as_os_str().as_bytes())?;
+    let right = std::ffi::CString::new(right.as_os_str().as_bytes())?;
+    // Both paths remain occupied, even if publication is interrupted mid-exchange.
+    let result = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            left.as_ptr(),
+            libc::AT_FDCWD,
+            right.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_app_bundles(_left: &Path, _right: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic replacement of an existing macOS App bundle requires macOS",
+    ))
+}
+
+fn sign_app_bundle(
+    project_root: &Path,
+    app_bundle: &Path,
+    style: &Style,
+    changed_bins: &[&str],
+) -> Result<()> {
     if !app_bundle.is_dir() {
         return Ok(());
     }
@@ -1394,7 +1751,7 @@ fn sign_app_bundle(project_root: &Path, style: &Style, changed_bins: &[&str]) ->
     if entitlements.is_file() {
         command.arg("--entitlements").arg(&entitlements);
     }
-    let status = command.arg(&app_bundle).status()?;
+    let status = command.arg(app_bundle).status()?;
 
     if !status.success() {
         anyhow::bail!("codesign failed for {}", app_bundle.display());
@@ -1525,6 +1882,115 @@ fn sync_bundle_branding(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn prepare_native_self_test_bundle(bundle: &Path, root: &Path) -> Result<PathBuf> {
+    let contents = root.join("MFB Native Self Test.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).context("create background self-test bundle")?;
+    let executable = contents.join("MacOS/Modern Format Boost");
+    fs::copy(
+        bundle.join("Contents/MacOS/Modern Format Boost"),
+        &executable,
+    )
+    .context("copy native host for background validation")?;
+    std::os::unix::fs::symlink(
+        fs::canonicalize(bundle.join("Contents/Resources"))?,
+        contents.join("Resources"),
+    )
+    .context("link real bundle resources for background validation")?;
+    let info = contents.join("Info.plist");
+    fs::copy(bundle.join("Contents/Info.plist"), &info)?;
+    // LaunchServices reads this before Swift can change activationPolicy. The production plist stays untouched.
+    for args in [
+        ["-replace", "LSBackgroundOnly", "-bool", "true"],
+        [
+            "-replace",
+            "CFBundleIdentifier",
+            "-string",
+            "com.modernformatboost.self-test",
+        ],
+    ] {
+        let status = Command::new("plutil").args(args).arg(&info).status()?;
+        anyhow::ensure!(
+            status.success(),
+            "configure background native self-test bundle"
+        );
+    }
+    Ok(executable)
+}
+
+fn run_native_host_self_test(bundle: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // Preserve the existing build-bundle worker lookup boundary without copying large Rust binaries.
+        let root = tempfile::Builder::new()
+            .prefix(".native-self-test-")
+            .tempdir_in(bundle.parent().context("native bundle has no parent")?)
+            .context("create isolated native validation directory")?;
+        let executable = prepare_native_self_test_bundle(bundle, root.path())?;
+        let qa_bundle = root.path().join("MFB Native Self Test.app");
+        let status = Command::new("codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&qa_bundle)
+            .status()
+            .context("sign background validation copy")?;
+        anyhow::ensure!(
+            status.success(),
+            "background validation copy signing failed"
+        );
+        let state = root.path().join("state");
+        fs::create_dir(&state)?;
+        let status = Command::new(executable)
+            .arg("--self-test")
+            .env("MFB_HOME_ROOT", &state)
+            .env("TMPDIR", &state)
+            .env("MFB_LOG_DIR", &state)
+            .env("MFB_LOG_DIRECTORY", &state)
+            .status()
+            .context("background native host --self-test")?;
+        anyhow::ensure!(status.success(), "Native host self-test failed");
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle;
+        anyhow::bail!("Native AppKit validation requires macOS")
+    }
+}
+
+const NATIVE_LOCALES: [&str; 3] = ["en", "zh-Hans", "ja"];
+
+fn compile_localized_catalogs(native_dir: &Path, resources_dir: &Path) -> Result<()> {
+    let mut english_keys = None;
+    for locale in NATIVE_LOCALES {
+        let source = native_dir.join("Locales").join(format!("{locale}.json"));
+        let bytes = fs::read(&source)
+            .with_context(|| format!("read localization catalog {}", source.display()))?;
+        let catalog: std::collections::BTreeMap<String, String> = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse localization catalog {}", source.display()))?;
+        let keys = catalog.into_keys().collect::<Vec<_>>();
+        if let Some(english_keys) = &english_keys {
+            anyhow::ensure!(
+                keys == *english_keys,
+                "{locale} localization keys differ from en"
+            );
+        } else {
+            anyhow::ensure!(!keys.is_empty(), "English localization catalog is empty");
+            english_keys = Some(keys);
+        }
+
+        let output = resources_dir.join(format!("{locale}.lproj/Localizable.strings"));
+        let status = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1", "-o"])
+            .arg(&output)
+            .arg("--")
+            .arg(&source)
+            .status()
+            .with_context(|| format!("compile localization catalog {}", source.display()))?;
+        anyhow::ensure!(status.success(), "plutil failed for {}", source.display());
+    }
+    Ok(())
+}
+
 /// Compile the Swift native host and assemble the macOS .app bundle at
 /// `target/release/bundle/macos/Modern Format Boost.app`.
 ///
@@ -1573,8 +2039,11 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
             "AppKit",
             "-framework",
             "CoreServices",
+            "-framework",
+            "UserNotifications",
         ])
         .arg(&swift_src)
+        .arg(native_dir.join("ApplicationSession.swift"))
         .arg(native_dir.join("ProcessingHistory.swift"))
         .arg(native_dir.join("ProcessingIgnored.swift"))
         .arg(native_dir.join("PreflightInspector.swift"))
@@ -1652,6 +2121,7 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         );
     }
 
+    compile_localized_catalogs(&native_dir, &resources_dir)?;
     sync_native_app_bundle_resources(project_root, &resources_dir)?;
 
     // Validate plists
@@ -1667,7 +2137,7 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
             }
         }
     }
-    for locale in ["en", "zh-Hans", "ja"] {
+    for locale in NATIVE_LOCALES {
         for resource in ["Localizable.strings", "InfoPlist.strings"] {
             let strings = resources_dir.join(format!("{locale}.lproj/{resource}"));
             let status = Command::new("plutil")
@@ -1681,18 +2151,12 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         }
     }
 
-    // Run native host self-test before signing
+    // Run the real native host under a separate background identity before production signing.
     println!(
-        "{}  Running native host self-test...{}",
+        "{}  Running background native host self-test...{}",
         style.cyan, style.reset
     );
-    let test_status = Command::new(&host_binary)
-        .arg("--self-test")
-        .status()
-        .context("native host --self-test")?;
-    if !test_status.success() {
-        anyhow::bail!("Native host self-test failed");
-    }
+    run_native_host_self_test(&bundle)?;
     fs::write(resources_dir.join("native-build-complete.txt"), b"1\n")
         .context("record successful native bundle assembly and self-test")?;
 
@@ -1700,47 +2164,6 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         "{}  Swift native host compiled and assembled.{}",
         style.green, style.reset
     );
-    Ok(())
-}
-
-fn build_and_sync_gui(project_root: &Path, style: &Style) -> Result<()> {
-    println!(
-        "\n{}{} Building native macOS GUI...{}",
-        style.bold, style.cyan, style.reset
-    );
-    compile_swift_native_host(project_root, style)?;
-
-    println!("{}Syncing App bundle...{}", style.dim, style.reset);
-    let src_bundle = native_app_bundle_path(project_root);
-    let dest_bundle = project_root.join("Modern Format Boost.app");
-
-    if src_bundle.exists() {
-        if dest_bundle.exists() {
-            fs::remove_dir_all(&dest_bundle)
-                .with_context(|| format!("remove stale app bundle {}", dest_bundle.display()))?;
-        }
-
-        let cp_status = Command::new("cp")
-            .arg("-R")
-            .arg(&src_bundle)
-            .arg(&dest_bundle)
-            .status()?;
-
-        if cp_status.success() {
-            println!(
-                "{}App bundle replaced successfully.{}",
-                style.green, style.reset
-            );
-        } else {
-            anyhow::bail!("Failed to copy App bundle");
-        }
-    } else {
-        anyhow::bail!("Built app bundle not found at {:?}", src_bundle);
-    }
-
-    // Step 3: Sync Rust binaries and sign the final bundle
-    sync_app_bundle(project_root, style, false)?;
-
     Ok(())
 }
 
@@ -1772,6 +2195,143 @@ fn bin_name_to_crate_dir(name: &str) -> Result<&'static str> {
              merge_xmp, icloud_import, drag_and_drop_processor, ...)"
         ),
     }
+}
+
+fn include_app_bundle_targets(targets: &mut Vec<(&str, String, bool)>) -> Result<()> {
+    for &binary in APP_BUNDLE_RESOURCE_BINARIES {
+        if !targets.iter().any(|(_, name, _)| name == binary) {
+            targets.push((bin_name_to_crate_dir(binary)?, binary.to_owned(), false));
+        }
+    }
+    Ok(())
+}
+
+fn app_bundle_source_baseline(project_root: &Path) -> Result<Vec<f64>> {
+    APP_BUNDLE_RESOURCE_BINARIES
+        .iter()
+        .map(|binary| {
+            let project = bin_name_to_crate_dir(binary)?;
+            Ok(get_newest_binary_source_mtime(
+                project_root,
+                project,
+                binary,
+            ))
+        })
+        .collect()
+}
+
+// Cargo's top-level .d is a single Make rule for this exact output. Cargo
+// escapes spaces in prerequisites. An unexpected rule format yields no proof.
+fn cargo_rule_paths(rule: &str, artifact: &Path) -> Option<Vec<PathBuf>> {
+    let target = artifact.to_str()?;
+    let rule = rule
+        .strip_suffix('\n')
+        .unwrap_or(rule)
+        .trim_end_matches('\r');
+    if rule.contains(['\r', '\n']) {
+        return None;
+    }
+    let rhs = rule
+        .strip_prefix(&format!("{target}: "))
+        .or_else(|| rule.strip_prefix(&format!("{}: ", target.replace(' ', "\\ "))))?;
+    let mut paths = Vec::new();
+    let mut word = String::new();
+    let mut chars = rhs.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                chars.next();
+                word.push(' ');
+            }
+            ' ' | '\t' if !word.is_empty() => paths.push(PathBuf::from(std::mem::take(&mut word))),
+            ' ' | '\t' => {}
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        paths.push(PathBuf::from(word));
+    }
+    Some(paths)
+}
+
+// The broad scan includes other executables in path dependencies. For GUI
+// publication Cargo has just checked every bundled target. Its freshly emitted
+// .d can identify the actual inputs without waiving any source or manifest check.
+fn cargo_inputs_current(root: &Path, project: &str, binary: &str) -> Option<bool> {
+    let root = root.canonicalize().ok()?;
+    let artifact = get_binary_path(&root, binary);
+    let binary_meta = artifact.symlink_metadata().ok()?;
+    let built = binary_meta.modified().ok()?;
+    let depfile = artifact.with_extension("d");
+    let dep_meta = depfile.symlink_metadata().ok()?;
+    if !binary_meta.is_file() || !dep_meta.is_file() || dep_meta.modified().ok()? < built {
+        return None;
+    }
+    let rule = fs::read_to_string(depfile).ok()?;
+    let mut paths = cargo_rule_paths(&rule, &artifact)?;
+    let entry = if project == "crates/dev" {
+        root.join(project)
+            .join("src/bin")
+            .join(format!("{binary}.rs"))
+    } else {
+        root.join(project).join("src/main.rs")
+    };
+    if !paths.contains(&entry) {
+        return None;
+    }
+    // Cargo omits manifests and configuration files from exported dep-info.
+    paths.extend([root.join("Cargo.toml"), root.join("Cargo.lock")]);
+    for dir in std::iter::once(project)
+        .chain(direct_workspace_dependencies(project).iter().copied())
+        .chain(std::iter::once("vendor/jxl-jbr"))
+    {
+        paths.push(root.join(dir).join("Cargo.toml"));
+        let script = root.join(dir).join("build.rs");
+        if script.try_exists().ok()? {
+            paths.push(script);
+        }
+    }
+    for config in [RUST_TOOLCHAIN_FILE, ".cargo/config.toml", ".cargo/config"] {
+        let config = root.join(config);
+        if config.try_exists().ok()? {
+            paths.push(config);
+        }
+    }
+    for input in paths {
+        // Never accept a different checkout's same-name target or a missing
+        // prerequisite; only make a narrower claim for files in this workspace.
+        if !input.is_absolute() {
+            return None;
+        }
+        let input = input.canonicalize().ok()?;
+        if !input.starts_with(&root) {
+            return None;
+        }
+        let meta = fs::metadata(input).ok()?;
+        if !meta.is_file() || meta.modified().ok()? > built {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn require_current_app_bundle_targets(project_root: &Path, baseline: &[f64]) -> Result<()> {
+    let current = app_bundle_source_baseline(project_root)?;
+    anyhow::ensure!(
+        current == baseline,
+        "App sources changed during this build; run Smart Build again"
+    );
+    for (&binary, source_mtime) in APP_BUNDLE_RESOURCE_BINARIES.iter().zip(current) {
+        let artifact = get_binary_path(project_root, binary);
+        anyhow::ensure!(
+            artifact.is_file()
+                && (get_mtime(&artifact) >= source_mtime
+                    || cargo_inputs_current(project_root, bin_name_to_crate_dir(binary)?, binary)
+                        == Some(true)),
+            "App publication requires a current {binary} binary; run Smart Build again"
+        );
+    }
+    Ok(())
 }
 
 fn process_cmd_joined_lower(process: &sysinfo::Process) -> String {
@@ -1848,7 +2408,7 @@ fn terminate_running_instances(style: &Style, project_root: &Path) -> Result<()>
         style.reset
     );
 
-    let mut s = sysinfo::System::new_all();
+    let mut s = sysinfo::System::new_all().context("initialize running application inventory")?;
     s.refresh_all();
     let project_root = project_root
         .canonicalize()
@@ -1940,15 +2500,13 @@ fn main() -> Result<()> {
             "{}{}[sync mode]{} Syncing binaries to app bundle (no build).",
             style.cyan, style.bold, style.reset
         );
-        sync_app_bundle(&project_root, &style, args.force)?;
+        sync_app_bundle(&project_root, &style, args.force, false, None, false)?;
         return Ok(());
     }
 
     let mut targets_to_build: Vec<(&str, String, bool)> = Vec::new();
     if args.all {
-        // Check every app-bundled tool, but still compile only binaries whose own
-        // sources are newer. This makes --all complete without turning it into a
-        // forced workspace rebuild.
+        // Select every bundled tool. For App publication Cargo checks the whole selection incrementally.
         for binary_name in APP_BUNDLE_RESOURCE_BINARIES {
             let crate_dir = bin_name_to_crate_dir(binary_name)?;
             targets_to_build.push((crate_dir, (*binary_name).to_string(), false));
@@ -1978,36 +2536,46 @@ fn main() -> Result<()> {
         targets_to_build.push(("crates/dev", "drag_and_drop_processor".to_string(), false));
     }
 
+    let wants_gui = args.wants_app_build();
+    if wants_gui {
+        include_app_bundle_targets(&mut targets_to_build)?;
+    }
+
     if quiet_can_skip(&args, &project_root, &targets_to_build) {
         return Ok(());
     }
+    let app_sources = wants_gui
+        .then(|| app_bundle_source_baseline(&project_root))
+        .transpose()?;
 
-    // Print header
-    println!();
-    println!(
-        "{}{}{} Smart Build System v{} (Rust Edition){}",
-        style.cyan,
-        style.bold,
-        pick_symbol("📦", "[BUILD]"),
-        env!("CARGO_PKG_VERSION"),
-        style.reset
-    );
-    println!(
-        "{}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{}",
-        style.dim, style.reset
-    );
-    println!(
-        "{}Building:{} {}{}{}\n",
-        style.cyan,
-        style.reset,
-        style.bold,
-        targets_to_build
-            .iter()
-            .map(|(_, binary_name, _)| binary_name.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        style.reset
-    );
+    let quiet_app_check = args.quiet_app_check();
+    if !quiet_app_check {
+        println!();
+        println!(
+            "{}{}{} Smart Build System v{} (Rust Edition){}",
+            style.cyan,
+            style.bold,
+            pick_symbol("📦", "[BUILD]"),
+            env!("CARGO_PKG_VERSION"),
+            style.reset
+        );
+        println!(
+            "{}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{}",
+            style.dim, style.reset
+        );
+        println!(
+            "{}Building:{} {}{}{}\n",
+            style.cyan,
+            style.reset,
+            style.bold,
+            targets_to_build
+                .iter()
+                .map(|(_, binary_name, _)| binary_name.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            style.reset
+        );
+    }
 
     if args.clean {
         println!("{}Cleaning build artifacts...{}", style.yellow, style.reset);
@@ -2035,7 +2603,7 @@ fn main() -> Result<()> {
     let mut pending_projects = Vec::new();
     for (project_dir, binary_name, build_all_bins) in &targets_to_build {
         let (action, reason) =
-            decide_build_action(&project_root, project_dir, binary_name, args.force);
+            selected_build_action(&project_root, project_dir, binary_name, &args);
 
         if action == "skip" {
             println!(
@@ -2044,10 +2612,17 @@ fn main() -> Result<()> {
             );
             skipped += 1;
         } else {
-            println!(
-                "[BUILD] {}{}{} {}({}){}",
-                style.bold, binary_name, style.reset, style.dim, reason, style.reset
-            );
+            if !quiet_app_check {
+                let label = if action == "check" {
+                    "[CHECK]"
+                } else {
+                    "[BUILD]"
+                };
+                println!(
+                    "{label} {}{}{} {}({}){}",
+                    style.bold, binary_name, style.reset, style.dim, reason, style.reset
+                );
+            }
             pending_projects.push((*project_dir, binary_name.clone(), *build_all_bins));
         }
     }
@@ -2057,14 +2632,26 @@ fn main() -> Result<()> {
             .iter()
             .all(|(_, _, build_all_bins)| !build_all_bins)
     {
-        if build_workspace_projects(&project_root, &pending_projects, &args, style)? {
+        if let Some(changed) =
+            build_workspace_projects(&project_root, &pending_projects, &args, style)?
+        {
             for (_, binary_name, _) in &pending_projects {
-                println!(
-                    "[OK] {}{}{} - compiled",
-                    style.bold, binary_name, style.reset
-                );
+                if !wants_gui || changed.contains(binary_name) {
+                    println!(
+                        "[OK] {}{}{} - compiled",
+                        style.bold, binary_name, style.reset
+                    );
+                    rebuilt += 1;
+                } else {
+                    if !quiet_app_check {
+                        println!(
+                            "[OK] {}{}{} (Cargo up-to-date)",
+                            style.bold, binary_name, style.reset
+                        );
+                    }
+                    skipped += 1;
+                }
             }
-            rebuilt += pending_projects.len();
         } else {
             failed += pending_projects.len();
         }
@@ -2089,10 +2676,12 @@ fn main() -> Result<()> {
         }
     }
 
-    println!(
-        "\n{}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{}",
-        style.dim, style.reset
-    );
+    if !quiet_app_check || failed > 0 || rebuilt > 0 {
+        println!(
+            "\n{}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{}",
+            style.dim, style.reset
+        );
+    }
 
     if failed > 0 {
         println!(
@@ -2105,20 +2694,30 @@ fn main() -> Result<()> {
     // Build the GUI only when its own native inputs changed. Running it after
     // native compilation ensures the generated app receives the current bundled
     // binaries during the following sync step.
-    if (args.gui || args.all) && !args.rust_only {
-        if args.force || gui_needs_rebuild(&project_root) {
-            build_and_sync_gui(&project_root, &style)?;
-        } else {
-            println!("[OK] GUI bundle up-to-date (skipped)");
-        }
+    if let Some(source_baseline) = app_sources.as_deref() {
+        require_current_app_bundle_targets(&project_root, source_baseline)?;
+    }
+    let publish_gui = wants_gui
+        && (args.force || gui_needs_rebuild(&project_root) || gui_needs_publication(&project_root));
+    if publish_gui {
+        sync_app_bundle(
+            &project_root,
+            &style,
+            args.force,
+            true,
+            app_sources.as_deref(),
+            false,
+        )?;
+    } else if wants_gui && !quiet_app_check {
+        println!("[OK] native GUI host up-to-date");
     }
 
-    if rebuilt == 0 {
+    if rebuilt == 0 && !quiet_app_check {
         println!(
             "{}OK: All binaries up-to-date (skipped {}){}",
             style.green, skipped, style.reset
         );
-    } else {
+    } else if rebuilt > 0 {
         println!(
             "{}OK: Built {}, skipped {}{}",
             style.green, rebuilt, skipped, style.reset
@@ -2151,7 +2750,16 @@ fn main() -> Result<()> {
         }
     }
 
-    sync_app_bundle(&project_root, &style, args.force)?;
+    if !publish_gui {
+        sync_app_bundle(
+            &project_root,
+            &style,
+            args.force,
+            false,
+            app_sources.as_deref(),
+            args.quiet_app_check(),
+        )?;
+    }
 
     Ok(())
 }
@@ -2160,6 +2768,38 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_catalogs_compile_to_strings_and_reject_missing_keys() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("Locales"))?;
+        for locale in NATIVE_LOCALES {
+            fs::create_dir(root.join(format!("{locale}.lproj")))?;
+            fs::write(
+                root.join(format!("Locales/{locale}.json")),
+                serde_json::to_vec(&serde_json::json!({"status": format!("{locale} 中文 %@")}))?,
+            )?;
+        }
+        compile_localized_catalogs(root, root)?;
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "--"])
+            .arg(root.join("zh-Hans.lproj/Localizable.strings"))
+            .output()?;
+        assert!(output.status.success());
+        let catalog: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(catalog["status"], "zh-Hans 中文 %@");
+
+        fs::write(root.join("Locales/zh-Hans.json"), r#"{"unknown": "value"}"#)?;
+        let error = compile_localized_catalogs(root, root).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("zh-Hans localization keys differ")
+        );
+        Ok(())
+    }
+
     #[test]
     fn sync_rejects_native_build_requests() {
         assert!(Args::try_parse_from(["smart_build", "--sync"]).is_ok());
@@ -2167,6 +2807,148 @@ mod tests {
             let error = Args::try_parse_from(["smart_build", "--sync", flag]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
+    }
+
+    #[test]
+    fn gui_build_refreshes_every_bundled_tool_before_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let release = root.join("target/release");
+        fs::create_dir_all(&release)?;
+        let mut targets = vec![("crates/dev", "verify".to_owned(), false)];
+        include_app_bundle_targets(&mut targets)?;
+        assert_eq!(targets.len(), APP_BUNDLE_RESOURCE_BINARIES.len());
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|(_, name, _)| name == "verify")
+                .count(),
+            1
+        );
+
+        let set_mtime = |path: &Path, seconds| {
+            fs::OpenOptions::new().write(true).open(path)?.set_times(
+                fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+        };
+        for (_, name, _) in &targets {
+            let binary = release.join(name);
+            fs::write(&binary, b"synthetic binary")?;
+            set_mtime(&binary, 1_600_000_100)?;
+        }
+        let source = root.join("crates/foundation/src/lib.rs");
+        fs::create_dir_all(source.parent().context("fixture source parent")?)?;
+        fs::write(&source, b"// shared state changed")?;
+        set_mtime(&source, 1_600_000_000)?;
+        let img = root.join("crates/img");
+        fs::create_dir_all(img.join("tests"))?;
+        fs::write(img.join("Cargo.toml"), b"")?;
+        set_mtime(&img.join("Cargo.toml"), 1_600_000_000)?;
+        let baseline = app_bundle_source_baseline(root)?;
+        let test = img.join("tests/production_matrix.rs");
+        fs::write(&test, b"// newer integration test")?;
+        set_mtime(&test, 1_600_000_200)?;
+        require_current_app_bundle_targets(root, &baseline)?;
+
+        let cache_cleaner = release.join("cache_cleaner");
+        set_mtime(&cache_cleaner, 1_599_999_999)?;
+        let error = require_current_app_bundle_targets(root, &baseline).unwrap_err();
+        assert!(error.to_string().contains("cache_cleaner binary"));
+        set_mtime(&cache_cleaner, 1_600_000_100)?;
+        require_current_app_bundle_targets(root, &baseline)?;
+
+        fs::remove_file(release.join("merge_xmp"))?;
+        let error = require_current_app_bundle_targets(root, &baseline).unwrap_err();
+        assert!(error.to_string().contains("merge_xmp binary"));
+
+        fs::write(release.join("merge_xmp"), b"replacement binary")?;
+        set_mtime(&source, 1_600_000_001)?;
+        let error = require_current_app_bundle_targets(root, &baseline).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sources changed during this build")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn app_dep_info_distinguishes_sibling_binary_from_actual_release_inputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("synthetic workspace");
+        let write = |rel: &str, contents: &str, age: u64| -> Result<PathBuf> {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().context("fixture directory")?)?;
+            fs::write(&path, contents)?;
+            fs::File::options().write(true).open(&path)?.set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            )?;
+            Ok(path)
+        };
+        for manifest in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/dev/Cargo.toml",
+            "crates/foundation/Cargo.toml",
+            "crates/img/Cargo.toml",
+            "crates/vid/Cargo.toml",
+            "vendor/jxl-jbr/Cargo.toml",
+        ] {
+            write(manifest, "", 100)?;
+        }
+        let entry = write("crates/dev/src/bin/cache_cleaner.rs", "fn main() {}", 100)?;
+        let shared = write("crates/img/src/shared file.rs", "", 100)?;
+        write("crates/img/src/fast_img_result.rs", "", 300)?;
+        let artifact = write("target/release/cache_cleaner", "binary", 200)?;
+        let dep = "target/release/cache_cleaner.d";
+        let escape = |path: &Path| path.display().to_string().replace(' ', "\\ ");
+        let rule = format!(
+            "{}: {} {}\n",
+            escape(&artifact),
+            escape(&entry),
+            escape(&shared)
+        );
+        let current = || cargo_inputs_current(&root, "crates/dev", "cache_cleaner") == Some(true);
+        assert!(!current(), "missing dep-info");
+        write(dep, &rule, 199)?;
+        assert!(!current(), "old dep-info");
+        write(dep, &rule, 400)?;
+        assert!(
+            get_newest_binary_source_mtime(&root, "crates/dev", "cache_cleaner")
+                > get_mtime(&artifact)
+        );
+        assert!(
+            current(),
+            "the newer source belongs only to a sibling binary"
+        );
+        write("Cargo.lock", "", 301)?;
+        assert!(!current(), "lockfile newer than executable");
+        write("Cargo.lock", "", 100)?;
+        write("crates/img/src/shared file.rs", "", 302)?;
+        assert!(!current(), "true compiled input is newer");
+        fs::remove_file(&shared)?;
+        assert!(!current(), "a prerequisite disappeared");
+        write("crates/img/src/shared file.rs", "", 100)?;
+        write(
+            dep,
+            &rule.replace(
+                &escape(&artifact),
+                "/another/workspace/target/release/cache_cleaner",
+            ),
+            400,
+        )?;
+        assert!(
+            !current(),
+            "dep-info for another checkout with the same binary name"
+        );
+        write(
+            dep,
+            &format!("{}: {}\n", escape(&artifact), escape(&shared)),
+            400,
+        )?;
+        assert!(!current(), "missing the target's own source");
+        Ok(())
     }
 
     #[test]
@@ -2188,8 +2970,30 @@ mod tests {
         fs::create_dir_all(contents.join("Resources"))?;
         fs::write(contents.join("Resources/native-build-complete.txt"), b"1\n")?;
         assert!(!gui_needs_rebuild(root));
-        assert!(quiet_can_skip(&quiet_gui, root, &targets));
-        assert!(quiet_can_skip(&quiet_all, root, &targets));
+        assert!(!quiet_can_skip(&quiet_gui, root, &targets));
+        assert!(!quiet_can_skip(&quiet_all, root, &targets));
+        let published = root.join("Modern Format Boost.app/Contents");
+        for file in [
+            "MacOS/Modern Format Boost",
+            "Resources/native-build-complete.txt",
+        ] {
+            let destination = published.join(file);
+            fs::create_dir_all(destination.parent().unwrap())?;
+            fs::copy(contents.join(file), destination)?;
+        }
+        assert!(!quiet_can_skip(&quiet_gui, root, &targets));
+        fs::copy(
+            root.join("target/release/img"),
+            published.join("Resources/img"),
+        )?;
+        assert!(!quiet_can_skip(&quiet_gui, root, &targets));
+        assert!(!quiet_can_skip(&quiet_all, root, &targets));
+        for args in [&quiet_gui, &quiet_all] {
+            assert_eq!(
+                selected_build_action(root, "crates/img", "img", args),
+                ("check", "cargo-fingerprint")
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
         let input = native_gui_dir(root).join("main.swift");
         fs::create_dir_all(input.parent().unwrap())?;
@@ -2199,6 +3003,116 @@ mod tests {
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
         let rust_only = Args::try_parse_from(["smart_build", "--quiet", "--all", "--rust-only"])?;
         assert!(quiet_can_skip(&rust_only, root, &targets));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_native_assembly_can_retry_publication_without_rebuild() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let assembled = native_app_bundle_path(root.path()).join("Contents");
+        let published = root.path().join("Modern Format Boost.app/Contents");
+        for dir in [&assembled, &published] {
+            fs::create_dir_all(dir.join("MacOS"))?;
+            fs::create_dir_all(dir.join("Resources"))?;
+            fs::write(dir.join("MacOS/Modern Format Boost"), b"host")?;
+        }
+        let marker = "Resources/native-build-complete.txt";
+        fs::write(assembled.join(marker), b"1\n")?;
+        assert!(!gui_needs_rebuild(root.path()));
+        assert!(gui_needs_publication(root.path()));
+        fs::copy(assembled.join(marker), published.join(marker))?;
+        assert!(!gui_needs_publication(root.path()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_binary_changes_publish_with_an_unchanged_native_host() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = root.path();
+        let assembled = native_app_bundle_path(project).join("Contents");
+        let published = project.join("Modern Format Boost.app/Contents");
+        for directory in [&assembled, &published] {
+            fs::create_dir_all(directory.join("MacOS"))?;
+            fs::create_dir_all(directory.join("Resources"))?;
+            fs::write(
+                directory.join("MacOS/Modern Format Boost"),
+                b"same native host",
+            )?;
+        }
+        let marker = "Resources/native-build-complete.txt";
+        fs::write(assembled.join(marker), b"1\n")?;
+        fs::copy(assembled.join(marker), published.join(marker))?;
+        let release = project.join("target/release/img");
+        let resources = published.join("Resources");
+        let bundled = resources.join("img");
+        fs::copy("/usr/bin/true", &release)?;
+        fs::copy("/usr/bin/false", &bundled)?;
+        assert!(!gui_needs_rebuild(project));
+        assert!(!gui_needs_publication(project));
+        assert!(!bundle_file_needs_sync(&release, &bundled));
+        assert_eq!(app_bundle_changed_bins(project, &resources, true), ["img"]);
+        fs::copy(&release, &bundled)?;
+        assert!(app_bundle_changed_bins(project, &resources, true).is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_publication_rolls_back_on_failed_verification_and_retains_previous_on_success()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let staged = root.path().join("staged.app");
+        let live = root.path().join("live.app");
+        let backups = root.path().join("backups");
+        for (path, content) in [(&staged, "new"), (&live, "old")] {
+            fs::create_dir(path)?;
+            fs::write(path.join("fixture"), content)?;
+        }
+
+        let style = Style::current();
+        let failed = publish_app_bundle(&staged, &live, &backups, &style, |bundle| {
+            assert_eq!(fs::read_to_string(bundle.join("fixture"))?, "new");
+            anyhow::bail!("synthetic signature rejection")
+        });
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic signature rejection")
+        );
+        assert_eq!(fs::read_to_string(live.join("fixture"))?, "old");
+        assert_eq!(fs::read_to_string(staged.join("fixture"))?, "new");
+        assert!(fs::read_dir(&backups)?.next().is_none());
+
+        publish_app_bundle(&staged, &live, &backups, &style, |_| Ok(()))?;
+        assert_eq!(fs::read_to_string(live.join("fixture"))?, "new");
+        assert!(!staged.exists());
+        let mut backups = fs::read_dir(backups)?;
+        let backup = backups
+            .next()
+            .context("previous App backup missing")??
+            .path();
+        assert_eq!(
+            fs::read_to_string(backup.join("Modern Format Boost.app/fixture"))?,
+            "old"
+        );
+        assert!(backups.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_bundle_sync_does_not_follow_destination_symlinks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("new");
+        let original = root.path().join("outside");
+        let destination = root.path().join("destination");
+        fs::write(&source, b"new")?;
+        fs::write(&original, b"preserve")?;
+        std::os::unix::fs::symlink(&original, &destination)?;
+        assert!(copy_bundle_file(&source, &destination).is_err());
+        assert_eq!(fs::read(&original)?, b"preserve");
         Ok(())
     }
 
@@ -2366,6 +3280,48 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn native_validation_uses_private_background_identity_and_shared_resources() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("production.app");
+        let contents = source.join("Contents");
+        fs::create_dir_all(contents.join("MacOS"))?;
+        fs::create_dir(contents.join("Resources"))?;
+        fs::write(
+            contents.join("MacOS/Modern Format Boost"),
+            b"native host fixture",
+        )?;
+        fs::write(contents.join("Resources/img"), b"shared worker fixture")?;
+        let production_info = include_bytes!("../../../gui/src-macos/Info.plist");
+        fs::write(contents.join("Info.plist"), production_info)?;
+        let executable = prepare_native_self_test_bundle(&source, &temp.path().join("qa"))?;
+        let qa_contents = executable.parent().unwrap().parent().unwrap();
+        assert_eq!(fs::read(&executable)?, b"native host fixture");
+        assert_eq!(
+            fs::canonicalize(qa_contents.join("Resources"))?,
+            fs::canonicalize(contents.join("Resources"))?
+        );
+        assert!(fs::symlink_metadata(qa_contents.join("Resources"))?.is_symlink());
+        let output = Command::new("plutil")
+            .args(["-convert", "json", "-o", "-"])
+            .arg(qa_contents.join("Info.plist"))
+            .output()?;
+        assert!(output.status.success());
+        let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(info["LSBackgroundOnly"], true);
+        assert_eq!(
+            info["CFBundleIdentifier"],
+            "com.modernformatboost.self-test"
+        );
+        assert_eq!(fs::read(contents.join("Info.plist"))?, production_info);
+        assert_eq!(
+            fs::read(contents.join("Resources/img"))?,
+            b"shared worker fixture"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn stamp_bundle_version_updates_main_and_helper_templates() -> Result<()> {
         let temp = tempfile::tempdir()?;
         for (name, template) in [
@@ -2498,6 +3454,7 @@ mod tests {
         fs::create_dir_all(root.join("docs"))?;
         fs::create_dir_all(root.join("Resources"))?;
         fs::write(root.join("docs/LICENSES.json"), r#"{"licenses":[]}"#)?;
+        fs::write(root.join("docs/THIRD_PARTY_NOTICES.txt"), "Native notices")?;
         fs::write(root.join("LICENSE"), "Project license")?;
 
         assert!(sync_native_app_bundle_resources(
@@ -2511,6 +3468,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("Resources/LICENSE"))?,
             "Project license"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Resources/THIRD_PARTY_NOTICES.txt"))?,
+            "Native notices"
         );
         Ok(())
     }

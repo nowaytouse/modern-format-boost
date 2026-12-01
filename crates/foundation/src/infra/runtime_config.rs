@@ -1,5 +1,6 @@
 //! Layered runtime preferences. Optional quality DB access is separate from
 //! mandatory Photos custody verification.
+use super::constants::AVIF_MEME_MIN_QUALITY;
 use super::unified_error::BatchErrorMode;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
@@ -101,6 +102,8 @@ impl PerformanceArgs {
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionPolicy {
     pub error_mode: BatchErrorMode,
+    /// Pin and verify the external IMG tool runtime for the task.
+    pub external_tool_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -143,14 +146,18 @@ pub struct ImgPolicy {
     pub allow_size_tolerance: bool,
     /// Standard IMG only: inclusive pure-media byte allowance; metadata is excluded.
     pub size_tolerance_bytes: u64,
-    /// Fixed AVIF quality used by Fast IMG AVIF; progressive AVIF requires at least Q10.
+    /// Decode the retired AVIF quality setting from older configurations.
+    #[serde(skip_serializing_if = "legacy_avif_quality_is_default")]
     pub avif_quality: u8,
     /// Final AVIF encoder speed used by Fast IMG AVIF delivery.
     pub avif_speed: u8,
+    /// Fast AVIF's private removable-metadata contract, independent of JXL preservation.
+    pub avif_metadata_policy: AvifMetadataPolicy,
+    /// Upper effort considered by adaptive JPEG reconstruction search.
     pub jpeg_effort: u8,
-    /// Override distance only where the private media policy permits lossy encoding.
+    /// Maximum distance where the media policy permits a lossy JXL encode.
     pub jxl_distance: Option<f32>,
-    /// None retains the normal/ultimate or PNG effort selected by the media policy.
+    /// Upper effort considered by direct JXL search. None uses the source policy.
     pub jxl_effort: Option<u8>,
     /// Compare verified encodes at fixed quality before distance exploration.
     pub jxl_effort_search: EffortSearch,
@@ -160,51 +167,96 @@ pub struct ImgPolicy {
     pub fallback_policy: FallbackPolicy,
 }
 
-/// Parse a final direct pixel JXL effort.
+/// Supported metadata intent for the private Fast AVIF processing route.
 ///
-/// # Errors
-/// Rejects values outside the encoder range (1 through 11).
-pub fn parse_direct_jxl_effort(value: &str) -> std::result::Result<u8, String> {
-    let effort = value.parse::<u8>().map_err(|error| error.to_string())?;
-    if (1..=11).contains(&effort) {
-        Ok(effort)
-    } else {
-        Err("direct JXL effort must be 1..11".into())
+/// This route is deliberately not an archival-preservation mode. Unsupported
+/// policies must be rejected instead of changing encoder flags independently
+/// of final verification and checkpoint identity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum AvifMetadataPolicy {
+    /// Remove removable embedded metadata and require the output clear-policy audit.
+    #[default]
+    Clear,
+}
+
+impl AvifMetadataPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+        }
+    }
+
+    #[must_use]
+    pub const fn output_policy(self) -> crate::metadata::MetadataOutputPolicy {
+        match self {
+            Self::Clear => crate::metadata::MetadataOutputPolicy::Clear,
+        }
+    }
+
+    /// Version of the Meme Mode output contract required by reusable AVIF outputs.
+    #[must_use]
+    pub const fn version(self) -> u32 {
+        match self {
+            Self::Clear => 4,
+        }
     }
 }
 
-/// Parse a finite JXL distance within the encoder range.
+/// Parse a direct pixel JXL search ceiling.
 ///
 /// # Errors
-/// Rejects non-finite values and distances outside 0 through 25.
+/// Rejects ceilings outside E2–E10. E11 is only supported by JPEG transcode.
+pub fn parse_direct_jxl_effort(value: &str) -> std::result::Result<u8, String> {
+    let effort = value.parse::<u8>().map_err(|error| error.to_string())?;
+    if (2..=10).contains(&effort) {
+        Ok(effort)
+    } else {
+        Err("direct JXL search effort ceiling must be 2..10 (E11 is JPEG transcode only)".into())
+    }
+}
+
+/// Parse a finite maximum lossy JXL distance.
+///
+/// # Errors
+/// Accepts zero for exact-only output or a lossy ceiling in 0.001..=25.
 pub fn parse_jxl_distance(value: &str) -> std::result::Result<f32, String> {
     let distance = value.parse::<f32>().map_err(|error| error.to_string())?;
-    if distance.is_finite() && (0.0..=25.0).contains(&distance) {
+    if distance == 0.0
+        || (distance.is_finite()
+            && (crate::constants::JXL_EXPLORE_FLOOR..=25.0).contains(&distance))
+    {
         Ok(distance)
     } else {
-        Err("JXL distance must be finite and within 0..25".into())
+        Err("JXL distance ceiling must be 0 (exact only) or finite within 0.001..25".into())
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum EffortSearch {
+    #[value(skip)]
     Fixed,
-    #[default]
+    #[value(skip)]
     Adaptive,
+    #[default]
+    #[value(
+        alias = "adaptive",
+        help = "Compare every pixel effort E1 through E10, or through an explicit ceiling"
+    )]
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum JpegEffortSearch {
-    #[value(help = "Use the selected JPEG effort only")]
+    #[value(skip)]
     Fixed,
-    #[value(
-        help = "Compare selected efforts up to the selected JPEG effort; not an exhaustive search"
-    )]
+    #[value(help = "Compare every JPEG effort from E1 through the configured ceiling")]
     Adaptive,
     #[default]
-    #[value(help = "Compare every JPEG effort E1 through E11; ignores the selected JPEG effort")]
+    #[value(help = "Compare every JPEG effort E1 through E11")]
     Full,
 }
 
@@ -222,7 +274,9 @@ impl JpegEffortSearch {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum QualitySearch {
+    #[value(skip)]
     ModeDefault,
+    #[value(skip)]
     Fixed,
     #[default]
     Adaptive,
@@ -265,6 +319,14 @@ pub struct VidPolicy {
     pub force_ms_ssim_long: bool,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes field predicates by reference"
+)]
+const fn legacy_avif_quality_is_default(quality: &u8) -> bool {
+    *quality == 100
+}
+
 impl Default for ImgPolicy {
     fn default() -> Self {
         Self {
@@ -274,10 +336,11 @@ impl Default for ImgPolicy {
             size_tolerance_bytes: crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
             avif_quality: 100,
             avif_speed: 0,
+            avif_metadata_policy: AvifMetadataPolicy::Clear,
             jpeg_effort: 11,
             jxl_distance: None,
             jxl_effort: None,
-            jxl_effort_search: EffortSearch::Adaptive,
+            jxl_effort_search: EffortSearch::Full,
             jpeg_effort_search: JpegEffortSearch::Full,
             quality_search: QualitySearch::Adaptive,
             fallback_policy: FallbackPolicy::Strict,
@@ -318,6 +381,36 @@ impl Default for PhotosPolicy {
         }
     }
 }
+
+/// Production IMG encoder/decoder, metadata and content-identification tools.
+/// This is the runtime-binding scope, not an allowlist for generic helper overrides.
+pub const IMG_MEDIA_TOOL_NAMES: &[&str] = &[
+    "ffmpeg",
+    "ffprobe",
+    "magick",
+    "convert",
+    "identify",
+    "avifenc",
+    "avifdec",
+    "cjxl",
+    "djxl",
+    "jxlinfo",
+    "exiftool",
+    "cwebp",
+    "dwebp",
+    "heif-convert",
+    "heif-enc",
+    "heif-info",
+    "webpmux",
+    "gif2webp",
+    "gifski",
+    "osxphotos",
+    "opj_decompress",
+    "avifgainmaputil",
+    "pngcheck",
+    "sf",
+    "sips",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -407,9 +500,9 @@ impl ToolsArgs {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CachePolicy {
-    /// Total serialized path-tree payload bytes, excluding SQLite overhead and durable state.
+    /// Independent payload limit for directory snapshots and Gate 1 proof cache; excludes durable state.
     pub path_tree_max_bytes: u64,
-    /// Idle lifetime; successful cache reads refresh the timestamp.
+    /// Directory idle lifetime and Gate 1 proof age; expired proofs require fresh verification.
     pub path_tree_ttl_seconds: u64,
 }
 
@@ -470,6 +563,47 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Migrate settings for active use while preserving historic values when decoding receipts.
+    fn migrate_image_search(&mut self) -> Vec<&'static str> {
+        let mut migrated = Vec::new();
+        if self.img.avif_quality != 100 {
+            self.img.avif_quality = 100;
+            migrated.push("img.avif_quality");
+        }
+        if self.img.quality_search != QualitySearch::Adaptive {
+            self.img.quality_search = QualitySearch::Adaptive;
+            migrated.push("img.quality_search");
+        }
+        if self.img.jxl_effort_search != EffortSearch::Full {
+            self.img.jxl_effort_search = EffortSearch::Full;
+            migrated.push("img.jxl_effort_search");
+        }
+        if self.img.jpeg_effort_search == JpegEffortSearch::Fixed {
+            self.img.jpeg_effort_search = JpegEffortSearch::Full;
+            migrated.push("img.jpeg_effort_search");
+        }
+        if self.img.jpeg_effort_search == JpegEffortSearch::Adaptive && self.img.jpeg_effort == 1 {
+            self.img.jpeg_effort = 2;
+            migrated.push("img.jpeg_effort");
+        }
+        if self.img.jxl_effort == Some(1) {
+            self.img.jxl_effort = Some(2);
+            migrated.push("img.jxl_effort");
+        }
+        if self.img.jxl_effort == Some(11) {
+            self.img.jxl_effort = Some(10);
+            migrated.push("img.jxl_effort");
+        }
+        if let Some(distance) = self.img.jxl_distance
+            && (0.0..crate::constants::JXL_EXPLORE_FLOOR).contains(&distance)
+            && distance != 0.0
+        {
+            self.img.jxl_distance = Some(0.0);
+            migrated.push("img.jxl_distance");
+        }
+        migrated
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.cache.validate()?;
         ensure!(
@@ -494,8 +628,8 @@ impl RuntimeConfig {
             "img.jxl_distance must be finite and within 0..25 when specified"
         );
         ensure!(
-            (10..=100).contains(&self.img.avif_quality),
-            "img.avif_quality must be 10..100 because progressive AVIF requires Q10 or higher"
+            (AVIF_MEME_MIN_QUALITY..=100).contains(&self.img.avif_quality),
+            "img.avif_quality must be {AVIF_MEME_MIN_QUALITY}..100 because progressive AVIF requires Q{AVIF_MEME_MIN_QUALITY} or higher"
         );
         ensure!(self.img.avif_speed <= 10, "img.avif_speed must be 0..10");
         ensure!(
@@ -614,8 +748,12 @@ impl LoadedConfig {
 
 static ACTIVE: OnceLock<RuntimeConfig> = OnceLock::new();
 
-pub fn install(config: RuntimeConfig) -> Result<()> {
+pub fn install(mut config: RuntimeConfig) -> Result<()> {
     config.validate()?;
+    let migrated = config.migrate_image_search();
+    if !migrated.is_empty() {
+        tracing::warn!(settings = ?migrated, "migrated retired image settings to exploration");
+    }
     ACTIVE
         .set(config)
         .map_err(|_| anyhow::anyhow!("runtime config already installed"))
@@ -900,8 +1038,23 @@ pub fn load(explicit: Option<&Path>, no_config: bool) -> Result<LoadedConfig> {
             apply_file(&mut value, path, &mut sources, &mut source_chain)?;
         }
     }
-    let config: RuntimeConfig = serde_json::from_value(value)?;
+    let mut config: RuntimeConfig = serde_json::from_value(value)?;
     config.validate()?;
+    let migrated = config.migrate_image_search();
+    if !migrated.is_empty() {
+        tracing::warn!(settings = ?migrated, "migrated retired image settings to exploration");
+    }
+    for key in migrated {
+        record_source(
+            &mut sources,
+            &mut source_chain,
+            key,
+            "exploration migration",
+        );
+    }
+    // The retired quality value is available for historic deserialization only.
+    sources.remove("img.avif_quality");
+    source_chain.remove("img.avif_quality");
     Ok(LoadedConfig {
         config,
         sources,
@@ -918,14 +1071,15 @@ mod tests {
         let mut config = RuntimeConfig::default();
         assert_eq!(config.img.jxl_effort, None);
         assert_eq!(config.img.jxl_distance, None);
-        assert_eq!(config.img.jxl_effort_search, EffortSearch::Adaptive);
+        assert_eq!(config.img.jxl_effort_search, EffortSearch::Full);
         assert_eq!(config.img.jpeg_effort_search, JpegEffortSearch::Full);
         assert_eq!(config.img.quality_search, QualitySearch::Adaptive);
         assert_eq!(
             serde_json::to_value(&config)?["img"]["jxl_effort"],
             Value::Null
         );
-        for effort in 1..=11 {
+        assert!(parse_direct_jxl_effort("1").is_err());
+        for effort in 2..=10 {
             config.img.jxl_effort = Some(effort);
             config.validate()?;
             assert_eq!(parse_direct_jxl_effort(&effort.to_string()), Ok(effort));
@@ -936,6 +1090,11 @@ mod tests {
             assert!(config.validate().is_err());
             assert!(parse_direct_jxl_effort(&effort.to_string()).is_err());
         }
+        config.img.jxl_effort = Some(11);
+        config.validate()?;
+        assert!(parse_direct_jxl_effort("11").is_err());
+        assert!(config.migrate_image_search().contains(&"img.jxl_effort"));
+        assert_eq!(config.img.jxl_effort, Some(10));
         let mut value = serde_json::to_value(RuntimeConfig::default())?;
         let mut sources = BTreeMap::new();
         let mut source_chain = BTreeMap::new();
@@ -962,6 +1121,7 @@ mod tests {
             config.validate()?;
             assert_eq!(parse_jxl_distance(&distance.to_string()), Ok(distance));
         }
+        assert!(parse_jxl_distance("0.0009").is_err());
         for distance in [-0.1, 25.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             config.img.jxl_distance = Some(distance);
             assert!(config.validate().is_err());
@@ -996,12 +1156,10 @@ mod tests {
         let serialized = serde_json::to_value(&restored)?;
         assert_eq!(serialized["img"]["jpeg_effort_search"], "full");
         assert_eq!(JpegEffortSearch::Full.as_str(), "full");
-        assert!(
-            serde_json::from_value::<RuntimeConfig>(json!({
-                "img": {"jxl_effort_search": "full"}
-            }))
-            .is_err()
-        );
+        let full: RuntimeConfig = serde_json::from_value(json!({
+            "img": {"jxl_effort_search": "full"}
+        }))?;
+        assert_eq!(full.img.jxl_effort_search, EffortSearch::Full);
         Ok(())
     }
 
@@ -1163,10 +1321,46 @@ mod tests {
         let defaults = RuntimeConfig::default();
         assert_eq!(defaults.img.avif_quality, 100);
         assert_eq!(defaults.img.avif_speed, 0);
+        assert_eq!(defaults.img.avif_metadata_policy, AvifMetadataPolicy::Clear);
+        assert_eq!(
+            defaults.img.avif_metadata_policy.output_policy(),
+            crate::metadata::MetadataOutputPolicy::Clear
+        );
+        assert_eq!(defaults.img.avif_metadata_policy.version(), 4);
         defaults.validate()?;
         let empty_config: RuntimeConfig = serde_json::from_value(json!({}))?;
         assert_eq!(empty_config.img.avif_quality, 100);
         assert_eq!(empty_config.img.avif_speed, 0);
+        assert_eq!(
+            empty_config.img.avif_metadata_policy,
+            AvifMetadataPolicy::Clear
+        );
+        let configured: RuntimeConfig = serde_json::from_value(json!({
+            "img": {"avif_metadata_policy": "clear"}
+        }))?;
+        configured.validate()?;
+        assert_eq!(
+            configured.img.avif_metadata_policy,
+            AvifMetadataPolicy::Clear
+        );
+        assert_eq!(
+            serde_json::to_value(&configured)?["img"]["avif_metadata_policy"],
+            "clear"
+        );
+        for invalid in [
+            json!("preserve"),
+            json!("unknown"),
+            json!(""),
+            json!(false),
+            Value::Null,
+        ] {
+            assert!(
+                serde_json::from_value::<RuntimeConfig>(json!({
+                    "img": {"avif_metadata_policy": invalid}
+                }))
+                .is_err()
+            );
+        }
 
         for (quality, speed) in [(10, 0), (100, 10)] {
             let config: RuntimeConfig = serde_json::from_value(json!({

@@ -15,7 +15,6 @@ pub struct CjxlBuilder {
     threads: Option<usize>,
     lossless_jpeg: bool,
     allow_jpeg_recon: Option<bool>,
-    allow_expert_options: bool,
     fixed_features: bool,
     color_space: Option<String>,
     icc_profile: Option<PathBuf>,
@@ -60,11 +59,6 @@ impl CjxlBuilder {
 
     pub const fn allow_jpeg_reconstruction(&mut self, allow: bool) -> &mut Self {
         self.allow_jpeg_recon = Some(allow);
-        self
-    }
-
-    pub const fn allow_expert_options(&mut self, allow: bool) -> &mut Self {
-        self.allow_expert_options = allow;
         self
     }
 
@@ -147,17 +141,11 @@ impl ToolBuilder for CjxlBuilder {
         if let Some(e) = self.effort {
             let lossless_encode_e11 =
                 self.lossless_jpeg && e == constants::JXL_EXPERIMENTAL_LOSSLESS_EFFORT;
-            let expert_e11 = e == constants::JXL_EXPERIMENTAL_LOSSLESS_EFFORT
-                && (self.allow_expert_options
-                    || crate::runtime_config::active()
-                        .is_some_and(|config| config.img.jxl_effort == Some(e)));
             debug_assert!(
-                constants::is_supported_jxl_effort_with_expert(e, expert_e11)
-                    || (self.lossless_jpeg && (1..=11).contains(&e)),
-                "unsupported cjxl effort {e}; pixel policy permits e1 through e10 or explicit \
-                 expert e11; reversible JPEG permits e1 through e11"
+                constants::is_supported_jxl_effort_with_expert(e, lossless_encode_e11),
+                "unsupported cjxl effort {e}; E11 is restricted to JPEG bitstream transcode"
             );
-            if lossless_encode_e11 || expert_e11 {
+            if lossless_encode_e11 {
                 cmd.arg(constants::JXL_ARG_ALLOW_EXPERT_OPTIONS);
             }
             cmd.arg(constants::JXL_ARG_EFFORT).arg(e.to_string());
@@ -321,10 +309,10 @@ mod tests {
                     .any(|pair| pair == ["-e", &effort.to_string()])
             );
             assert_eq!(
-                args.contains(&"--allow_expert_options".to_string()),
+                args.iter().any(|arg| arg == "--allow_expert_options"),
                 effort == 11
             );
-            assert!(args.contains(&"--lossless_jpeg=1".to_string()));
+            assert!(args.iter().any(|arg| arg == "--lossless_jpeg=1"));
         }
     }
 
@@ -380,10 +368,26 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert!(!args.contains(&constants::JXL_ARG_PROGRESSIVE_DC_DISABLED.to_string()));
-        assert!(!args.contains(&constants::JXL_ARG_RESPONSIVE_DISABLED.to_string()));
-        assert!(!args.contains(&constants::JXL_ARG_ADAPTIVE_NOISE_DISABLED.to_string()));
-        assert!(!args.contains(&constants::JXL_ARG_PHOTON_NOISE_DISABLED.to_string()));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == constants::JXL_ARG_PROGRESSIVE_DC_DISABLED)
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == constants::JXL_ARG_RESPONSIVE_DISABLED)
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == constants::JXL_ARG_ADAPTIVE_NOISE_DISABLED)
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == constants::JXL_ARG_PHOTON_NOISE_DISABLED)
+        );
     }
 
     #[test]
@@ -403,12 +407,12 @@ mod tests {
     }
 
     #[test]
-    fn cjxl_builder_emits_waiver_for_explicit_expert_e11() {
+    fn cjxl_builder_emits_waiver_for_jpeg_e11() {
         let mut builder = CjxlBuilder::new();
         builder
-            .input(Path::new("in.png"))
+            .input(Path::new("in.jpg"))
             .output(Path::new("out.jxl"))
-            .allow_expert_options(true)
+            .lossless_jpeg(true)
             .effort(constants::JXL_EXPERIMENTAL_LOSSLESS_EFFORT);
 
         let cmd = builder.build();
@@ -417,9 +421,9 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
 
-        assert!(args.contains(&"-e".to_string()));
-        assert!(args.contains(&"11".to_string()));
-        assert!(args.contains(&"--allow_expert_options".to_string()));
+        assert!(args.iter().any(|arg| arg == "-e"));
+        assert!(args.iter().any(|arg| arg == "11"));
+        assert!(args.iter().any(|arg| arg == "--allow_expert_options"));
     }
 
     /// CONTRACT: `--compress_boxes=0` only when `apple_compat` is enabled

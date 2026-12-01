@@ -4,7 +4,7 @@
 
 **A private media-archiving tool: optimize storage, preserve what matters, and verify the result.**
 
-[English](README.md) · [简体中文](docs/README_ZH.md) · [Changelog](docs/CHANGELOG.md)
+[English](README.md) · [简体中文](docs/README_ZH.md) · [Changelog](docs/CHANGELOG.md) · [Documentation map](docs/README.md)
 
 Modern Format Boost (MFB) applies a personal archival policy to images, video and
 animation. It is not a general-purpose format converter or a media library manager.
@@ -21,9 +21,11 @@ Development currently targets **0.12.0** on the `nightly` branch.
 | Workflow | What it does | Best fit |
 | --- | --- | --- |
 | **Images** / `img run` | Applies the full static-image policy, normally delivering JXL. Preserves existing modern lossy formats when another encode is inappropriate. | General image archiving. |
-| **Fast IMG, JXL** / `img fast-img --strategy jxl` | Reversibly transcodes real JPEGs to JXL. Eligible modern lossy stills can use a separate verified Photos-delivery path. | Focused JPEG archiving and Photos delivery. |
+| **Fast IMG, JXL** / `img fast-img --strategy jxl` | Reversibly transcodes JPEGs. For still PNGs and confirmed lossless WebP or AVIF, compares every pixel effort E1–E10 by default at d=0 and keeps the verified JXL when its complete size is at most the source size. Eligible lossy originals retain their separate Photos-delivery path. | JPEG and lossless still-image archiving, including Photos delivery. |
 | **Fast IMG, AVIF** / `img fast-img --strategy avif` | Uses a separate AVIF size/quality policy. Existing AVIF is not re-encoded. | Meme/image collections whose policy permits metadata cleanup. |
 | **Videos** / `vid run` | Handles video and animation, with HEVC by default and optional AV1. | Time-based media, not static-image conversion. |
+| **Fast VID · GIF originals** / `vid fast-vid` | Checks animated GIFs by content and keeps them in place; static GIFs belong to IMG. Add `--shortest-path` to import the original bytes into Apple Photos and clean up verified sources. | Checking a GIF collection locally or importing it on macOS. Use `--dry-run` to preview. |
+| **Fast VID · HEVC MOV originals** / `vid fast-vid --strategy hevc-mov` | Verifies standalone QuickTime movies whose video tracks are HEVC. With Photos import enabled, delivers the original bytes and verifies the Photos copy before source cleanup. | Importing existing HEVC movies with their audio and embedded metadata on macOS. |
 
 MFB identifies media from its contents, not just its extension. Images and videos
 have separate owners: `img` does not silently hand an unsuitable file to `vid`.
@@ -63,8 +65,9 @@ verified source cleanup is part of the workflow, not an opt-in enabled by
 1. Open `Modern Format Boost.app` and select or drop a file/folder.
 2. Choose the matching image or video workflow. Open **Settings** to review its
    own quality/search choices, tool configuration and Photos preferences.
-3. Use **Preview** before a first run. Enable **Import into Photos** only when
-   delivery to the currently selected library is intended.
+3. Use **Preview** to see which files qualify. Fast IMG and Fast VID both offer
+   **Import into Photos**. Clear it in Fast VID to check the selected originals in place. Select
+   it to import them and allow cleanup after verification.
 4. Review the final summary. **Processing History** provides recorded counts,
    paths, verification results, cleanup details and diagnostics without hunting
    through log folders.
@@ -84,8 +87,9 @@ for every platform. A nightly build is a development snapshot.
 
 MFB invokes external media tools. Common requirements are FFmpeg/ffprobe,
 JPEG XL (`cjxl`, `djxl`, `jxlinfo`), ExifTool, ImageMagick, WebP tools and libheif.
-Source builds need the repository's pinned Rust nightly and **libheif 1.23.5 or
-newer**; selected formats and features can require additional tools.
+Source builds use the rolling Rust nightly selected by the repository's Rustup
+config and require **libheif 1.23.5 or newer**. Selected formats and features can
+require additional tools. CI uses the same nightly channel.
 
 For example, install the common macOS dependencies with Homebrew:
 
@@ -101,16 +105,27 @@ cd modern-format-boost
 cargo build --locked --release -p img -p vid
 ```
 
-On macOS, the native application builder is:
+The workspace's `Cargo.toml` defines its build profiles. For an unoptimized
+local build without debug symbols, use `cargo build --locked --profile dev-fast`.
+Use `--profile profiling` for an optimized build with debug symbols.
+
+On macOS, use Smart Build to build or refresh the native application:
 
 ```bash
-cargo run --locked -p dev --bin smart_build -- --all
+cargo run --locked --release -p dev --bin smart_build -- --gui
 ```
 
-It builds the packaged tools, assembles the app under
-`target/release/bundle/macos/`, and replaces the repository-root
-`Modern Format Boost.app`. **Do not run it while that app is processing media.**
-Native builds require Apple's command-line development tools.
+Smart Build checks the packaged tools and native host for changes, signs the
+bundle, verifies its signature, and refreshes the repository-root
+`Modern Format Boost.app`. On replacement, it keeps the previous bundle in
+the application's private backup directory. Use
+`--all` to build the other project targets as well. Native builds require
+Apple's command-line development tools. Quit the App before refreshing it.
+
+Edit the [native interface JSON catalogs](crates/gui/src-macos/Locales) for
+English, Simplified Chinese, and Japanese. Smart Build checks that all three
+catalogs have the same keys and compiles them into the bundle's Apple string
+resources.
 
 For Linux/Windows dependency setup, consult the
 [media dependency installer](crates/dev/src/bin/install_media_dependencies.rs)
@@ -142,7 +157,7 @@ vid config show --effective
 Read `img --help`, `img run --help`, `img fast-img --help` or `vid run --help`
 for the current command's options. Do not reuse one mode's flags blindly in
 another mode. Standard `vid run` requires a reachable PostgreSQL database;
-database-backed analysis/training also uses pgvector. `vid config`, `vid fast-gif`,
+database-backed analysis/training also uses pgvector. `vid config`, `vid fast-vid`,
 ordinary local IMG detection and Fast IMG do **not** require PostgreSQL.
 
 ## Settings, Failures And Recovery
@@ -191,7 +206,7 @@ affected by unrelated external changes cannot be promised unchanged.
 The main components are `crates/img`, `crates/vid`, shared `crates/foundation`,
 Rust engineering tools in `crates/dev`, and native GUI code in
 `crates/gui/src-macos`. Changes should preserve the relevant contracts and use
-focused regressions. [CI](.github/workflows/ci-quality.yml) checks a particular
+focused regressions. [CI](.github/workflows/desktop-quality.yml) checks a particular
 revision; it does not certify an arbitrary media batch or live Photos behavior.
 
 Training/analysis development uses the Rust entry point
@@ -205,7 +220,7 @@ See [Python/Rust migration](docs/PYTHON_RUST_MIGRATION.md#canonical-commands)
 for canonical commands and the remaining Python roles. Contributions should keep
 private media, libraries, local paths, databases and credentials out of commits.
 
-MFB is [MIT licensed](LICENSE). External encoders and dependencies retain their
-own licenses; see [dependency notices](docs/LICENSES.json). It is an actively
-developed private tool, not a replacement for a backup or a promise of universal
-format compatibility.
+MFB source code is [MIT licensed](LICENSE). Dependencies and external tools retain
+their own licenses. See [licensing and distribution](docs/LICENSING.md). It is
+an actively developed private tool, not a replacement for a backup or a promise
+of universal format compatibility.

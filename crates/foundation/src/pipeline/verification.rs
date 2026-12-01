@@ -1,14 +1,17 @@
 //! Shared verification gate model for fast/full media pipelines.
 
+pub(crate) use super::gate1_resume::FinalInputObservation;
+use super::gate1_resume::Gate1ProofCache;
+pub use super::gate1_resume::{FinalVerificationInputs, Gate1WorkProofs, retained_source_blake3};
 use crate::common_utils::{calculate_blake3_hash, is_command_available, resolve_tool_path};
 use crate::ui::progress::{GateActivity, GateActivityKind, GateActivityState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Blake3Entry {
     #[serde(default)]
     pub out_rel: Option<String>,
@@ -20,6 +23,7 @@ pub struct Blake3Entry {
 pub type Blake3Log = BTreeMap<String, Blake3Entry>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedSourceEntry {
     pub src: String,
     pub reason: String,
@@ -28,9 +32,10 @@ pub struct SkippedSourceEntry {
 pub type SkippedSourceLog = BTreeMap<String, SkippedSourceEntry>;
 pub type FailedSourceLog = BTreeMap<String, SkippedSourceEntry>;
 
-const FAST_IMG_MARKER_SCHEMA_VERSION: u8 = 1;
+pub(crate) const FAST_IMG_MARKER_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct LibraryAssetRecord {
     pub rel_path: String,
     pub blake3: String,
@@ -45,6 +50,67 @@ pub struct LibraryAssetRecord {
     /// Adjacent XMP BLAKE3 proven inside the Photos-delivered original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp_sidecar_blake3: Option<String>,
+    /// Source quarantine digest for a byte-identical Fast VID original (historical field name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif_source_quarantine_blake3: Option<String>,
+    /// Distinct quarantine xattr digest observed on that Photos original, if Photos replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif_photos_quarantine_blake3: Option<String>,
+}
+
+impl LibraryAssetRecord {
+    /// Match original or XMP-enriched Photos bytes to the admitted sidecar.
+    #[must_use]
+    pub fn matches_original_xmp(&self, expected: Option<&str>) -> bool {
+        self.xmp_sidecar_blake3.as_deref() == expected
+            && match expected {
+                Some(_) => self.library_blake3.is_some(),
+                None => self
+                    .library_blake3
+                    .as_ref()
+                    .is_none_or(|hash| hash == &self.blake3),
+            }
+    }
+
+    pub(crate) fn validate_original_quarantine_binding(
+        &self,
+        fast_vid_original: bool,
+    ) -> Result<(), String> {
+        if let Some(photos) = &self.gif_photos_quarantine_blake3 {
+            validate_submission_blake3("Photos original quarantine", photos)?;
+            if self
+                .gif_source_quarantine_blake3
+                .as_ref()
+                .is_none_or(|source| source == photos)
+            {
+                return Err(
+                    "a replaced Photos quarantine requires distinct source and Photos digests"
+                        .into(),
+                );
+            }
+        }
+        if let Some(digest) = &self.gif_source_quarantine_blake3 {
+            validate_submission_blake3("original source quarantine", digest)?;
+            validate_submission_blake3("original source", &self.blake3)?;
+            if !fast_vid_original
+                || self.quarantined
+                || self.xmp_sidecar_blake3.is_some()
+                || self
+                    .photos_uuid
+                    .as_deref()
+                    .is_none_or(|uuid| uuid.trim().is_empty())
+                || self
+                    .library_blake3
+                    .as_ref()
+                    .is_some_and(|hash| hash != &self.blake3)
+            {
+                return Err(
+                    "quarantine evidence requires an exact original Fast VID Photos receipt".into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -63,6 +129,9 @@ pub struct PipelineCtx {
     pub blake3_log: Blake3Log,
     pub expected_count: usize,
     pub library_handle: Option<LibraryHandle>,
+    /// Explicit private processing intent; container detection does not grant
+    /// permission to clear metadata.
+    pub metadata_policy: crate::metadata::MetadataOutputPolicy,
     /// Output format for this pipeline run, used to select the extension for
     /// output file collection. When `None`, falls back to filesystem detection.
     pub output_format: Option<crate::image::format_detect::FormatKind>,
@@ -75,6 +144,8 @@ pub struct CheckDetail {
     pub expected: String,
     pub actual: String,
     pub affected_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_failure_reasons: BTreeMap<PathBuf, String>,
     pub failure_scope: CheckFailureScope,
 }
 
@@ -186,12 +257,25 @@ impl GateResult {
                         output.display()
                     )
                 })?;
-                let reason = format!(
-                    "Gate 1 {} failed for {}; check summary: {}",
-                    check.name,
-                    output.display(),
-                    check.actual
-                );
+                // Aggregate summaries may describe only the first failed file.
+                // Attribute them only when there is exactly one affected output.
+                let reason = if let Some(reason) = check.file_failure_reasons.get(output) {
+                    format!(
+                        "Gate 1 {} failed for {}: {}",
+                        check.name,
+                        output.display(),
+                        reason
+                    )
+                } else if check.affected_files.len() == 1 {
+                    format!(
+                        "Gate 1 {} failed for {}; check summary: {}",
+                        check.name,
+                        output.display(),
+                        check.actual
+                    )
+                } else {
+                    format!("Gate 1 {} failed for {}", check.name, output.display())
+                };
                 failures
                     .entry((*source).clone())
                     .and_modify(|existing| {
@@ -217,6 +301,8 @@ pub trait VerificationGate {
 pub struct Gate1Local;
 pub struct Gate2Import;
 pub struct Gate3Deep;
+/// Final custody checks, evaluated only after the caller refreshes local and Photos evidence.
+pub struct Gate2Final;
 
 type LocalCheckProbe = fn(&PipelineCtx, &[PathBuf], &mut dyn FnMut(usize, usize)) -> CheckDetail;
 
@@ -227,10 +313,14 @@ const LOCAL_REQUIRED_CHECKS: [(&str, LocalCheckProbe); 6] = [
     ("size", |ctx, files, _| {
         check_nonzero_size(ctx.expected_count, files)
     }),
-    ("blake3", |ctx, _, _| check_blake3_logged_outputs(ctx)),
-    ("metadata", |ctx, _, _| check_metadata_policy(ctx)),
-    ("orient", |ctx, files, _| {
-        check_orientation_policy(ctx, files)
+    ("blake3", |ctx, _, progress| {
+        check_blake3_logged_outputs(ctx, progress)
+    }),
+    ("metadata", |ctx, _, progress| {
+        check_metadata_policy(ctx, progress)
+    }),
+    ("orient", |ctx, files, progress| {
+        check_orientation_policy(ctx, files, progress)
     }),
     ("decode", |_, files, progress| {
         check_decode_probe_observed(files, progress)
@@ -248,6 +338,166 @@ impl VerificationGate for Gate1Local {
 }
 
 impl Gate1Local {
+    /// Resume only independently bound per-file work; aggregate gates stay fresh.
+    #[must_use]
+    pub fn run_with_error_mode_and_resume(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        marker: &WorkingCopyMarker,
+    ) -> GateResult {
+        Self::run_selected_cache(
+            ctx,
+            error_mode,
+            Gate1ProofCache::for_marker(ctx, marker),
+            GateActivityKind::Local,
+            false,
+        )
+    }
+
+    /// Share content-bound intermediate work across a filtered rerun in this process.
+    #[must_use]
+    pub fn run_with_error_mode_and_work(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        marker: &WorkingCopyMarker,
+        work: &Gate1WorkProofs,
+    ) -> GateResult {
+        Self::run_selected_cache(
+            ctx,
+            error_mode,
+            Gate1ProofCache::for_marker_with_work(ctx, marker, work),
+            GateActivityKind::Local,
+            true,
+        )
+    }
+
+    /// Final Gate 2 local evidence never reads or writes reusable proof receipts.
+    #[must_use]
+    pub fn run_fresh(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        marker: &WorkingCopyMarker,
+    ) -> GateResult {
+        Self::run_selected_cache(
+            ctx,
+            error_mode,
+            Gate1ProofCache::fresh_for_marker(ctx, marker),
+            GateActivityKind::PhotosCustody,
+            true,
+        )
+    }
+
+    fn run_fresh_scoped(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        marker: &WorkingCopyMarker,
+    ) -> GateResult {
+        Self::run_selected_cache(
+            ctx,
+            error_mode,
+            Gate1ProofCache::fresh_for_marker(ctx, marker),
+            GateActivityKind::PhotosCustody,
+            true,
+        )
+    }
+
+    fn run_selected_cache(
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        selected: std::io::Result<Option<Gate1ProofCache<'_>>>,
+        kind: GateActivityKind,
+        scoped_inventory: bool,
+    ) -> GateResult {
+        match selected {
+            Ok(Some(cache)) => {
+                Self::run_with_proof_cache_for_gate(ctx, error_mode, &cache, kind, scoped_inventory)
+            }
+            Ok(None) => {
+                let activity = GateActivity::new(kind);
+                run_local_checks(
+                    ctx,
+                    || local_output_inventory(ctx, scoped_inventory),
+                    |check, completed, total, state, files| {
+                        activity.emit(check, completed, total, state, files);
+                    },
+                    error_mode,
+                )
+            }
+            Err(error) => {
+                let activity = GateActivity::new(kind);
+                activity.emit(
+                    "inventory",
+                    0,
+                    LOCAL_REQUIRED_CHECKS.len(),
+                    GateActivityState::Failed,
+                    None,
+                );
+                gate_result(vec![detail(
+                    "metadata",
+                    false,
+                    "stable local verification authority".into(),
+                    error.to_string(),
+                    Vec::new(),
+                )])
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn run_with_proof_cache(
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        shared: &Gate1ProofCache<'_>,
+    ) -> GateResult {
+        Self::run_with_proof_cache_for_gate(ctx, error_mode, shared, GateActivityKind::Local, false)
+    }
+
+    fn run_with_proof_cache_for_gate(
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        shared: &Gate1ProofCache<'_>,
+        kind: GateActivityKind,
+        scoped_inventory: bool,
+    ) -> GateResult {
+        let activity = GateActivity::new(kind);
+        let probes = LOCAL_REQUIRED_CHECKS.map(|(name, probe)| {
+            (
+                name,
+                move |ctx: &PipelineCtx,
+                      files: &[PathBuf],
+                      progress: &mut dyn FnMut(usize, usize)| {
+                    match name {
+                        "metadata" => {
+                            check_metadata_policy_with_resume(ctx, progress, Some(shared))
+                        }
+                        "orient" => {
+                            check_orientation_policy_with_resume(ctx, files, progress, Some(shared))
+                        }
+                        "decode" => {
+                            let checked = check_decode_probe_with_resume(files, progress, shared);
+                            finish_local_proof_phase(checked, shared)
+                        }
+                        _ => probe(ctx, files, progress),
+                    }
+                },
+            )
+        });
+        crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
+        run_local_checks_with_probes(
+            &probes,
+            ctx,
+            || local_output_inventory(ctx, scoped_inventory),
+            |check, completed, total, state, files| {
+                activity.emit(check, completed, total, state, files);
+            },
+            error_mode,
+        )
+    }
+
     #[must_use]
     pub fn run_with_error_mode(
         &self,
@@ -267,7 +517,71 @@ impl Gate1Local {
     }
 }
 
+fn local_output_inventory(ctx: &PipelineCtx, scoped: bool) -> anyhow::Result<Vec<PathBuf>> {
+    if !scoped || ctx.blake3_log.values().any(|entry| entry.out_rel.is_none()) {
+        return collect_delivery_output_files(&ctx.working_copy, ctx.output_format);
+    }
+    let mut files = BTreeSet::new();
+    for entry in ctx.blake3_log.values() {
+        let rel = entry
+            .out_rel
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("scoped final proof has no explicit output mapping"))?;
+        validate_marker_relative_path("verified output", rel).map_err(anyhow::Error::msg)?;
+        let relative = Path::new(rel);
+        validate_no_symlink_components(&ctx.working_copy, relative).map_err(anyhow::Error::msg)?;
+        let path = ctx.working_copy.join(relative);
+        let format = crate::image::format_detect::detect_regular_file_format(&path)?;
+        anyhow::ensure!(
+            ctx.output_format.map_or_else(
+                || matches!(
+                    format,
+                    crate::image::format_detect::FormatKind::Jxl
+                        | crate::image::format_detect::FormatKind::Avif
+                ),
+                |expected| format == expected,
+            ),
+            "recorded delivery output has a different format: {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            files.insert(path),
+            "duplicate recorded delivery output path: {rel}"
+        );
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn finish_local_proof_phase(checked: CheckDetail, resume: &Gate1ProofCache<'_>) -> CheckDetail {
+    if let Err(error) = resume.finish() {
+        return detail(
+            "decode",
+            false,
+            "decoded outputs and unchanged Gate 1 verification inputs/tools".into(),
+            format!("shared Gate 1 completion guard failed: {error}"),
+            Vec::new(),
+        );
+    }
+    checked
+}
+
 fn run_local_checks(
+    ctx: &PipelineCtx,
+    inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
+    emit: impl FnMut(
+        &'static str,
+        usize,
+        usize,
+        GateActivityState,
+        Option<crate::ui::progress::GateFileProgress>,
+    ),
+    error_mode: crate::BatchErrorMode,
+) -> GateResult {
+    run_local_checks_with_probes(&LOCAL_REQUIRED_CHECKS, ctx, inventory, emit, error_mode)
+}
+
+fn run_local_checks_with_probes<F>(
+    probes: &[(&'static str, F)],
     ctx: &PipelineCtx,
     inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     mut emit: impl FnMut(
@@ -278,8 +592,11 @@ fn run_local_checks(
         Option<crate::ui::progress::GateFileProgress>,
     ),
     error_mode: crate::BatchErrorMode,
-) -> GateResult {
-    let total = LOCAL_REQUIRED_CHECKS.len();
+) -> GateResult
+where
+    F: Fn(&PipelineCtx, &[PathBuf], &mut dyn FnMut(usize, usize)) -> CheckDetail,
+{
+    let total = probes.len();
     emit("inventory", 0, total, GateActivityState::Running, None);
     let jxl_files = match inventory() {
         Ok(files) => files,
@@ -295,7 +612,7 @@ fn run_local_checks(
         }
     };
     // Reject cheap structural failures before launching metadata/decoder tools.
-    run_required_checks(&LOCAL_REQUIRED_CHECKS, ctx, &jxl_files, emit, error_mode)
+    run_required_checks(probes, ctx, &jxl_files, emit, error_mode)
 }
 
 fn run_required_checks<F>(
@@ -509,8 +826,24 @@ impl VerificationGate for Gate3Deep {
     }
 
     fn run(&self, ctx: &PipelineCtx) -> GateResult {
+        self.run_inventory(
+            ctx,
+            || collect_delivery_output_files(&ctx.working_copy, ctx.output_format),
+            |_, _| {},
+        )
+    }
+}
+
+impl Gate3Deep {
+    fn run_inventory(
+        &self,
+        ctx: &PipelineCtx,
+        inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
+        mut on_check: impl FnMut(&'static str, Option<crate::ui::progress::GateFileProgress>),
+    ) -> GateResult {
         crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
-        let jxl_files = match collect_delivery_output_files(&ctx.working_copy, ctx.output_format) {
+        on_check("count_x3", None);
+        let jxl_files = match inventory() {
             Ok(files) => files,
             Err(err) => {
                 return gate_result(vec![detail(
@@ -565,6 +898,7 @@ impl VerificationGate for Gate3Deep {
             && jxl_files.len() == ctx.expected_count
             && library.imported_assets.len() == ctx.expected_count
             && ctx.blake3_log.len() == ctx.expected_count;
+        on_check("sync", None);
         let sync_failures = library
             .imported_assets
             .iter()
@@ -581,27 +915,41 @@ impl VerificationGate for Gate3Deep {
             .iter()
             .filter(|asset| asset.sync_status == "uploaded")
             .count();
+        on_check("quarantine", None);
         let quarantine_failures = library
             .imported_assets
             .iter()
             .filter(|asset| asset.quarantined)
             .map(|asset| ctx.working_copy.join(&asset.rel_path))
             .collect::<Vec<_>>();
-        let mut chain_failures = logged_outputs
-            .iter()
-            .filter_map(|(out_rel, entry)| {
-                let asset = library_index.get(out_rel)?;
-                (entry.out != asset.blake3
-                    || entry.library_asset.as_deref() != Some(asset.blake3.as_str()))
-                .then(|| ctx.working_copy.join(out_rel))
-            })
-            .collect::<Vec<_>>();
-        chain_failures.extend(
-            logged_outputs
-                .keys()
-                .filter(|out_rel| !library_index.contains_key(*out_rel))
-                .map(|out_rel| ctx.working_copy.join(out_rel)),
-        );
+        on_check("chain", None);
+        let total = logged_outputs.len();
+        let report_attempts = count_x3
+            && total == ctx.expected_count
+            && total > 0
+            && ctx.blake3_log.values().all(|entry| entry.out_rel.is_some());
+        let progress = |processed| crate::ui::progress::GateFileProgress { processed, total };
+        let mut last_report = std::time::Instant::now();
+        if report_attempts {
+            on_check("chain", Some(progress(0)));
+        }
+        let mut chain_failures = Vec::new();
+        for (index, (out_rel, entry)) in logged_outputs.iter().enumerate() {
+            if !library_index.get(out_rel).is_some_and(|asset| {
+                entry.out == asset.blake3
+                    && entry.library_asset.as_deref() == Some(asset.blake3.as_str())
+            }) {
+                chain_failures.push(ctx.working_copy.join(out_rel));
+            }
+            let processed = index + 1;
+            if report_attempts
+                && (processed == total
+                    || last_report.elapsed() >= std::time::Duration::from_millis(250))
+            {
+                on_check("chain", Some(progress(processed)));
+                last_report = std::time::Instant::now();
+            }
+        }
         chain_failures.extend(
             library_index
                 .keys()
@@ -657,6 +1005,176 @@ impl VerificationGate for Gate3Deep {
     }
 }
 
+impl Gate2Final {
+    fn run_relationship_checks(
+        ctx: &PipelineCtx,
+        mut emit: impl FnMut(
+            &'static str,
+            usize,
+            GateActivityState,
+            Option<crate::ui::progress::GateFileProgress>,
+        ),
+    ) -> GateResult {
+        // Report the five activities this stage actually performs. A failed check
+        // can still be followed by diagnostic checks, so report the blocker only
+        // once all available evidence has been collected.
+        emit("import_receipts", 0, GateActivityState::Running, None);
+        let mut checks = Gate2Import.run(ctx).checks;
+        let mut attempted = 1;
+        let mut chain_progress = None;
+        checks.extend(
+            Gate3Deep
+                .run_inventory(
+                    ctx,
+                    || local_output_inventory(ctx, true),
+                    |check, files| {
+                        if let Some(files) = files {
+                            chain_progress = Some(files);
+                            emit(
+                                check,
+                                attempted - 1,
+                                GateActivityState::Running,
+                                Some(files),
+                            );
+                        } else {
+                            emit(check, attempted, GateActivityState::Running, None);
+                            attempted += 1;
+                        }
+                    },
+                )
+                .checks,
+        );
+        let result = gate_result(checks);
+        if let Some(failed) = result.checks.iter().find(|check| !check.passed) {
+            let blocker = match failed.name {
+                "count" | "blake3_sample" | "no_error" => "import_receipts",
+                name => name,
+            };
+            emit(
+                blocker,
+                attempted,
+                GateActivityState::Failed,
+                if blocker == "chain" {
+                    chain_progress
+                } else {
+                    None
+                },
+            );
+        } else {
+            emit(
+                "chain",
+                attempted,
+                GateActivityState::Passed,
+                chain_progress,
+            );
+        }
+        result
+    }
+
+    /// Validate the whole inventory and decode each output once in this uncached attempt.
+    #[must_use]
+    pub fn run_fresh_cleanup_resume(
+        &self,
+        ctx: &PipelineCtx,
+        pending: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+        pending_marker: &WorkingCopyMarker,
+    ) -> GateResult {
+        if !crate::common_utils::verification_cache_disabled() {
+            return final_cache_policy_failure();
+        }
+        let mut local = Gate1Local.run_fresh_scoped(pending, error_mode, pending_marker);
+        let decoded = if local.passed {
+            match local_output_inventory(pending, true) {
+                Ok(paths) => paths.into_iter().collect::<BTreeSet<_>>(),
+                Err(error) => {
+                    return gate_result(vec![detail(
+                        "decode",
+                        false,
+                        "complete pending output mapping".into(),
+                        error.to_string(),
+                        Vec::new(),
+                    )]);
+                }
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let decoded = &decoded;
+        let probes = [
+            LOCAL_REQUIRED_CHECKS[0],
+            LOCAL_REQUIRED_CHECKS[1],
+            LOCAL_REQUIRED_CHECKS[5],
+        ]
+        .map(|(name, probe)| {
+            (
+                name,
+                move |ctx: &PipelineCtx,
+                      files: &[PathBuf],
+                      progress: &mut dyn FnMut(usize, usize)| {
+                    if name != "decode" || decoded.is_empty() {
+                        return probe(ctx, files, progress);
+                    }
+                    let remaining = files
+                        .iter()
+                        .filter(|path| !decoded.contains(*path))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if files.len() != decoded.len() + remaining.len() {
+                        return detail(
+                            "decode",
+                            false,
+                            "unchanged output inventory".into(),
+                            "a freshly decoded pending output left the inventory".into(),
+                            Vec::new(),
+                        );
+                    }
+                    probe(ctx, &remaining, progress)
+                },
+            )
+        });
+        let activity = GateActivity::new(GateActivityKind::PhotosCustody);
+        let outputs = run_local_checks_with_probes(
+            &probes,
+            ctx,
+            || local_output_inventory(ctx, true),
+            |check, completed, total, state, files| {
+                activity.emit(check, completed, total, state, files);
+            },
+            error_mode,
+        );
+        local.passed &= outputs.passed;
+        local.checks.extend(outputs.checks);
+        local
+    }
+}
+
+impl VerificationGate for Gate2Final {
+    fn name(&self) -> &'static str {
+        "Gate 2 — Final local and Photos verification"
+    }
+
+    fn run(&self, ctx: &PipelineCtx) -> GateResult {
+        if !crate::common_utils::verification_cache_disabled() {
+            return final_cache_policy_failure();
+        }
+        let activity = GateActivity::new(GateActivityKind::PhotosRelationships);
+        Self::run_relationship_checks(ctx, |check, completed, state, files| {
+            activity.emit(check, completed, 5, state, files);
+        })
+    }
+}
+
+fn final_cache_policy_failure() -> GateResult {
+    gate_result(vec![detail(
+        "no_error",
+        false,
+        "explicit cache-disabled final verification scope".into(),
+        "final verification refused: cache-disabled scope is inactive".into(),
+        Vec::new(),
+    )])
+}
+
 fn gate_result(checks: Vec<CheckDetail>) -> GateResult {
     let passed = !checks.is_empty() && checks.iter().all(|check| check.passed);
     GateResult { passed, checks }
@@ -675,6 +1193,7 @@ const fn detail(
         expected,
         actual,
         affected_files,
+        file_failure_reasons: BTreeMap::new(),
         failure_scope: CheckFailureScope::Shared,
     }
 }
@@ -700,10 +1219,18 @@ fn check_count(expected: usize, actual: usize, files: &[PathBuf]) -> CheckDetail
     )
 }
 
-fn check_blake3_logged_outputs(ctx: &PipelineCtx) -> CheckDetail {
+fn check_blake3_logged_outputs(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+) -> CheckDetail {
     let mut failures = Vec::new();
     let mut hash_read_errors = 0usize;
-    for (rel_path, entry) in &ctx.blake3_log {
+    let total = ctx.blake3_log.len();
+    let report_progress = total > 0 && total == ctx.expected_count;
+    if report_progress {
+        progress(0, total);
+    }
+    for (index, (rel_path, entry)) in ctx.blake3_log.iter().enumerate() {
         let src = ctx.src_dir.join(rel_path);
         let out_rel = entry.out_rel.as_deref().map_or_else(
             || PathBuf::from(rel_path).with_extension("JXL"),
@@ -746,6 +1273,9 @@ fn check_blake3_logged_outputs(ctx: &PipelineCtx) -> CheckDetail {
         if !logged_hashes_current {
             failures.push(out);
         }
+        if report_progress {
+            progress(index + 1, total);
+        }
     }
     let verified = ctx.blake3_log.len().saturating_sub(failures.len());
     let actual = if hash_read_errors == 0 {
@@ -768,31 +1298,74 @@ fn check_blake3_logged_outputs(ctx: &PipelineCtx) -> CheckDetail {
     )
 }
 
-fn check_metadata_policy(ctx: &PipelineCtx) -> CheckDetail {
-    if ctx.output_format == Some(crate::image::format_detect::FormatKind::Avif) {
-        return check_meme_metadata_policy(ctx);
-    }
-    check_exact_metadata_copies(ctx)
+fn check_metadata_policy(ctx: &PipelineCtx, progress: &mut dyn FnMut(usize, usize)) -> CheckDetail {
+    check_metadata_policy_with_resume(ctx, progress, None)
 }
 
-fn check_meme_metadata_policy(ctx: &PipelineCtx) -> CheckDetail {
+fn check_metadata_policy_with_resume(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+    resume: Option<&Gate1ProofCache<'_>>,
+) -> CheckDetail {
+    match (ctx.metadata_policy, ctx.output_format) {
+        (crate::metadata::MetadataOutputPolicy::Preserve, _) => {
+            check_exact_metadata_copies_with_resume(ctx, progress, resume)
+        }
+        (
+            crate::metadata::MetadataOutputPolicy::Clear,
+            Some(crate::image::format_detect::FormatKind::Avif),
+        ) => check_meme_metadata_policy(ctx, progress),
+        _ => detail(
+            "metadata",
+            false,
+            "explicit supported private metadata policy for the selected pipeline".to_owned(),
+            format!(
+                "unsupported metadata policy {:?} for {:?}",
+                ctx.metadata_policy, ctx.output_format
+            ),
+            Vec::new(),
+        ),
+    }
+}
+
+fn check_meme_metadata_policy(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+) -> CheckDetail {
+    check_meme_metadata_with_probe(ctx, progress, |src, out| {
+        crate::metadata::verify_output_embedded_metadata(
+            src,
+            out,
+            crate::metadata::MetadataOutputPolicy::Clear,
+        )
+        .map(|_| ())
+    })
+}
+
+fn check_meme_metadata_with_probe(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+    mut probe: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> CheckDetail {
     let mut failures = Vec::new();
+    let mut file_failure_reasons = BTreeMap::new();
     let mut file_local = ctx.blake3_log.len() == ctx.expected_count;
     let mut cleared = 0usize;
     let mut first_mismatch = None;
-    for (rel_path, entry) in &ctx.blake3_log {
+    let total = ctx.blake3_log.len();
+    let report_progress = total > 0 && total == ctx.expected_count;
+    if report_progress {
+        progress(0, total);
+    }
+    for (index, (rel_path, entry)) in ctx.blake3_log.iter().enumerate() {
         let src = ctx.src_dir.join(rel_path);
         let out_rel = entry.out_rel.as_deref().map_or_else(
             || PathBuf::from(rel_path).with_extension("avif"),
             PathBuf::from,
         );
         let out = ctx.working_copy.join(out_rel);
-        match crate::metadata::verify_output_embedded_metadata(
-            &src,
-            &out,
-            crate::metadata::MetadataOutputPolicy::Clear,
-        ) {
-            Ok(_) => cleared = cleared.saturating_add(1),
+        match probe(&src, &out) {
+            Ok(()) => cleared = cleared.saturating_add(1),
             Err(err) => {
                 file_local &= err.kind() == std::io::ErrorKind::InvalidData;
                 if first_mismatch.is_none() {
@@ -803,8 +1376,12 @@ fn check_meme_metadata_policy(ctx: &PipelineCtx) -> CheckDetail {
                     &out,
                     format!("Meme Mode cleared-metadata verification failed during Gate 1: {err}"),
                 );
+                file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
+        }
+        if report_progress {
+            progress(index + 1, total);
         }
     }
     let passed = failures.is_empty() && ctx.blake3_log.len() == ctx.expected_count;
@@ -824,7 +1401,7 @@ fn check_meme_metadata_policy(ctx: &PipelineCtx) -> CheckDetail {
             )
         },
     );
-    file_failures(
+    let mut result = file_failures(
         detail(
             "metadata",
             passed,
@@ -833,38 +1410,87 @@ fn check_meme_metadata_policy(ctx: &PipelineCtx) -> CheckDetail {
             failures,
         ),
         file_local,
-    )
+    );
+    result.file_failure_reasons = file_failure_reasons;
+    result
 }
 
-fn check_exact_metadata_copies(ctx: &PipelineCtx) -> CheckDetail {
+#[cfg(test)]
+fn check_exact_metadata_copies(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+) -> CheckDetail {
+    check_exact_metadata_copies_with_resume(ctx, progress, None)
+}
+
+fn check_exact_metadata_copies_with_resume(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+    resume: Option<&Gate1ProofCache<'_>>,
+) -> CheckDetail {
+    check_exact_metadata_with_probe(ctx, progress, |src, out| {
+        crate::metadata::verify_exact_metadata_copy(src, out).and_then(|check| {
+            if !check.passed {
+                return Ok(check);
+            }
+            let embedded = || {
+                if let Some(resume) = resume {
+                    crate::metadata::verify_output_embedded_metadata_with_index(
+                        src,
+                        out,
+                        crate::metadata::MetadataOutputPolicy::Preserve,
+                        resume.sidecars(),
+                    )
+                    .map(|_| ())
+                } else {
+                    crate::metadata::verify_output_embedded_metadata(
+                        src,
+                        out,
+                        crate::metadata::MetadataOutputPolicy::Preserve,
+                    )
+                    .map(|_| ())
+                }
+            };
+            if let Some(resume) = resume {
+                resume.verify("embedded_metadata", src, out, embedded)?;
+            } else {
+                embedded()?;
+            }
+            Ok(check)
+        })
+    })
+}
+
+fn check_exact_metadata_with_probe(
+    ctx: &PipelineCtx,
+    progress: &mut dyn FnMut(usize, usize),
+    mut probe: impl FnMut(&Path, &Path) -> std::io::Result<crate::metadata::MetadataCopyCheck>,
+) -> CheckDetail {
     let mut failures = Vec::new();
+    let mut file_failure_reasons = BTreeMap::new();
     let mut file_local = ctx.blake3_log.len() == ctx.expected_count;
     let mut mismatch_count = 0usize;
     let mut first_mismatch = None;
-    for (rel_path, entry) in &ctx.blake3_log {
+    let total = ctx.blake3_log.len();
+    let report_progress = total > 0 && total == ctx.expected_count;
+    if report_progress {
+        progress(0, total);
+    }
+    for (index, (rel_path, entry)) in ctx.blake3_log.iter().enumerate() {
         let src = ctx.src_dir.join(rel_path);
         let out_rel = entry.out_rel.as_deref().map_or_else(
             || PathBuf::from(rel_path).with_extension("JXL"),
             PathBuf::from,
         );
         let out = ctx.working_copy.join(out_rel);
-        match crate::metadata::verify_exact_metadata_copy(&src, &out).and_then(|check| {
-            if !check.passed {
-                return Ok(check);
-            }
-            crate::metadata::verify_output_embedded_metadata(
-                &src,
-                &out,
-                crate::metadata::MetadataOutputPolicy::Preserve,
-            )
-            .map(|_| check)
-        }) {
+        match probe(&src, &out) {
             Ok(check) if check.passed => {}
             Ok(check) => {
                 mismatch_count = mismatch_count.saturating_add(1);
                 if first_mismatch.is_none() {
                     first_mismatch = Some(check.mismatches.join("; "));
                 }
+                file_failure_reasons.insert(out.clone(), check.mismatches.join("; "));
                 failures.push(out);
             }
             Err(err) => {
@@ -878,8 +1504,12 @@ fn check_exact_metadata_copies(ctx: &PipelineCtx) -> CheckDetail {
                     &out,
                     format!("metadata verification failed during Gate 1: {err}"),
                 );
+                file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
+        }
+        if report_progress {
+            progress(index + 1, total);
         }
     }
     let verified = ctx.blake3_log.len().saturating_sub(failures.len());
@@ -888,7 +1518,7 @@ fn check_exact_metadata_copies(ctx: &PipelineCtx) -> CheckDetail {
         |detail| format!("{verified} verified, {mismatch_count} failed; first {detail}"),
     );
 
-    file_failures(
+    let mut result = file_failures(
         detail(
             "metadata",
             failures.is_empty() && ctx.blake3_log.len() == ctx.expected_count,
@@ -900,7 +1530,9 @@ fn check_exact_metadata_copies(ctx: &PipelineCtx) -> CheckDetail {
             failures,
         ),
         file_local,
-    )
+    );
+    result.file_failure_reasons = file_failure_reasons;
+    result
 }
 
 fn out_rel_index(blake3_log: &Blake3Log) -> BTreeMap<String, &Blake3Entry> {
@@ -979,7 +1611,32 @@ fn check_nonzero_size(expected: usize, files: &[PathBuf]) -> CheckDetail {
     )
 }
 
-fn check_orientation_policy(ctx: &PipelineCtx, files: &[PathBuf]) -> CheckDetail {
+fn check_orientation_policy(
+    ctx: &PipelineCtx,
+    files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+) -> CheckDetail {
+    check_orientation_policy_with_resume(ctx, files, progress, None)
+}
+
+fn check_orientation_policy_with_resume(
+    ctx: &PipelineCtx,
+    files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+    resume: Option<&Gate1ProofCache<'_>>,
+) -> CheckDetail {
+    if files.is_empty() {
+        return detail(
+            "orient",
+            ctx.expected_count == 0 && ctx.blake3_log.is_empty(),
+            format!(
+                "{} encoded outputs for orientation checks",
+                ctx.expected_count
+            ),
+            "0 encoded outputs".into(),
+            Vec::new(),
+        );
+    }
     if !is_command_available("exiftool") {
         return detail(
             "orient",
@@ -1002,9 +1659,10 @@ fn check_orientation_policy(ctx: &PipelineCtx, files: &[PathBuf]) -> CheckDetail
             );
         }
     };
-    check_orientation_policy_with_probes(
+    check_orientation_policy_with_probes_and_resume(
         ctx,
         files,
+        progress,
         |path| {
             orientations
                 .get(path)
@@ -1012,13 +1670,52 @@ fn check_orientation_policy(ctx: &PipelineCtx, files: &[PathBuf]) -> CheckDetail
                 .ok_or_else(|| std::io::Error::other("orientation result missing"))
         },
         |source, output| {
-            if crate::image::format_detect::detect_true_format(output)
-                .map_err(|err| std::io::Error::other(err.to_string()))?
-                != crate::image::format_detect::FormatKind::Jxl
-            {
+            use crate::image::format_detect::{FormatKind, detect_true_format};
+
+            if detect_true_format(output).map_err(std::io::Error::other)? != FormatKind::Jxl {
                 return Ok(false);
             }
-            crate::image::fast_img::verify_jxl_roundtrip_integrity(source, output)
+            let source_format = detect_true_format(source).map_err(std::io::Error::other)?;
+            if !matches!(source_format, FormatKind::Jpeg | FormatKind::Jxl) {
+                use crate::image::orientation::{
+                    DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
+                    verify_pixel_jxl_orientation_metadata,
+                };
+                if !crate::probe_fast_img_lossless_static(source).map_err(std::io::Error::other)? {
+                    return Ok(false);
+                }
+                verify_pixel_jxl_orientation_metadata(output).map_err(std::io::Error::other)?;
+                return verify_orientation_pixel_diff(
+                    source,
+                    output,
+                    FormatKind::Jxl,
+                    DiffTolerance::Exact,
+                )
+                .map(|result| matches!(result, PixelDiffResult::Match))
+                .map_err(std::io::Error::other);
+            }
+            let reconstructed = if source_format == FormatKind::Jxl {
+                let jpeg = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+                    "fast_img_gate1_reconstruct_source",
+                    Some("mfb_gate1_source"),
+                    Some(".jpg"),
+                )?;
+                crate::image::jxl_utils::run_exact_jpeg_reconstruction(
+                    source,
+                    jpeg.path(),
+                    "Fast IMG Gate 1 source JPEG reconstruction",
+                )
+                .map_err(std::io::Error::other)?;
+                crate::image::jxl_utils::verify_reconstructed_jpeg_bytes(source, jpeg.path())
+                    .map_err(std::io::Error::other)?;
+                Some(jpeg)
+            } else {
+                None
+            };
+            let source_jpeg = reconstructed
+                .as_ref()
+                .map_or(source, tempfile::NamedTempFile::path);
+            crate::image::fast_img::verify_jxl_roundtrip_integrity(source_jpeg, output)
                 .map(|result| {
                     matches!(
                         result,
@@ -1027,14 +1724,39 @@ fn check_orientation_policy(ctx: &PipelineCtx, files: &[PathBuf]) -> CheckDetail
                 })
                 .map_err(|err| std::io::Error::other(err.to_string()))
         },
+        resume,
     )
 }
 
+#[cfg(test)]
 fn check_orientation_policy_with_probes<F, R>(
     ctx: &PipelineCtx,
     files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+    orientation_probe: F,
+    reconstruction_probe: R,
+) -> CheckDetail
+where
+    F: FnMut(&Path) -> std::io::Result<bool>,
+    R: FnMut(&Path, &Path) -> std::io::Result<bool>,
+{
+    check_orientation_policy_with_probes_and_resume(
+        ctx,
+        files,
+        progress,
+        orientation_probe,
+        reconstruction_probe,
+        None,
+    )
+}
+
+fn check_orientation_policy_with_probes_and_resume<F, R>(
+    ctx: &PipelineCtx,
+    files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
     mut orientation_probe: F,
     mut reconstruction_probe: R,
+    resume: Option<&Gate1ProofCache<'_>>,
 ) -> CheckDetail
 where
     F: FnMut(&Path) -> std::io::Result<bool>,
@@ -1054,9 +1776,14 @@ where
     let mut failures = Vec::new();
     let mut file_local = true;
     let mut tagged_count = 0usize;
-    let mut reconstructible_count = 0usize;
+    let mut verified_orientation_count = 0usize;
     let mut probe_errors = Vec::new();
-    for path in files {
+    let total = files.len();
+    let report_progress = total > 0 && total == ctx.expected_count;
+    if report_progress {
+        progress(0, total);
+    }
+    for (index, path) in files.iter().enumerate() {
         match orientation_probe(path) {
             Ok(true) => {
                 tagged_count += 1;
@@ -1064,17 +1791,38 @@ where
                     file_local = false;
                     failures.push(path.clone());
                     probe_errors.push(format!("{}: source mapping absent", path.display()));
+                    if report_progress {
+                        progress(index + 1, total);
+                    }
                     continue;
                 };
-                match reconstruction_probe(source, path) {
-                    Ok(true) => reconstructible_count += 1,
+                let reconstructed = if let Some(resume) = resume {
+                    resume
+                        .verify("orientation_reconstruction", source, path, || {
+                            if reconstruction_probe(source, path)? {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "Orientation lacks the required source-specific proof",
+                                ))
+                            }
+                        })
+                        .map(|()| true)
+                } else {
+                    reconstruction_probe(source, path)
+                };
+                match reconstructed {
+                    Ok(true) => verified_orientation_count += 1,
                     Ok(false) => failures.push(path.clone()),
                     Err(err) => {
                         file_local &= err.kind() == std::io::ErrorKind::InvalidData;
                         crate::media_conversion_gate::delivery_pipeline_path_audit(
                             "fast_img_gate1_orientation_reconstruction",
                             path,
-                            format!("Orientation tag lacks exact JPEG reconstruction proof: {err}"),
+                            format!(
+                                "Orientation tag lacks the required source-specific proof: {err}"
+                            ),
                         );
                         probe_errors.push(format!("{}: {err}", path.display()));
                         failures.push(path.clone());
@@ -1093,21 +1841,24 @@ where
                 failures.push(path.clone());
             }
         }
+        if report_progress {
+            progress(index + 1, total);
+        }
     }
     let actual = if let Some(first_error) = probe_errors.first() {
         format!(
-            "{tagged_count} tagged, {reconstructible_count} exact-reconstructible; {} orientation \
+            "{tagged_count} tagged, {verified_orientation_count} orientation-verified; {} orientation \
              proof errors; first {first_error}",
             probe_errors.len()
         )
     } else {
-        format!("{tagged_count} tagged, {reconstructible_count} exact-reconstructible")
+        format!("{tagged_count} tagged, {verified_orientation_count} orientation-verified")
     };
     file_failures(
         detail(
             "orient",
             failures.is_empty(),
-            "Orientation absent unless required by exact JPEG reconstruction".to_string(),
+            "Orientation absent or verified against the source".to_string(),
             actual,
             failures,
         ),
@@ -1123,6 +1874,41 @@ fn check_decode_probe(files: &[PathBuf]) -> CheckDetail {
 fn check_decode_probe_observed(
     files: &[PathBuf],
     progress: &mut dyn FnMut(usize, usize),
+) -> CheckDetail {
+    check_decode_probe_with_probe(files, progress, decode_output_probe)
+}
+
+fn check_decode_probe_with_resume(
+    files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+    resume: &Gate1ProofCache<'_>,
+) -> CheckDetail {
+    check_decode_probe_with_probe(files, progress, |path, format| {
+        let source = resume.source_for_output(path)?;
+        resume.verify("decode", &source, path, || {
+            decode_output_probe(path, format)
+        })
+    })
+}
+
+fn decode_output_probe(
+    path: &Path,
+    format: crate::image::format_detect::FormatKind,
+) -> std::io::Result<()> {
+    match format {
+        crate::image::format_detect::FormatKind::Avif => avifdec_decode_probe(path),
+        crate::image::format_detect::FormatKind::Jxl => djxl_decode_probe(path),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported delivery output format: {format:?}"),
+        )),
+    }
+}
+
+fn check_decode_probe_with_probe(
+    files: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+    mut probe: impl FnMut(&Path, crate::image::format_detect::FormatKind) -> std::io::Result<()>,
 ) -> CheckDetail {
     let mut detected = Vec::with_capacity(files.len());
     for path in files {
@@ -1165,19 +1951,14 @@ fn check_decode_probe_observed(
         );
     }
 
-    progress(0, detected.len());
+    if !detected.is_empty() {
+        progress(0, detected.len());
+    }
     let failures = detected
         .into_iter()
         .enumerate()
         .filter_map(|(index, (path, format))| {
-            let error = match format {
-                crate::image::format_detect::FormatKind::Avif => avifdec_decode_probe(&path),
-                crate::image::format_detect::FormatKind::Jxl => djxl_decode_probe(&path),
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsupported delivery output format: {format:?}"),
-                )),
-            };
+            let error = probe(&path, format);
             progress(index + 1, files.len());
             error.err().map(|err| (path, err))
         })
@@ -1311,6 +2092,22 @@ fn ensure_exiftool_success(path: &Path, status: ExitStatus, stderr: &[u8]) -> st
     )))
 }
 
+fn decode_probe_command(
+    executable: &Path,
+    input: &Path,
+    output: &Path,
+    thread_argument: &str,
+    threads: usize,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg(input)
+        .arg(output)
+        .arg(thread_argument)
+        .arg(threads.max(1).to_string());
+    command
+}
+
 fn avifdec_decode_probe(path: &Path) -> std::io::Result<()> {
     let temp = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "fast_img_gate1_decode_probe",
@@ -1325,8 +2122,15 @@ fn avifdec_decode_probe(path: &Path) -> std::io::Result<()> {
     let avifdec = resolve_tool_path("avifdec").ok_or_else(|| {
         std::io::Error::other("avifdec was not found or failed its runtime health check")
     })?;
-    let mut command = std::process::Command::new(avifdec);
-    command.arg(path).arg(temp.path());
+    let mut command = decode_probe_command(
+        &avifdec,
+        path,
+        temp.path(),
+        "--jobs",
+        crate::thread_manager::calculate_optimal_threads(
+            &crate::thread_manager::ThreadConfig::conservative(),
+        ),
+    );
     let output = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         std::time::Duration::from_secs(120),
@@ -1363,115 +2167,12 @@ fn avifdec_decode_probe(path: &Path) -> std::io::Result<()> {
 }
 
 fn djxl_decode_probe(path: &Path) -> std::io::Result<()> {
-    // Scratch must be .png, not .ppm: PPM is RGB-only, so grayscale (or CMYK) JXL
-    // outputs make djxl fail with "SelectFormat failed" despite a valid bitstream.
-    let temp = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "fast_img_gate1_decode_probe",
-        Some("mfb_gate1_decode"),
-        Some(".png"),
-    )
-    .map_err(|err| std::io::Error::other(format!("decode probe scratch tempfile failed: {err}")))?;
     let djxl = resolve_tool_path("djxl").ok_or_else(|| {
         std::io::Error::other("djxl was not found or failed its runtime health check")
     })?;
-    let mut command = std::process::Command::new(&djxl);
-    command.arg(path).arg(temp.path());
-    let output = crate::process_runner::run_command_with_liveness_timeout(
-        &mut command,
-        std::time::Duration::from_secs(120),
-        crate::process_runner::image_process_hard_timeout(),
-        "fast-img JXL decode probe",
-    )
-    .map_err(|err| std::io::Error::other(format!("djxl decode probe spawn failed: {err}")))?;
-    if output.status.success() {
-        let output_len = temp
-            .as_file()
-            .metadata()
-            .map_err(|err| {
-                std::io::Error::other(format!("djxl decode output metadata probe failed: {err}"))
-            })?
-            .len();
-        if output_len > 0 {
-            return Ok(());
-        }
-        return Err(std::io::Error::other(
-            "djxl decode probe returned success but produced an empty output",
-        ));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if crate::image::jxl_utils::is_jxl_png_icc_decode_error(&stderr) {
-        let jpeg_temp = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-            "fast_img_gate1_decode_probe",
-            Some("mfb_gate1_decode"),
-            Some(".jpg"),
-        )
-        .map_err(|err| {
-            std::io::Error::other(format!("decode probe JPEG scratch tempfile failed: {err}"))
-        })?;
-        let mut jpeg_command = std::process::Command::new(&djxl);
-        jpeg_command.arg(path).arg(jpeg_temp.path());
-        let jpeg_output = crate::process_runner::run_command_with_liveness_timeout(
-            &mut jpeg_command,
-            std::time::Duration::from_secs(120),
-            crate::process_runner::image_process_hard_timeout(),
-            "fast-img JXL JPEG decode probe",
-        )
-        .map_err(|err| {
-            std::io::Error::other(format!("djxl JPEG decode probe spawn failed: {err}"))
-        })?;
-        if jpeg_output.status.success() {
-            let output_len = jpeg_temp
-                .as_file()
-                .metadata()
-                .map_err(|err| {
-                    std::io::Error::other(format!(
-                        "djxl JPEG decode output metadata probe failed: {err}"
-                    ))
-                })?
-                .len();
-            if output_len > 0 {
-                crate::log_detail!(format!(
-                    "djxl decode probe retried as JPEG reconstruction after PNG ICC failure: {}",
-                    path.display()
-                ));
-                return Ok(());
-            }
-            return Err(std::io::Error::other(
-                "djxl JPEG decode probe returned success but produced an empty output",
-            ));
-        }
-        let jpeg_stderr = String::from_utf8_lossy(&jpeg_output.stderr);
-        let jpeg_stderr_tail = crate::media_conversion_gate::delivery_subprocess_log_tail_or_empty(
-            jpeg_stderr
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty()),
-        );
-        crate::log_detail!(format!(
-            "djxl JPEG decode probe failed: djxl {} {} -> exit {:?}; stderr tail: \
-             {jpeg_stderr_tail}",
-            path.display(),
-            jpeg_temp.path().display(),
-            jpeg_output.status.code()
-        ));
-        return Err(std::io::Error::other(format!(
-            "djxl JPEG decode probe exited {:?}; stderr tail: {jpeg_stderr_tail}",
-            jpeg_output.status.code()
-        )));
-    }
-    let stderr_tail = crate::media_conversion_gate::delivery_subprocess_log_tail_or_empty(
-        stderr.lines().rev().find(|line| !line.trim().is_empty()),
-    );
-    crate::log_detail!(format!(
-        "djxl decode probe failed: djxl {} {} -> exit {:?}; stderr tail: {stderr_tail}",
-        path.display(),
-        temp.path().display(),
-        output.status.code()
-    ));
-    Err(std::io::Error::other(format!(
-        "djxl decode probe exited {:?}; stderr tail: {stderr_tail}",
-        output.status.code()
-    )))
+    crate::image::orientation::decode_jxl_display_dimensions(&djxl, path)
+        .map(|_| ())
+        .map_err(std::io::Error::other)
 }
 
 fn sample_size(expected_count: usize) -> usize {
@@ -1501,7 +2202,7 @@ mod tests {
     use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn ctx_with_library(
         expected_count: usize,
@@ -1518,7 +2219,244 @@ mod tests {
                 photos_library_path: None,
             }),
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         }
+    }
+
+    #[test]
+    fn gate1_resume_orchestration_reuses_real_media_proofs_but_rechecks_filesystem_metadata() {
+        if !super::super::gate1_resume::isolate_final_verification_test(
+            "pipeline::verification::tests::gate1_resume_orchestration_reuses_real_media_proofs_but_rechecks_filesystem_metadata",
+        ).unwrap() { return; }
+        let root = tempfile::tempdir().unwrap();
+        let _store = crate::db::mfb_sqlite_store::set_test_store_path_for_tests(
+            root.path().join("store.sqlite"),
+        );
+        let src_dir = root.path().join("source");
+        let working_copy = root.path().join("output");
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::create_dir(&working_copy).unwrap();
+        let source = src_dir.join("synthetic.jpg");
+        let output = working_copy.join("synthetic.JXL");
+        image::RgbImage::from_pixel(4, 3, image::Rgb([20, 40, 60]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let tags = crate::ExiftoolBuilder::new()
+            .arg("-overwrite_original")
+            .arg("-EXIF:Orientation#=6")
+            .arg(crate::path_safety::exiftool_path_arg(&source).as_ref())
+            .build()
+            .output()
+            .unwrap();
+        assert!(
+            tags.status.success(),
+            "{}",
+            String::from_utf8_lossy(&tags.stderr)
+        );
+        let encoder = crate::common_utils::resolve_tool_path("cjxl")
+            .expect("cjxl is required for the real Gate 1 resume regression");
+        let encoded = std::process::Command::new(encoder)
+            .args(["--lossless_jpeg=1", "--effort=1"])
+            .arg(&source)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        crate::metadata::preserve_filesystem_for_delivery(&source, &output).unwrap();
+        let ctx = PipelineCtx {
+            src_dir,
+            working_copy,
+            expected_count: 1,
+            library_handle: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+            output_format: Some(crate::image::format_detect::FormatKind::Jxl),
+            blake3_log: BTreeMap::from([(
+                "synthetic.jpg".into(),
+                Blake3Entry {
+                    out_rel: Some("synthetic.JXL".into()),
+                    src: calculate_blake3_hash(&source).unwrap(),
+                    out: calculate_blake3_hash(&output).unwrap(),
+                    library_asset: None,
+                },
+            )]),
+        };
+        let cache = super::Gate1ProofCache::for_tests(&ctx, "synthetic-test-authority").unwrap();
+        let first_started = std::time::Instant::now();
+        let first =
+            Gate1Local::run_with_proof_cache(&ctx, crate::BatchErrorMode::LogAndContinue, &cache);
+        let fresh_duration = first_started.elapsed();
+        assert!(first.passed, "{first:?}");
+        assert_eq!(
+            cache.counts(),
+            (0, 3, 0),
+            "metadata, tagged orientation reconstruction and decode must each commit"
+        );
+        drop(cache);
+        let cache = super::Gate1ProofCache::for_tests(&ctx, "synthetic-test-authority").unwrap();
+        let resumed_started = std::time::Instant::now();
+        let second =
+            Gate1Local::run_with_proof_cache(&ctx, crate::BatchErrorMode::LogAndContinue, &cache);
+        let resumed_duration = resumed_started.elapsed();
+        assert!(second.passed, "{second:?}");
+        assert_eq!(cache.counts(), (3, 0, 0));
+        assert_eq!(
+            first.checks, second.checks,
+            "cached and fresh Gate results must remain identical"
+        );
+        eprintln!(
+            "synthetic Gate 1: fresh={fresh_duration:?}, resumed={resumed_duration:?}, complete checks unchanged"
+        );
+        drop(cache);
+        let mut marker =
+            super::WorkingCopyMarker::new(ctx.src_dir.clone(), ctx.working_copy.clone(), 1);
+        marker.blake3_log = ctx.blake3_log.clone();
+        let fresh = super::Gate1ProofCache::fresh_for_marker(&ctx, &marker)
+            .unwrap()
+            .unwrap();
+        let final_result =
+            Gate1Local::run_with_proof_cache(&ctx, crate::BatchErrorMode::LogAndContinue, &fresh);
+        assert!(final_result.passed, "{final_result:?}");
+        assert_eq!(
+            fresh.counts(),
+            (0, 3, 0),
+            "final metadata, orientation reconstruction and decoder must run again"
+        );
+        drop(fresh);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let rejecting_decoder = root.path().join("rejecting-djxl");
+            std::fs::write(&rejecting_decoder,
+                "#!/bin/sh\ncase \"$1\" in -version|--version) echo fixture-decoder; exit 0;; esac\nprintf x >> \"$0.calls\"\nexit 71\n").unwrap();
+            std::fs::set_permissions(&rejecting_decoder, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let _decoder = crate::common_utils::EnvGuard::set(
+                "MFB_TOOL_DJXL",
+                &rejecting_decoder.to_string_lossy(),
+            );
+            let fresh = super::Gate1ProofCache::fresh_for_marker(&ctx, &marker)
+                .unwrap()
+                .unwrap();
+            let rejected = Gate1Local::run_with_proof_cache(
+                &ctx,
+                crate::BatchErrorMode::LogAndContinue,
+                &fresh,
+            );
+            assert!(
+                !rejected.passed,
+                "warm persisted success cannot hide the current decoder failure"
+            );
+            assert_eq!(fresh.counts().0, 0);
+            assert!(
+                !std::fs::read(root.path().join("rejecting-djxl.calls"))
+                    .unwrap()
+                    .is_empty(),
+                "the final gate must execute the current decoder"
+            );
+            assert_eq!(
+                calculate_blake3_hash(&source).unwrap(),
+                ctx.blake3_log["synthetic.jpg"].src
+            );
+            assert_eq!(
+                calculate_blake3_hash(&output).unwrap(),
+                ctx.blake3_log["synthetic.jpg"].out
+            );
+        }
+        std::fs::set_times(
+            &output,
+            std::fs::FileTimes::new()
+                .set_modified(filetime::FileTime::from_unix_time(1_600_000_000, 0).into()),
+        )
+        .unwrap();
+        let cache = super::Gate1ProofCache::for_tests(&ctx, "synthetic-test-authority").unwrap();
+        let changed =
+            Gate1Local::run_with_proof_cache(&ctx, crate::BatchErrorMode::LogAndContinue, &cache);
+        assert!(
+            !changed.passed,
+            "a prior embedded-metadata receipt must not mask changed filesystem metadata"
+        );
+        assert!(
+            changed
+                .checks
+                .iter()
+                .any(|check| check.name == "metadata" && !check.passed)
+        );
+    }
+
+    #[test]
+    fn gate1_resume_shared_completion_failure_overrides_isolatable_decode_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let _store = crate::db::mfb_sqlite_store::set_test_store_path_for_tests(
+            root.path().join("store.sqlite"),
+        );
+        let source_root = root.path().join("source");
+        let output_root = root.path().join("output");
+        std::fs::create_dir(&source_root).unwrap();
+        std::fs::create_dir(&output_root).unwrap();
+        let source = source_root.join("a.jpg");
+        let output = output_root.join("a.JXL");
+        std::fs::write(&source, b"synthetic source").unwrap();
+        std::fs::write(&output, b"synthetic output").unwrap();
+        let ctx = PipelineCtx {
+            src_dir: source_root,
+            working_copy: output_root,
+            expected_count: 1,
+            library_handle: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+            output_format: None,
+            blake3_log: BTreeMap::from([(
+                "a.jpg".into(),
+                Blake3Entry {
+                    out_rel: Some("a.JXL".into()),
+                    src: calculate_blake3_hash(&source).unwrap(),
+                    out: calculate_blake3_hash(&output).unwrap(),
+                    library_asset: None,
+                },
+            )]),
+        };
+        let cache = super::Gate1ProofCache::for_tests(&ctx, "synthetic authority").unwrap();
+        let files_failed = super::file_failures(
+            super::detail(
+                "decode",
+                false,
+                "one decode".into(),
+                "invalid media".into(),
+                vec![output.clone()],
+            ),
+            true,
+        );
+        std::fs::write(
+            source.with_extension("xmp"),
+            b"new relationship during verification",
+        )
+        .unwrap();
+        let result = super::finish_local_proof_phase(files_failed, &cache);
+        assert!(!result.passed);
+        assert_eq!(result.failure_scope, super::CheckFailureScope::Shared);
+        assert!(
+            result
+                .actual
+                .contains("shared Gate 1 completion guard failed")
+        );
+        let mut states = Vec::new();
+        let probe =
+            |_: &PipelineCtx, _: &[PathBuf], _: &mut dyn FnMut(usize, usize)| result.clone();
+        let gate = super::run_required_checks(
+            &[("decode", probe)],
+            &ctx,
+            &[output],
+            |_, _, _, state, _| states.push(state),
+            crate::BatchErrorMode::LogAndContinue,
+        );
+        assert!(!gate.passed);
+        assert!(matches!(
+            states.last(),
+            Some(crate::ui::progress::GateActivityState::Failed)
+        ));
     }
 
     #[test]
@@ -1548,6 +2486,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         let result = Gate1Local.run(&ctx);
 
@@ -1756,6 +2695,102 @@ mod tests {
     }
 
     #[test]
+    fn metadata_checks_keep_each_files_own_failure_reason() {
+        let mut ctx = ctx_with_library(2, vec![]);
+        for stem in ["first", "second"] {
+            ctx.blake3_log.insert(
+                format!("{stem}.jpg"),
+                Blake3Entry {
+                    out_rel: Some(format!("{stem}.jxl")),
+                    src: format!("{stem}-source-hash"),
+                    out: format!("{stem}-output-hash"),
+                    library_asset: None,
+                },
+            );
+        }
+        let reason = |out: &std::path::Path| {
+            if out.ends_with("first.jxl") {
+                "first mismatch"
+            } else {
+                "second mismatch"
+            }
+        };
+        let exact = super::check_exact_metadata_with_probe(&ctx, &mut |_, _| {}, |_, out| {
+            if out.ends_with("first.jxl") {
+                Ok(crate::metadata::MetadataCopyCheck {
+                    passed: false,
+                    mismatches: vec![reason(out).to_owned()],
+                })
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    reason(out),
+                ))
+            }
+        });
+        let clear = super::check_meme_metadata_with_probe(&ctx, &mut |_, _| {}, |_, out| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                reason(out),
+            ))
+        });
+        for metadata in [exact, clear] {
+            let mut checks = super::LOCAL_REQUIRED_CHECKS
+                .iter()
+                .map(|(name, _)| super::detail(name, true, "pass".into(), "pass".into(), vec![]))
+                .collect::<Vec<_>>();
+            checks[3] = metadata;
+            let failures = super::gate_result(checks)
+                .isolated_source_failures(&ctx)
+                .unwrap();
+            assert!(failures["first.jpg"].contains("first mismatch"));
+            assert!(!failures["first.jpg"].contains("second mismatch"));
+            assert!(failures["second.jpg"].contains("second mismatch"));
+            assert!(!failures["second.jpg"].contains("first mismatch"));
+        }
+    }
+
+    #[test]
+    fn local_failure_isolation_does_not_attribute_first_file_summary_to_others() {
+        let mut ctx = ctx_with_library(2, vec![]);
+        for stem in ["first", "second"] {
+            ctx.blake3_log.insert(
+                format!("{stem}.jpg"),
+                Blake3Entry {
+                    out_rel: Some(format!("{stem}.jxl")),
+                    src: format!("{stem}-source-hash"),
+                    out: format!("{stem}-output-hash"),
+                    library_asset: None,
+                },
+            );
+        }
+        let mut checks = super::LOCAL_REQUIRED_CHECKS
+            .iter()
+            .map(|(name, _)| super::detail(name, true, "pass".into(), "pass".into(), vec![]))
+            .collect::<Vec<_>>();
+        checks[3] = super::file_failures(
+            super::detail(
+                "metadata",
+                false,
+                "matching metadata".into(),
+                "first.jxl: first file mismatch".into(),
+                vec![
+                    ctx.working_copy.join("first.jxl"),
+                    ctx.working_copy.join("second.jxl"),
+                ],
+            ),
+            true,
+        );
+        let failures = super::gate_result(checks)
+            .isolated_source_failures(&ctx)
+            .unwrap();
+        assert!(failures["first.jpg"].contains("first.jxl"));
+        assert!(failures["second.jpg"].contains("second.jxl"));
+        assert!(!failures["second.jpg"].contains("first.jxl"));
+        assert!(!failures["second.jpg"].contains("first file mismatch"));
+    }
+
+    #[test]
     fn local_failure_isolation_rejects_incomplete_or_ambiguous_evidence() {
         let mut ctx = ctx_with_library(2, vec![]);
         for stem in ["bad", "good"] {
@@ -1817,6 +2852,31 @@ mod tests {
     }
 
     #[test]
+    fn gate_decode_commands_bound_threads_without_changing_decode_semantics() {
+        for flag in ["--num_threads", "--jobs"] {
+            for threads in [0, 1, 3] {
+                let command = super::decode_probe_command(
+                    Path::new("/synthetic/decoder"),
+                    Path::new("/synthetic/input"),
+                    Path::new("/synthetic/output.png"),
+                    flag,
+                    threads,
+                );
+                let expected = threads.max(1).to_string();
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        std::ffi::OsStr::new("/synthetic/input"),
+                        std::ffi::OsStr::new("/synthetic/output.png"),
+                        std::ffi::OsStr::new(flag),
+                        std::ffi::OsStr::new(&expected),
+                    ],
+                );
+            }
+        }
+    }
+
+    #[test]
     fn decode_file_progress_is_bound_to_check_attempts_not_success() {
         let ctx = ctx_with_library(2, vec![]);
         let probe = |_: &PipelineCtx, _: &[PathBuf], progress: &mut dyn FnMut(usize, usize)| {
@@ -1859,6 +2919,18 @@ mod tests {
             &mut |n, total| attempts.push((n, total)),
         );
         assert!(!failed.passed);
+        assert_eq!(attempts, Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn empty_decode_output_set_does_not_report_file_progress() {
+        let mut attempts = Vec::new();
+        let check = super::check_decode_probe_with_probe(
+            &[],
+            &mut |done, total| attempts.push((done, total)),
+            |_, _| panic!("empty output must not be probed"),
+        );
+        assert!(check.passed);
         assert_eq!(attempts, Vec::<(usize, usize)>::new());
     }
 
@@ -1996,6 +3068,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         let result = Gate2Import.run(&ctx);
 
@@ -2012,6 +3085,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         let result = Gate3Deep.run(&ctx);
 
@@ -2032,6 +3106,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
                 LibraryAssetRecord {
                     rel_path: "b.AVIF".to_string(),
@@ -2041,6 +3117,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
             ],
         );
@@ -2112,11 +3190,14 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
 
+        let mut attempts = Vec::new();
         let check = super::check_orientation_policy_with_probes(
             &ctx,
             &files,
+            &mut |done, total| attempts.push((done, total)),
             |_| Err(std::io::Error::other("synthetic exiftool failure")),
             |_, _| Ok(false),
         );
@@ -2129,6 +3210,7 @@ mod tests {
             "probe failure must be preserved in check detail: {}",
             check.actual
         );
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
     }
 
     #[test]
@@ -2151,11 +3233,13 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
 
         let check = super::check_orientation_policy_with_probes(
             &ctx,
             &files,
+            &mut |_, _| {},
             |_| Ok(true),
             |actual_source, actual_output| {
                 assert_eq!(actual_source, source);
@@ -2166,17 +3250,61 @@ mod tests {
 
         assert!(check.passed);
         assert_eq!(check.affected_files, [] as [std::path::PathBuf; 0]);
-        assert!(check.actual.contains("1 exact-reconstructible"));
+        assert!(check.actual.contains("1 orientation-verified"));
 
+        let second_output = PathBuf::from("/tmp/unoriented.JXL");
+        let mut mixed_log = ctx.blake3_log.clone();
+        mixed_log.insert(
+            "unoriented.jpg".to_owned(),
+            Blake3Entry {
+                out_rel: Some("unoriented.JXL".to_owned()),
+                ..Blake3Entry::default()
+            },
+        );
+        let mixed_ctx = PipelineCtx {
+            working_copy: ctx.working_copy,
+            src_dir: ctx.src_dir,
+            blake3_log: mixed_log,
+            expected_count: 2,
+            library_handle: None,
+            output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+        };
+        let mixed_files = vec![output.clone(), second_output];
+        let mut rejected_attempts = Vec::new();
         let rejected = super::check_orientation_policy_with_probes(
-            &ctx,
-            &files,
-            |_| Ok(true),
+            &mixed_ctx,
+            &mixed_files,
+            &mut |done, total| rejected_attempts.push((done, total)),
+            |path| Ok(path == output),
             |_, _| Ok(false),
         );
         assert!(!rejected.passed);
-        assert_eq!(rejected.affected_files, files);
+        assert_eq!(rejected.affected_files, [output]);
         assert_eq!(rejected.failure_scope, super::CheckFailureScope::Files);
+        assert_eq!(rejected_attempts, [(0, 2), (1, 2), (2, 2)]);
+    }
+
+    #[test]
+    fn empty_orientation_output_set_does_not_report_file_progress() {
+        let mut ctx = PipelineCtx {
+            working_copy: PathBuf::from("/tmp"),
+            src_dir: PathBuf::from("/tmp"),
+            blake3_log: Blake3Log::new(),
+            expected_count: 0,
+            library_handle: None,
+            output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+        };
+        let mut attempts = Vec::new();
+
+        let mut record = |done, total| attempts.push((done, total));
+        let check = super::check_orientation_policy(&ctx, &[], &mut record);
+
+        assert!(check.passed);
+        ctx.expected_count = 1;
+        assert!(!super::check_orientation_policy(&ctx, &[], &mut record).passed);
+        assert_eq!(attempts, [] as [(usize, usize); 0]);
     }
 
     #[test]
@@ -2197,6 +3325,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         ctx.blake3_log.insert(
             "a.jpg".to_string(),
@@ -2208,9 +3337,13 @@ mod tests {
             },
         );
 
-        let result = super::check_blake3_logged_outputs(&ctx);
+        let mut attempts = Vec::new();
+        let result = super::check_blake3_logged_outputs(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
 
         assert!(result.passed, "{result:?}");
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
     }
 
     #[test]
@@ -2231,6 +3364,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         ctx.blake3_log.insert(
             "a.jpg".to_string(),
@@ -2243,10 +3377,54 @@ mod tests {
         );
         std::fs::write(&out, b"final-jxl-container-after-drift").unwrap();
 
-        let result = super::check_blake3_logged_outputs(&ctx);
+        let mut attempts = Vec::new();
+        let result = super::check_blake3_logged_outputs(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
 
         assert!(!result.passed, "{result:?}");
         assert_eq!(result.affected_files, vec![out]);
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn gate1_blake3_incomplete_mapping_keeps_shared_failure_without_progress_denominator() {
+        let root = tempfile::TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let working_copy = root.path().join("working");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&working_copy).unwrap();
+        let source = src_dir.join("one.jpg");
+        let output = working_copy.join("one.JXL");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&output, b"output").unwrap();
+        let ctx = PipelineCtx {
+            working_copy,
+            src_dir,
+            blake3_log: BTreeMap::from([(
+                "one.jpg".to_owned(),
+                Blake3Entry {
+                    out_rel: Some("one.JXL".to_owned()),
+                    src: calculate_blake3_hash(&source).unwrap(),
+                    out: calculate_blake3_hash(&output).unwrap(),
+                    library_asset: None,
+                },
+            )]),
+            expected_count: 2,
+            library_handle: None,
+            output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+        };
+        let mut attempts = Vec::new();
+
+        let result = super::check_blake3_logged_outputs(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
+
+        assert!(!result.passed);
+        assert_eq!(result.failure_scope, super::CheckFailureScope::Shared);
+        assert_eq!(result.affected_files, [] as [PathBuf; 0]);
+        assert_eq!(attempts, [] as [(usize, usize); 0]);
     }
 
     #[test]
@@ -2260,10 +3438,18 @@ mod tests {
         let out = wc.join("a.JXL");
         std::fs::write(&src, b"source-jpeg-bytes").unwrap();
         std::fs::write(&out, b"jxl-output-bytes").unwrap();
-        filetime::set_file_mtime(&src, filetime::FileTime::from_unix_time(1_700_000_000, 0))
-            .unwrap();
-        filetime::set_file_mtime(&out, filetime::FileTime::from_unix_time(1_700_000_123, 0))
-            .unwrap();
+        std::fs::set_times(
+            &src,
+            std::fs::FileTimes::new()
+                .set_modified(filetime::FileTime::from_unix_time(1_700_000_000, 0).into()),
+        )
+        .unwrap();
+        std::fs::set_times(
+            &out,
+            std::fs::FileTimes::new()
+                .set_modified(filetime::FileTime::from_unix_time(1_700_000_123, 0).into()),
+        )
+        .unwrap();
         let mut ctx = PipelineCtx {
             working_copy: wc,
             src_dir,
@@ -2271,6 +3457,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         ctx.blake3_log.insert(
             "a.jpg".to_string(),
@@ -2282,17 +3469,196 @@ mod tests {
             },
         );
 
-        let result = super::check_exact_metadata_copies(&ctx);
+        let mut attempts = Vec::new();
+        let result = super::check_exact_metadata_copies(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
 
         assert!(!result.passed);
         assert_eq!(result.name, "metadata");
         assert_eq!(result.affected_files, vec![out]);
         assert_eq!(result.failure_scope, super::CheckFailureScope::Files);
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
         assert!(
             result.actual.contains("Exact metadata copy mismatch"),
             "metadata gate must expose exact-copy mismatch: {}",
             result.actual
         );
+
+        ctx.expected_count = 2;
+        let mut incomplete_attempts = Vec::new();
+        let incomplete = super::check_exact_metadata_copies(&ctx, &mut |done, total| {
+            incomplete_attempts.push((done, total));
+        });
+        assert!(!incomplete.passed);
+        assert_eq!(incomplete.failure_scope, super::CheckFailureScope::Shared);
+        assert_eq!(incomplete_attempts, [] as [(usize, usize); 0]);
+    }
+
+    #[test]
+    fn gate1_metadata_keeps_malformed_ifd1_file_local() {
+        let root = tempfile::TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let wc = root.path().join("src_optimized");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&wc).unwrap();
+        let src = src_dir.join("bad.jpg");
+        let out = wc.join("bad.jpg");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0]))
+            .save_with_format(&src, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = std::fs::read(&src).unwrap();
+        // The valid IFD0 points to an IFD1 outside this EXIF payload.
+        let mut malformed = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00".to_vec();
+        malformed.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&src, &malformed).unwrap();
+        std::fs::write(&out, &malformed).unwrap();
+        let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        std::fs::set_times(&src, std::fs::FileTimes::new().set_modified(mtime.into())).unwrap();
+        std::fs::set_times(&out, std::fs::FileTimes::new().set_modified(mtime.into())).unwrap();
+        let ctx = PipelineCtx {
+            working_copy: wc,
+            src_dir,
+            blake3_log: BTreeMap::from([(
+                "bad.jpg".into(),
+                Blake3Entry {
+                    out_rel: Some("bad.jpg".into()),
+                    src: calculate_blake3_hash(&src).unwrap(),
+                    out: calculate_blake3_hash(&out).unwrap(),
+                    library_asset: None,
+                },
+            )]),
+            expected_count: 1,
+            library_handle: None,
+            output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+        };
+        let result = super::check_exact_metadata_copies(&ctx, &mut |_, _| {});
+        assert!(!result.passed);
+        assert_eq!(result.failure_scope, super::CheckFailureScope::Files);
+        assert_eq!(result.affected_files.as_slice(), std::slice::from_ref(&out));
+        assert!(
+            result.actual.contains("Bad IFD1 directory"),
+            "{}",
+            result.actual
+        );
+
+        // ExifTool corrects the trailing slash in this namespace when reading.
+        // That is a file-local metadata failure even when JPEG bytes match.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:MicrosoftPhoto=\"http://ns.microsoft.com/photo/1.0/\"><MicrosoftPhoto:Rating>1</MicrosoftPhoto:Rating></rdf:Description></rdf:RDF></x:xmpmeta>";
+        let mut xmp_jpeg = b"\xff\xd8\xff\xe1".to_vec();
+        xmp_jpeg.extend_from_slice(&u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+        xmp_jpeg.extend_from_slice(xmp);
+        xmp_jpeg.extend_from_slice(&jpeg[2..]);
+        for path in [&src, &out] {
+            std::fs::write(path, &xmp_jpeg).unwrap();
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(mtime.into())).unwrap();
+        }
+        let result = super::check_exact_metadata_copies(&ctx, &mut |_, _| {});
+        assert!(!result.passed);
+        assert_eq!(result.failure_scope, super::CheckFailureScope::Files);
+        assert_eq!(result.affected_files, [out]);
+        assert!(
+            result
+                .actual
+                .contains("Fixed incorrect URI for xmlns:MicrosoftPhoto"),
+            "{}",
+            result.actual
+        );
+        assert_eq!(std::fs::read(src).unwrap(), xmp_jpeg);
+    }
+
+    #[test]
+    fn gate1_preserves_repeated_namespace_warning_in_jpeg_archive_and_managed_jxl() {
+        if !crate::CjxlBuilder::check_available() || !crate::DjxlBuilder::check_available() {
+            eprintln!("SKIP: cjxl/djxl unavailable for Gate 1 metadata regression");
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let wc = root.path().join("working");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&wc).unwrap();
+        let src = src_dir.join("image.jpg");
+        let out = wc.join("image.jxl");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0]))
+            .save_with_format(&src, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = std::fs::read(&src).unwrap();
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:MicrosoftPhoto=\"http://ns.microsoft.com/photo/1.0/\"><MicrosoftPhoto:Rating>1</MicrosoftPhoto:Rating></rdf:Description></rdf:RDF></x:xmpmeta>";
+        let mut segment = b"\xff\xe1".to_vec();
+        segment.extend_from_slice(&u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+        segment.extend_from_slice(xmp);
+        std::fs::write(&src, [&jpeg[..2], &segment, &segment, &jpeg[2..]].concat()).unwrap();
+        let encoded = crate::CjxlBuilder::new()
+            .input(&src)
+            .output(&out)
+            .lossless_jpeg(true)
+            .build()
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        for path in [&src, &out] {
+            let diagnostic = crate::ExiftoolBuilder::new()
+                .arg("-j")
+                .arg("-a")
+                .arg("-Warning")
+                .build()
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(diagnostic.status.success());
+            assert!(
+                String::from_utf8_lossy(&diagnostic.stdout)
+                    .contains("Fixed incorrect URI for xmlns:MicrosoftPhoto")
+            );
+        }
+        let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for path in [&src, &out] {
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(mtime.into())).unwrap();
+        }
+        let mut ctx = PipelineCtx {
+            working_copy: wc.clone(),
+            src_dir: src_dir.clone(),
+            blake3_log: BTreeMap::from([(
+                "image.jpg".into(),
+                Blake3Entry {
+                    out_rel: Some("image.jxl".into()),
+                    src: calculate_blake3_hash(&src).unwrap(),
+                    out: calculate_blake3_hash(&out).unwrap(),
+                    library_asset: None,
+                },
+            )]),
+            expected_count: 1,
+            library_handle: None,
+            output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+        };
+        let result = super::check_exact_metadata_copies(&ctx, &mut |_, _| {});
+        assert!(result.passed, "{}", result.actual);
+
+        let managed = src_dir.join("managed.jxl");
+        let copied = wc.join("managed.jxl");
+        std::fs::copy(&out, &managed).unwrap();
+        std::fs::copy(&out, &copied).unwrap();
+        for path in [&managed, &copied] {
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(mtime.into())).unwrap();
+        }
+        ctx.blake3_log = BTreeMap::from([(
+            "managed.jxl".into(),
+            Blake3Entry {
+                out_rel: Some("managed.jxl".into()),
+                src: calculate_blake3_hash(&managed).unwrap(),
+                out: calculate_blake3_hash(&copied).unwrap(),
+                library_asset: None,
+            },
+        )]);
+        let result = super::check_exact_metadata_copies(&ctx, &mut |_, _| {});
+        assert!(result.passed, "{}", result.actual);
     }
 
     #[test]
@@ -2324,8 +3690,16 @@ mod tests {
             );
         }
         let shared_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        filetime::set_file_mtime(&src, shared_mtime).unwrap();
-        filetime::set_file_mtime(&out, shared_mtime).unwrap();
+        std::fs::set_times(
+            &src,
+            std::fs::FileTimes::new().set_modified(shared_mtime.into()),
+        )
+        .unwrap();
+        std::fs::set_times(
+            &out,
+            std::fs::FileTimes::new().set_modified(shared_mtime.into()),
+        )
+        .unwrap();
         let mut ctx = PipelineCtx {
             working_copy: wc,
             src_dir,
@@ -2333,6 +3707,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         ctx.blake3_log.insert(
             "a.jpg".to_string(),
@@ -2344,7 +3719,7 @@ mod tests {
             },
         );
 
-        let result = super::check_exact_metadata_copies(&ctx);
+        let result = super::check_exact_metadata_copies(&ctx, &mut |_, _| {});
 
         assert!(!result.passed);
         assert_eq!(result.affected_files, vec![out]);
@@ -2353,6 +3728,35 @@ mod tests {
             "Gate 1 must expose embedded wrong-source metadata: {}",
             result.actual
         );
+    }
+
+    #[test]
+    fn gate1_metadata_requires_explicit_supported_intent() {
+        use crate::image::format_detect::FormatKind;
+        use crate::metadata::MetadataOutputPolicy;
+
+        let mut ctx = ctx_with_library(1, Vec::new());
+        ctx.output_format = Some(FormatKind::Avif);
+        let preserve = super::check_metadata_policy(&ctx, &mut |_, _| {});
+        assert!(!preserve.passed);
+        assert!(preserve.expected.contains("exact filesystem and embedded"));
+
+        ctx.metadata_policy = MetadataOutputPolicy::Clear;
+        let clear = super::check_metadata_policy(&ctx, &mut |_, _| {});
+        assert!(!clear.passed);
+        assert!(clear.expected.contains("cleared-metadata"));
+
+        for format in [None, Some(FormatKind::Jxl)] {
+            ctx.output_format = format;
+            let mut attempts = Vec::new();
+            let rejected = super::check_metadata_policy(&ctx, &mut |done, total| {
+                attempts.push((done, total));
+            });
+            assert!(!rejected.passed);
+            assert_eq!(rejected.failure_scope, super::CheckFailureScope::Shared);
+            assert!(rejected.actual.contains("unsupported metadata policy"));
+            assert_eq!(attempts, [] as [(usize, usize); 0]);
+        }
     }
 
     #[test]
@@ -2377,6 +3781,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: Some(crate::image::format_detect::FormatKind::Avif),
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Clear,
         };
         ctx.blake3_log.insert(
             "a.png".to_string(),
@@ -2388,9 +3793,13 @@ mod tests {
             },
         );
 
-        let result = super::check_metadata_policy(&ctx);
+        let mut attempts = Vec::new();
+        let result = super::check_metadata_policy(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
 
         assert!(result.passed, "{result:?}");
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
         assert!(
             result.expected.contains("cleared-metadata"),
             "meme gate must require cleared metadata: {}",
@@ -2426,6 +3835,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: Some(crate::image::format_detect::FormatKind::Avif),
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Clear,
         };
         ctx.blake3_log.insert(
             "a.avif".to_string(),
@@ -2437,11 +3847,15 @@ mod tests {
             },
         );
 
-        let result = super::check_metadata_policy(&ctx);
+        let mut attempts = Vec::new();
+        let result = super::check_metadata_policy(&ctx, &mut |done, total| {
+            attempts.push((done, total));
+        });
 
         assert!(!result.passed);
         assert_eq!(result.affected_files, vec![out]);
         assert!(result.actual.contains("Description"), "{result:?}");
+        assert_eq!(attempts, [(0, 1), (1, 1)]);
     }
 
     #[test]
@@ -2486,6 +3900,7 @@ mod tests {
             expected_count: 1,
             library_handle: None,
             output_format: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
         };
         ctx.blake3_log.insert(
             "a.jpg".to_string(),
@@ -2497,7 +3912,7 @@ mod tests {
             },
         );
 
-        let result = super::check_blake3_logged_outputs(&ctx);
+        let result = super::check_blake3_logged_outputs(&ctx, &mut |_, _| {});
 
         assert!(!result.passed, "{result:?}");
         assert!(
@@ -2536,6 +3951,8 @@ mod tests {
                 photos_uuid: None,
                 library_blake3: None,
                 xmp_sidecar_blake3: None,
+                gif_source_quarantine_blake3: None,
+                gif_photos_quarantine_blake3: None,
             }],
         );
         ctx.blake3_log.insert(
@@ -2559,6 +3976,124 @@ mod tests {
     }
 
     #[test]
+    fn final_gate2_preserves_both_custody_groups_and_legacy_failure_state() {
+        if !super::super::gate1_resume::isolate_final_verification_test(
+            "pipeline::verification::tests::final_gate2_preserves_both_custody_groups_and_legacy_failure_state",
+        ).unwrap() { return; }
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        std::fs::write(root.path().join("a.JXL"), [0xff, 0x0a, 0]).unwrap();
+        std::fs::write(root.path().join("unowned.JXL"), [0xff, 0x0a, 1]).unwrap();
+        let mut ctx = ctx_with_library(
+            1,
+            vec![LibraryAssetRecord {
+                rel_path: "a.JXL".into(),
+                blake3: "out".into(),
+                sync_status: "photos_local".into(),
+                ..Default::default()
+            }],
+        );
+        ctx.working_copy = root.path().to_owned();
+        ctx.output_format = Some(crate::image::format_detect::FormatKind::Jxl);
+        ctx.blake3_log.insert(
+            "a.jpg".into(),
+            Blake3Entry {
+                out_rel: Some("a.JXL".into()),
+                src: "source".into(),
+                out: "out".into(),
+                library_asset: Some("out".into()),
+            },
+        );
+        assert!(
+            !super::Gate2Final.run(&ctx).passed,
+            "an inactive final policy cannot authorize a pass"
+        );
+        let _uncached = crate::common_utils::UncachedVerificationScope::new().unwrap();
+        use crate::ui::progress::GateActivityState::{Failed, Passed, Running};
+        let trace = |ctx: &super::PipelineCtx| {
+            let mut events = Vec::new();
+            let result = super::Gate2Final::run_relationship_checks(
+                ctx,
+                |check, completed, state, files| {
+                    events.push((check, completed, state, files));
+                },
+            );
+            (result, events)
+        };
+        let (passed, events) = trace(&ctx);
+        let all_checks = [
+            ("import_receipts", 0, Running, None),
+            ("count_x3", 1, Running, None),
+            ("sync", 2, Running, None),
+            ("quarantine", 3, Running, None),
+            ("chain", 4, Running, None),
+        ];
+        let attempt = |processed| {
+            Some(crate::ui::progress::GateFileProgress {
+                processed,
+                total: 1,
+            })
+        };
+        let chain_attempts = [
+            ("chain", 4, Running, attempt(0)),
+            ("chain", 4, Running, attempt(1)),
+        ];
+        assert_eq!(&events[..5], &all_checks);
+        assert_eq!(&events[5..7], &chain_attempts);
+        assert_eq!(events[7..], [("chain", 5, Passed, attempt(1))]);
+        assert!(super::Gate2Final.run(&ctx).passed);
+        assert!(passed.passed);
+        assert!(root.path().join("unowned.JXL").is_file());
+        assert_eq!(passed.checks.len(), 7);
+        let mut marker =
+            super::WorkingCopyMarker::new(ctx.src_dir.clone(), ctx.working_copy.clone(), 1);
+        marker.apply_final_gate2(&passed);
+        assert_eq!(marker.stage, super::FastImgStageName::Gate3Passed);
+        for deep_failure in [false, true] {
+            let mut changed = ctx.clone();
+            let library = changed.library_handle.as_mut().unwrap();
+            if deep_failure {
+                library.imported_assets[0].quarantined = true;
+            } else {
+                library.import_error_count = 1;
+            }
+            let (failed, events) = trace(&changed);
+            let blocker = if deep_failure {
+                "quarantine"
+            } else {
+                "import_receipts"
+            };
+            assert_eq!(&events[..5], &all_checks);
+            assert_eq!(&events[5..7], &chain_attempts);
+            assert_eq!(events[7..], [(blocker, 5, Failed, None)]);
+            assert!(!failed.passed);
+            assert_eq!(failed.checks.len(), 7);
+            marker.apply_final_gate2(&failed);
+            assert_eq!(marker.stage, super::FastImgStageName::Gate3Failed);
+            assert!(marker.error.is_some());
+        }
+        let mut broken_chain = ctx.clone();
+        broken_chain
+            .blake3_log
+            .get_mut("a.jpg")
+            .unwrap()
+            .library_asset = None;
+        let (failed, events) = trace(&broken_chain);
+        assert!(!failed.passed);
+        assert_eq!(events[7..], [("chain", 5, Failed, attempt(1))]);
+
+        let mut legacy = ctx.clone();
+        legacy.blake3_log.get_mut("a.jpg").unwrap().out_rel = None;
+        let (_, events) = trace(&legacy);
+        assert!(events.iter().all(|event| event.3.is_none()));
+
+        std::fs::remove_file(root.path().join("a.JXL")).unwrap();
+        let (failed, events) = trace(&ctx);
+        assert!(!failed.passed);
+        assert_eq!(&events[..2], &all_checks[..2]);
+        assert_eq!(events[2..], [("count_x3", 2, Failed, None)]);
+    }
+
+    #[test]
     fn gate2_rejects_duplicate_library_paths() {
         let mut ctx = ctx_with_library(
             2,
@@ -2571,6 +4106,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
                 LibraryAssetRecord {
                     rel_path: "a.JXL".to_string(),
@@ -2580,6 +4117,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
             ],
         );
@@ -2626,6 +4165,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
                 LibraryAssetRecord {
                     rel_path: "a.JXL".to_string(),
@@ -2635,6 +4176,8 @@ mod tests {
                     photos_uuid: None,
                     library_blake3: None,
                     xmp_sidecar_blake3: None,
+                    gif_source_quarantine_blake3: None,
+                    gif_photos_quarantine_blake3: None,
                 },
             ],
         );
@@ -2782,6 +4325,7 @@ impl From<bool> for CheckPassed {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Gate1Checks {
     pub count: CheckPassed,
     pub blake3: CheckPassed,
@@ -2793,6 +4337,7 @@ pub struct Gate1Checks {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Gate2Checks {
     pub count: CheckPassed,
     pub blake3_sample: CheckPassed,
@@ -2800,6 +4345,7 @@ pub struct Gate2Checks {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Gate3Checks {
     pub count_x3: CheckPassed,
     pub sync: CheckPassed,
@@ -2808,6 +4354,359 @@ pub struct Gate3Checks {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FastImgProcessingContract {
+    pub schema: u8,
+    pub tool_policy: crate::runtime_config::ToolPolicy,
+    pub fallback_policy: crate::runtime_config::FallbackPolicy,
+    pub encoding: FastImgEncodingParameters,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "strategy", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum FastImgEncodingParameters {
+    /// Deliver an original resource without running an encoder.
+    Gif,
+    HevcMov,
+    Jxl {
+        jpeg_effort: u8,
+        jpeg_effort_search: crate::runtime_config::JpegEffortSearch,
+        // An absent field identifies the historical JPEG-only source admission policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pixel_effort_ceiling: Option<u8>,
+        archive: bool,
+        allow_expert_options: bool,
+    },
+    Avif {
+        avif_quality: u8,
+        avif_speed: u8,
+        quality_search: crate::runtime_config::QualitySearch,
+        avif_metadata_policy: crate::runtime_config::AvifMetadataPolicy,
+        allow_expert_options: bool,
+    },
+}
+
+impl FastImgProcessingContract {
+    #[must_use]
+    pub const fn admits_lossless_pixels(&self) -> bool {
+        matches!(
+            self.encoding,
+            FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Compare only settings used by the saved task. Jobs created before pixel
+    /// encoding continue to scan their original JPEG-only primary inventory.
+    #[must_use]
+    pub fn matches_current_settings(&self, current: &Self) -> bool {
+        let mut effective = current.clone();
+        // Existing GIF imports keep the staged filenames bound to their saved Photos requests.
+        if self.encoding == FastImgEncodingParameters::Gif
+            && effective.encoding == self.encoding
+            && self.schema == 1
+            && effective.schema == 2
+        {
+            effective.schema = self.schema;
+        }
+        if let (
+            FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                jpeg_effort_search: crate::runtime_config::JpegEffortSearch::Full,
+                ..
+            },
+            FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling,
+                ..
+            },
+        ) = (&self.encoding, &mut effective.encoding)
+        {
+            *pixel_effort_ceiling = None;
+            effective.schema = self.schema;
+        }
+        self == &effective
+    }
+
+    /// Validate persisted processing intent without assigning missing historical
+    /// evidence the settings of the current attempt.
+    ///
+    /// # Errors
+    /// Rejects unknown schemas, a conflicting strategy, or invalid encoder values.
+    pub fn validate(&self, strategy: &str) -> Result<(), String> {
+        if !matches!(self.schema, 1 | 2) {
+            return Err(format!(
+                "unsupported fast-img processing contract schema {}; expected 1 or 2",
+                self.schema
+            ));
+        }
+        match &self.encoding {
+            FastImgEncodingParameters::Gif if strategy == "gif" => Ok(()),
+            FastImgEncodingParameters::HevcMov if strategy == "hevc-mov" && self.schema == 2 => {
+                Ok(())
+            }
+            FastImgEncodingParameters::Jxl {
+                jpeg_effort,
+                pixel_effort_ceiling,
+                ..
+            } if strategy == "jxl"
+                && (1..=11).contains(jpeg_effort)
+                && if self.schema == 1 {
+                    pixel_effort_ceiling.is_none_or(|effort| (2..=10).contains(&effort))
+                } else {
+                    pixel_effort_ceiling.is_some_and(|effort| (2..=10).contains(&effort))
+                } =>
+            {
+                Ok(())
+            }
+            FastImgEncodingParameters::Avif {
+                avif_quality,
+                avif_speed,
+                ..
+            } if self.schema == 1
+                && strategy == "avif"
+                && (10..=100).contains(avif_quality)
+                && *avif_speed <= 10 =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "invalid fast-img processing contract for strategy {strategy}: {:?}",
+                self.encoding
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhotosSubmissionKind {
+    Encoded,
+    Original,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PhotosSubmissionBackend {
+    Native {
+        journal_path: PathBuf,
+        request_blake3: String,
+    },
+    Applescript {
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhotosSubmissionIntent {
+    pub kind: PhotosSubmissionKind,
+    pub source_rel: String,
+    pub source_blake3: String,
+    pub output_rel: String,
+    pub output_blake3: String,
+    pub album_name: String,
+    pub photos_library_path: Option<PathBuf>,
+    pub backend: PhotosSubmissionBackend,
+}
+
+/// Submission is evidence of a possible Photos side effect, not a delivery receipt.
+/// An incomplete history must never be interpreted as proof that an older asset
+/// was not submitted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhotosSubmissionHistory {
+    pub schema: u8,
+    pub complete_from_creation: bool,
+    pub intents: Vec<PhotosSubmissionIntent>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PhotosSubmissionRequest<'a> {
+    Native(&'a Path),
+    Applescript(&'a str),
+}
+
+impl PhotosSubmissionIntent {
+    fn request_identity(&self) -> PhotosSubmissionRequest<'_> {
+        match &self.backend {
+            PhotosSubmissionBackend::Native { journal_path, .. } => {
+                PhotosSubmissionRequest::Native(journal_path)
+            }
+            PhotosSubmissionBackend::Applescript { request_id } => {
+                PhotosSubmissionRequest::Applescript(request_id)
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (kind, rel) in [
+            ("Photos submission source", self.source_rel.as_str()),
+            ("Photos submission output", self.output_rel.as_str()),
+        ] {
+            validate_marker_relative_path(kind, rel)?;
+        }
+        validate_submission_blake3("source", &self.source_blake3)?;
+        validate_submission_blake3("output", &self.output_blake3)?;
+        if self.album_name.is_empty() || self.album_name.contains('\0') {
+            return Err("Photos submission album name must be non-empty and contain no NUL".into());
+        }
+        if let Some(path) = &self.photos_library_path {
+            validate_submission_absolute_path("Photos library", path)?;
+        }
+        match &self.backend {
+            PhotosSubmissionBackend::Native {
+                journal_path,
+                request_blake3,
+            } => {
+                validate_submission_absolute_path("native journal", journal_path)?;
+                validate_submission_blake3("native request", request_blake3)?;
+            }
+            PhotosSubmissionBackend::Applescript { request_id } => {
+                if request_id.is_empty() || request_id.chars().any(char::is_control) {
+                    return Err(
+                        "Photos submission request ID must be non-empty and contain no control characters"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_submission_blake3(kind: &str, hash: &str) -> Result<(), String> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(format!(
+            "Photos submission {kind} BLAKE3 must contain exactly 64 lowercase hexadecimal digits"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_submission_path_normalized(kind: &str, path: &Path) -> Result<(), String> {
+    let normalized: PathBuf = path.components().collect();
+    if path.as_os_str().as_encoded_bytes().contains(&0)
+        || normalized.as_os_str() != path.as_os_str()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Err(format!(
+            "Photos submission {kind} path must be normalized: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_submission_absolute_path(kind: &str, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(format!(
+            "Photos submission {kind} path must be an absolute non-root path: {}",
+            path.display()
+        ));
+    }
+    validate_submission_path_normalized(kind, path)
+}
+
+impl PhotosSubmissionHistory {
+    fn validate(&self) -> Result<(), String> {
+        if self.schema != 1 {
+            return Err(format!(
+                "unsupported Photos submission history schema {}; expected 1",
+                self.schema
+            ));
+        }
+        let mut requests = BTreeMap::new();
+        let mut entries = BTreeSet::new();
+        for intent in &self.intents {
+            intent.validate()?;
+            let request = intent.request_identity();
+            let scope = (&intent.backend, &intent.photos_library_path);
+            if let Some(previous) = requests.insert(request, scope)
+                && previous != scope
+            {
+                return Err(format!(
+                    "Photos submission request has conflicting request hash or library scope for {}",
+                    intent.output_rel
+                ));
+            }
+            if !entries.insert((request, intent.output_rel.as_str())) {
+                return Err(format!(
+                    "Photos submission history contains duplicate request entry {}",
+                    intent.output_rel
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedRetrySourceRootObservation {
+    NotFound,
+}
+
+/// Fresh finish-only observations bound to the exact pre-finalization state.
+/// Missing source data is observed, never attributed to an MFB deletion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FailedRetryFinishEvidence {
+    pub schema: u8,
+    pub task_key: String,
+    pub request_key: String,
+    pub manifest_blake3: String,
+    pub verified_snapshot_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_primary_cleanup_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_tier2_cleanup_blake3: Option<String>,
+    pub verified_revision: i64,
+    pub verified_stage: FastImgStageName,
+    pub verified_tier2_in_progress: bool,
+    pub verified_error: Option<String>,
+    pub source_root_observation: FailedRetrySourceRootObservation,
+    pub verified_output_count: u64,
+    pub verified_primary_photos_count: u64,
+    pub verified_original_photos_count: u64,
+    pub observed_at: String,
+}
+
+impl FailedRetryFinishEvidence {
+    fn validate(&self) -> Result<(), String> {
+        if self.schema != 1 || self.verified_revision < 0 {
+            return Err("Unsupported failed-only finalization evidence schema/revision".into());
+        }
+        for (name, hash) in [
+            ("finish task", &self.task_key),
+            ("finish request", &self.request_key),
+            ("finish manifest", &self.manifest_blake3),
+            ("finish snapshot", &self.verified_snapshot_blake3),
+        ] {
+            validate_submission_blake3(name, hash)?;
+        }
+        if let Some(hash) = &self.verified_primary_cleanup_blake3 {
+            validate_submission_blake3("finish primary cleanup", hash)?;
+        }
+        if let Some(hash) = &self.verified_tier2_cleanup_blake3 {
+            validate_submission_blake3("finish Tier 2 cleanup", hash)?;
+        }
+        chrono::DateTime::parse_from_rfc3339(&self.observed_at).map_err(|error| {
+            format!("Invalid failed-only finalization observation time: {error}")
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WorkingCopyMarker {
     pub schema: u8,
     pub src_dir: PathBuf,
@@ -2820,11 +4719,24 @@ pub struct WorkingCopyMarker {
     pub gate1_checks: Gate1Checks,
     pub gate2_checks: Gate2Checks,
     pub gate3_checks: Gate3Checks,
+    #[serde(deserialize_with = "deserialize_unique_marker_map")]
     pub blake3_log: Blake3Log,
-    #[serde(default)]
+    /// Present once this task has committed to durable primary unlink evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_cleanup_journal: bool,
+    /// Present once this task has committed to durable original-format unlink evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tier2_cleanup_journal: bool,
+    #[serde(default, deserialize_with = "deserialize_unique_marker_map")]
     pub skipped_sources: SkippedSourceLog,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_marker_map")]
     pub failed_sources: FailedSourceLog,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub tier2_failed_sources: FailedSourceLog,
     /// Tier-2 lossy modern static assets imported directly into Photos.
     #[serde(default)]
     pub tier2_imported_assets: Vec<LibraryAssetRecord>,
@@ -2835,6 +4747,10 @@ pub struct WorkingCopyMarker {
     /// Primary fast-img Photos assets, including UUIDs needed for fresh resume verification.
     #[serde(default)]
     pub photos_imported_assets: Vec<LibraryAssetRecord>,
+    /// Append-only evidence survives failure isolation, cleanup, and retry.
+    /// Missing historical coverage is retained rather than upgraded on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    photos_submission_history: Option<PhotosSubmissionHistory>,
     /// Canonical Photos library selected for this marker's import custody proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_library_path: Option<PathBuf>,
@@ -2847,18 +4763,78 @@ pub struct WorkingCopyMarker {
     pub strategy: String,
     #[serde(default)]
     pub metadata_policy_version: u32,
+    /// Route-specific effective encoding intent, distinct from tool identity and
+    /// Photos delivery evidence. Missing historical intent is never filled in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_contract: Option<FastImgProcessingContract>,
+    /// Digest of the immutable Core admission rows for a new full-discovery task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission_plan_blake3: Option<String>,
+    /// Binds a failed-only child to its immutable, normalized Core manifest.
+    /// A missing relation must not turn this child into an ordinary task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_retry_manifest_blake3: Option<String>,
+    /// The primary share of a routed retry's total admitted source count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_retry_primary_source_count: Option<usize>,
+    /// Only the compare-and-finalize operation can establish this observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_retry_finish_evidence: Option<FailedRetryFinishEvidence>,
+    /// Exact private runtime authority used by this task; it is recovery state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_snapshot_manifest: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_snapshot_identity: Option<String>,
+    /// Explicitly distinguishes an unpinned run from a legacy marker with missing authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_snapshot_disabled: bool,
+}
+
+fn deserialize_unique_marker_map<'de, D, V>(
+    deserializer: D,
+) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueMap<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a marker map with unique source paths")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, V>()? {
+                if values.insert(key.clone(), value).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate marker source path {key}"
+                    )));
+                }
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_map(UniqueMap(std::marker::PhantomData))
 }
 
 fn default_strategy() -> String {
     "jxl".to_string()
 }
 
-fn validate_marker_relative_path(kind: &str, rel: &str) -> Result<(), String> {
+pub(crate) fn validate_marker_relative_path(kind: &str, rel: &str) -> Result<(), String> {
     let path = Path::new(rel);
     if rel.is_empty()
+        || rel.contains('\0')
         || path
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
     {
         return Err(format!(
             "fast-img marker {kind} must be a non-empty normalized relative path: {rel:?}"
@@ -2867,16 +4843,54 @@ fn validate_marker_relative_path(kind: &str, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), String> {
+/// Derive an exact Fast IMG state key from a file path inside its inventory root.
+///
+/// # Errors
+/// Rejects paths outside the root and keys that cannot be represented exactly in state.
+pub fn fast_img_relative_key(path: &Path, root: &Path, kind: &str) -> Result<String, String> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        format!(
+            "fast-img {kind} path {} is outside its root {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    let key = relative
+        .to_str()
+        .ok_or_else(|| format!("fast-img {kind} path is not UTF-8: {path:?}"))?;
+    validate_marker_relative_path(kind, key)?;
+    Ok(key.to_owned())
+}
+
+/// Independently read a regular file and verify its complete recorded digest.
+/// # Errors
+/// Rejects linked, unreadable, changed or nonmatching files.
+pub fn verify_regular_file_blake3(path: &Path, expected: &str) -> std::io::Result<()> {
+    let observation = FinalInputObservation::capture(path)?;
+    if observation.blake3() != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File content differs from its recorded BLAKE3",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject linked components in a Fast IMG output path, including a linked root.
+///
+/// # Errors
+/// Returns an error for an invalid relative path, symlink, or inspection failure.
+pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), String> {
     let mut current = root.to_path_buf();
-    for component in rel.components() {
-        let Component::Normal(name) = component else {
+    for component in std::iter::once(None).chain(rel.components().map(Some)) {
+        if let Some(Component::Normal(name)) = component {
+            current.push(name);
+        } else if component.is_some() {
             return Err(format!(
                 "fast-img marker output path is not normalized: {}",
                 rel.display()
             ));
-        };
-        current.push(name);
+        }
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
@@ -2912,16 +4926,35 @@ impl WorkingCopyMarker {
             gate2_checks: Gate2Checks::default(),
             gate3_checks: Gate3Checks::default(),
             blake3_log: Blake3Log::new(),
+            primary_cleanup_journal: false,
+            tier2_cleanup_journal: false,
             skipped_sources: SkippedSourceLog::new(),
             failed_sources: FailedSourceLog::new(),
+            tier2_failed_sources: FailedSourceLog::new(),
             tier2_imported_assets: Vec::new(),
             tier2_in_progress: false,
             photos_imported_assets: Vec::new(),
+            photos_submission_history: Some(PhotosSubmissionHistory {
+                schema: 1,
+                complete_from_creation: true,
+                intents: Vec::new(),
+            }),
             photos_library_path: None,
             photos_import_naming_policy: None,
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,
+            processing_contract: None,
+            admission_plan_blake3: None,
+            failed_retry_manifest_blake3: None,
+            failed_retry_primary_source_count: None,
+            failed_retry_finish_evidence: None,
+            tool_snapshot_manifest: crate::common_utils::active_tool_snapshot()
+                .map(|snapshot| snapshot.manifest_path.clone()),
+            tool_snapshot_identity: crate::common_utils::active_tool_snapshot()
+                .map(|snapshot| snapshot.identity.clone()),
+            tool_snapshot_disabled: crate::runtime_config::active()
+                .is_some_and(|config| !config.execution.external_tool_snapshot),
         }
     }
 
@@ -2931,15 +4964,108 @@ impl WorkingCopyMarker {
         self
     }
 
+    /// Primary cleanup is not terminal while original-format delivery is pending.
     #[must_use]
-    pub fn expected_output_count(&self) -> usize {
-        self.src_jpeg_count
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self.stage, FastImgStageName::CleanupComplete) && !self.tier2_in_progress
+    }
+
+    #[must_use]
+    pub const fn failed_retry_finish_evidence(&self) -> Option<&FailedRetryFinishEvidence> {
+        self.failed_retry_finish_evidence.as_ref()
+    }
+
+    #[must_use]
+    pub const fn photos_submission_history(&self) -> Option<&PhotosSubmissionHistory> {
+        self.photos_submission_history.as_ref()
+    }
+
+    /// Record a batch before submitting it to Photos. Repeating an identical
+    /// request entry is idempotent; any changed identity or evidence is rejected.
+    /// This does not confer delivery or source-cleanup eligibility.
+    ///
+    /// # Errors
+    /// Rejects invalid or conflicting evidence without changing the marker.
+    pub fn record_photos_submissions(
+        &mut self,
+        intents: &[PhotosSubmissionIntent],
+    ) -> Result<(), String> {
+        if intents.is_empty() {
+            return self.validate_photos_submission_history();
+        }
+        let mut history =
+            self.photos_submission_history
+                .clone()
+                .unwrap_or_else(|| PhotosSubmissionHistory {
+                    schema: 1,
+                    complete_from_creation: false,
+                    intents: Vec::new(),
+                });
+        history.validate()?;
+        let mut entries = BTreeMap::new();
+        for intent in &history.intents {
+            entries.insert(
+                (intent.request_identity(), intent.output_rel.as_str()),
+                intent,
+            );
+        }
+        let mut additions = Vec::new();
+        for intent in intents {
+            let key = (intent.request_identity(), intent.output_rel.as_str());
+            if let Some(previous) = entries.get(&key) {
+                if *previous != intent {
+                    return Err(format!(
+                        "Photos submission request entry conflicts with existing evidence for {}",
+                        intent.output_rel
+                    ));
+                }
+            } else {
+                entries.insert(key, intent);
+                additions.push(intent.clone());
+            }
+        }
+        drop(entries);
+        history.intents.extend(additions);
+        history.validate()?;
+        self.photos_submission_history = Some(history);
+        Ok(())
+    }
+
+    fn validate_photos_submission_history(&self) -> Result<(), String> {
+        if let Some(history) = &self.photos_submission_history {
+            history.validate()?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn primary_source_count(&self) -> usize {
+        match self.failed_retry_primary_source_count {
+            Some(count) => count,
+            None => self.src_jpeg_count,
+        }
+    }
+
+    pub fn all_failed_sources(&self) -> impl Iterator<Item = (&String, &SkippedSourceEntry)> {
+        self.failed_sources.iter().chain(&self.tier2_failed_sources)
+    }
+
+    #[must_use]
+    pub const fn failed_source_count(&self) -> usize {
+        self.failed_sources
+            .len()
+            .saturating_add(self.tier2_failed_sources.len())
+    }
+
+    #[must_use]
+    pub const fn expected_output_count(&self) -> usize {
+        self.primary_source_count()
             .saturating_sub(self.skipped_sources.len())
             .saturating_sub(self.failed_sources.len())
     }
 
     #[must_use]
-    pub fn recorded_source_count(&self) -> usize {
+    pub const fn recorded_source_count(&self) -> usize {
         self.blake3_log
             .len()
             .saturating_add(self.skipped_sources.len())
@@ -2947,13 +5073,13 @@ impl WorkingCopyMarker {
     }
 
     #[must_use]
-    pub fn source_disposition_is_complete(&self) -> bool {
-        self.recorded_source_count() == self.src_jpeg_count
+    pub const fn source_disposition_is_complete(&self) -> bool {
+        self.recorded_source_count() == self.primary_source_count()
     }
 
     #[must_use]
-    pub fn source_disposition_over_recorded(&self) -> bool {
-        self.recorded_source_count() > self.src_jpeg_count
+    pub const fn source_disposition_over_recorded(&self) -> bool {
+        self.recorded_source_count() > self.primary_source_count()
     }
 
     pub fn validate_source_disposition_disjoint(&self) -> Result<(), String> {
@@ -2970,12 +5096,47 @@ impl WorkingCopyMarker {
                 return Err(format!("{rel} recorded as both skipped and failed"));
             }
         }
+        for (rel, failure) in &self.tier2_failed_sources {
+            if self.blake3_log.contains_key(rel)
+                || self.skipped_sources.contains_key(rel)
+                || self.failed_sources.contains_key(rel)
+            {
+                return Err(format!(
+                    "Original-format failure {rel} overlaps a primary outcome"
+                ));
+            }
+            validate_submission_blake3("original-format failure", &failure.src)?;
+            if failure.reason.trim().is_empty() {
+                return Err(format!("Original-format failure {rel} has no reason"));
+            }
+        }
+        for asset in &self.tier2_imported_assets {
+            if self.tier2_failed_sources.contains_key(&asset.rel_path) {
+                return Err(format!(
+                    "{} has both an original-format failure and a delivery receipt",
+                    asset.rel_path
+                ));
+            }
+        }
+        if let Some(history) = self.photos_submission_history() {
+            for intent in &history.intents {
+                if intent.kind == PhotosSubmissionKind::Original
+                    && self.tier2_failed_sources.contains_key(&intent.source_rel)
+                {
+                    return Err(format!(
+                        "{} has both a pre-submission failure and a Photos submission",
+                        intent.source_rel
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn validate_library_asset_receipts_unique(&self) -> Result<(), String> {
         let mut primary_paths = BTreeSet::new();
         for asset in &self.photos_imported_assets {
+            asset.validate_original_quarantine_binding(false)?;
             if !primary_paths.insert(asset.rel_path.as_str()) {
                 return Err(format!(
                     "fast-img marker has duplicate primary Photos receipt path {}",
@@ -2986,6 +5147,10 @@ impl WorkingCopyMarker {
 
         let mut tier2_paths = BTreeSet::new();
         for asset in &self.tier2_imported_assets {
+            asset.validate_original_quarantine_binding(
+                crate::delivery_codec_strategy::FastVidOriginal::from_strategy(&self.strategy)
+                    .is_some(),
+            )?;
             if !tier2_paths.insert(asset.rel_path.as_str()) {
                 return Err(format!(
                     "fast-img marker has duplicate tier-2 Photos receipt path {}",
@@ -3017,6 +5182,7 @@ impl WorkingCopyMarker {
             .keys()
             .chain(self.skipped_sources.keys())
             .chain(self.failed_sources.keys())
+            .chain(self.tier2_failed_sources.keys())
         {
             validate_marker_relative_path("source path", rel)?;
         }
@@ -3106,6 +5272,12 @@ impl WorkingCopyMarker {
         self.error = (!result.passed).then(|| summarize_checks(&result.checks));
     }
 
+    /// Keep legacy marker fields/stages readable while committing one final Gate 2 result.
+    pub fn apply_final_gate2(&mut self, result: &GateResult) {
+        self.apply_gate2(result);
+        self.apply_gate3(result);
+    }
+
     pub fn apply_gate3(&mut self, result: &GateResult) {
         for check in &result.checks {
             match check.name {
@@ -3125,7 +5297,21 @@ impl WorkingCopyMarker {
     }
 }
 
-fn canonical_working_copy_path(path: &Path) -> std::io::Result<PathBuf> {
+/// Resolve the Fast IMG directory identity even after its last component is gone.
+/// # Errors
+/// Rejects non-directories, linked leaves and unavailable parents.
+pub fn canonical_working_copy_path(path: &Path) -> std::io::Result<PathBuf> {
+    let private_parent = if let Some(parent) = path.parent()
+        && parent
+            .file_name()
+            .is_some_and(|name| name == PHOTOS_WORKING_COPY_DIRECTORY)
+        && parent == photos_working_copy_directory()?
+    {
+        inspect_photos_working_copy_directory(parent)?;
+        Some(parent)
+    } else {
+        None
+    };
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_dir() => path.canonicalize(),
         Ok(_) => Err(std::io::Error::other(format!(
@@ -3139,7 +5325,10 @@ fn canonical_working_copy_path(path: &Path) -> std::io::Result<PathBuf> {
             let name = path
                 .file_name()
                 .ok_or_else(|| std::io::Error::other("fast-img output has no file name"))?;
-            Ok(parent.canonicalize()?.join(name))
+            Ok(match private_parent {
+                Some(parent) => parent.join(name),
+                None => parent.canonicalize()?.join(name),
+            })
         }
         Err(error) => Err(error),
     }
@@ -3160,87 +5349,270 @@ pub fn working_copy_dir(src: &Path) -> PathBuf {
     src.with_file_name(format!("{name}_optimized"))
 }
 
+const PHOTOS_WORKING_COPY_DIRECTORY: &str = "fast-img-photos";
+
+fn photos_working_copy_directory() -> std::io::Result<PathBuf> {
+    let configured = crate::process_lock::inspect_mfb_root_path().map_err(std::io::Error::other)?;
+    Ok(canonical_prospective_directory(&configured)?.join(PHOTOS_WORKING_COPY_DIRECTORY))
+}
+
+fn canonical_prospective_directory(configured: &Path) -> std::io::Result<PathBuf> {
+    if configured
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::other(
+            "Photos task state path contains a parent traversal",
+        ));
+    }
+    for ancestor in configured.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let suffix = configured
+                    .strip_prefix(ancestor)
+                    .map_err(std::io::Error::other)?;
+                return Ok(canonical.join(suffix));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "missing MFB state ancestor",
+    ))
+}
+
+#[derive(Debug)]
+struct PhotosWorkingCopyUnavailable {
+    directory: PathBuf,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for PhotosWorkingCopyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Photos working-copy storage unavailable at {}: {}",
+            self.directory.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for PhotosWorkingCopyUnavailable {}
+
+/// Distinguish a blocked private output from an unreadable state authority.
+#[must_use]
+pub fn is_photos_working_copy_unavailable(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<PhotosWorkingCopyUnavailable>())
+        .is_some()
+}
+
+fn inspect_photos_working_copy_directory(directory: &Path) -> std::io::Result<()> {
+    let unavailable = |reason| {
+        std::io::Error::other(PhotosWorkingCopyUnavailable {
+            directory: directory.to_owned(),
+            reason,
+        })
+    };
+    let metadata = match std::fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(unavailable("permission denied"));
+        }
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return Err(unavailable("expected a real directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and only reads the process identity.
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || metadata.mode() & 0o700 != 0o700
+        {
+            return Err(unavailable(
+                "expected a directory accessible only to its owner",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Select a stable Photos working-copy base without writing to state or source.
+pub fn photos_working_copy_base(src: &Path) -> std::io::Result<PathBuf> {
+    let directory = photos_working_copy_directory()?;
+    validate_photos_state_location(src)?;
+    inspect_photos_working_copy_directory(&directory)?;
+    let key = blake3::hash(src.as_os_str().as_encoded_bytes()).to_hex();
+    Ok(directory.join(format!("{key}_optimized")))
+}
+
+/// Refuse state initialization that would write inside a Photos task's source or its parent.
+pub fn validate_photos_state_location(src: &Path) -> std::io::Result<()> {
+    let directory = photos_working_copy_directory()?;
+    let root = directory
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing MFB state root"))?;
+    if src.starts_with(&directory) {
+        return Err(std::io::Error::other(
+            "Photos working-copy storage overlaps the source or its parent",
+        ));
+    }
+    verify_photos_state_path(src, root)?;
+    for child in [
+        "tmp",
+        "logs",
+        "locks",
+        "cache",
+        "state",
+        "runtime",
+        "runtime/toolchains",
+        "runtime/toolchains/sources",
+        "photos-native",
+    ] {
+        let path = root.join(child);
+        if src.starts_with(&path) {
+            return Err(std::io::Error::other(
+                "Photos working-copy storage overlaps the source or its parent",
+            ));
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "Photos task state must be a real directory: {}",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        verify_photos_state_path(src, &path)?;
+    }
+    if let Ok(logs) = std::env::var(crate::constants::ENV_MFB_LOG_DIR)
+        && !logs.trim().is_empty()
+    {
+        let path = std::path::absolute(logs.trim())?;
+        verify_photos_state_path(src, &canonical_prospective_directory(&path)?)?;
+    }
+    if let Some(control) = crate::batch_control::control_path()?
+        && let Some(parent) = control.parent()
+    {
+        verify_photos_state_path(src, &parent.canonicalize()?)?;
+    }
+    Ok(())
+}
+
+fn verify_photos_state_path(src: &Path, root: &Path) -> std::io::Result<()> {
+    let overlaps =
+        || std::io::Error::other("Photos working-copy storage overlaps the source or its parent");
+    if root.starts_with(src) || Some(root) == src.parent() {
+        return Err(overlaps());
+    }
+    // Creating any absent state ancestor can add an entry to the source parent.
+    for path in root.ancestors() {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) if Some(path) == src.parent() => return Err(overlaps()),
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Validate a fresh Photos destination before initializing app state.
+pub fn validate_new_photos_working_copy_location(src: &Path) -> std::io::Result<()> {
+    photos_working_copy_base(src).map(|_| ())
+}
+
+/// Create private Photos working-copy storage only during execution.
+pub fn prepare_photos_working_copy_parent(src: &Path, output: &Path) -> std::io::Result<()> {
+    let directory = photos_working_copy_directory()?;
+    if output.parent() != Some(directory.as_path()) {
+        return Ok(());
+    }
+    photos_working_copy_base(src)?;
+    crate::process_lock::get_mfb_root().map_err(std::io::Error::other)?;
+    #[cfg(unix)]
+    let result = {
+        use std::os::fd::AsRawFd;
+        let root = directory
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing MFB state root"))?;
+        let root = crate::io_utils::open_directory_nofollow(root)?;
+        let name = std::ffi::CString::new(PHOTOS_WORKING_COPY_DIRECTORY)?;
+        // SAFETY: the directory descriptor and the component C string are live.
+        let status = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    #[cfg(not(unix))]
+    let result = std::fs::create_dir(&directory);
+    match result {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if photos_working_copy_directory()? != directory {
+        return Err(std::io::Error::other(
+            "Photos working-copy storage changed during creation",
+        ));
+    }
+    inspect_photos_working_copy_directory(&directory)
+}
+
 pub fn matching_working_copy_markers(
     src: &Path,
     strategy: &str,
 ) -> std::io::Result<Vec<WorkingCopyMarker>> {
-    let source = canonical_working_copy_path(src)?;
-    let state_dir = fast_img_marker_state_dir();
-    let entries = match std::fs::read_dir(&state_dir) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let mut markers = Vec::new();
-    for entry in entries.into_iter().flatten() {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let data = std::fs::read(&path)?;
-        let header: serde_json::Value =
-            serde_json::from_slice(&data).map_err(std::io::Error::other)?;
-        if header
-            .get("strategy")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("jxl")
-            != strategy
-        {
-            continue;
-        }
-        let Some(recorded_source) = header.get("src_dir").and_then(serde_json::Value::as_str)
-        else {
-            return Err(std::io::Error::other(
-                "fast-img checkpoint has no source identity",
-            ));
-        };
-        let recorded_source = Path::new(recorded_source);
-        if recorded_source != src && recorded_source != source {
-            let matches = match recorded_source.canonicalize() {
-                Ok(recorded) => recorded == source,
-                Err(error) => {
-                    tracing::debug!(path = %recorded_source.display(), %error,
-                        "checkpoint source alias could not be resolved; not selected for this source");
-                    false
-                }
-            };
-            if !matches {
-                continue;
-            }
-        }
-        let marker: WorkingCopyMarker =
-            serde_json::from_value(header).map_err(std::io::Error::other)?;
-        if marker_path_for_working_copy(&marker.working_copy) != path {
-            return Err(std::io::Error::other(
-                "fast-img checkpoint identity/path mismatch",
-            ));
-        }
-        parse_marker_for_working_copy(&data, &marker.working_copy)?;
-        if marker.working_copy == source || marker.working_copy.starts_with(&source) {
-            return Err(std::io::Error::other(
-                "fast-img checkpoint output overlaps its source",
-            ));
-        }
-        markers.push(marker);
-    }
-    Ok(markers)
+    crate::db::fast_img_store::matching_markers(src, strategy)
 }
 
 pub fn resolve_working_copy_dir(src: &Path, strategy: &str) -> std::io::Result<PathBuf> {
-    let mut newest = None;
+    resolve_working_copy_dir_for_delivery(src, strategy, false)
+}
+
+/// Keep the saved output on resume and select a delivery-specific output for new work.
+pub fn resolve_working_copy_dir_for_delivery(
+    src: &Path,
+    strategy: &str,
+    photos: bool,
+) -> std::io::Result<PathBuf> {
+    let markers = matching_working_copy_markers(src, strategy)?;
+    match latest_working_copy_marker(&markers)? {
+        Some(marker) => Ok(marker.working_copy.clone()),
+        None => resolve_fresh_working_copy_dir_for_delivery(src, photos),
+    }
+}
+
+pub fn latest_working_copy_marker(
+    markers: &[WorkingCopyMarker],
+) -> std::io::Result<Option<&WorkingCopyMarker>> {
+    let mut newest: Option<(_, &WorkingCopyMarker)> = None;
     let mut ambiguous = false;
-    for marker in matching_working_copy_markers(src, strategy)? {
+    for marker in markers {
         let started = chrono::DateTime::parse_from_rfc3339(&marker.started_at)
             .map_err(std::io::Error::other)?;
         match &newest {
-            Some((previous, previous_path))
-                if *previous == started && *previous_path != marker.working_copy =>
+            Some((previous, previous_marker))
+                if *previous == started && previous_marker.working_copy != marker.working_copy =>
             {
                 ambiguous = true;
             }
             Some((previous, _)) if *previous > started => {}
             _ => {
-                newest = Some((started, marker.working_copy));
+                newest = Some((started, marker));
                 ambiguous = false;
             }
         }
@@ -3250,20 +5622,61 @@ pub fn resolve_working_copy_dir(src: &Path, strategy: &str) -> std::io::Result<P
             "fast-img newest matching checkpoints have ambiguous start times",
         ));
     }
-    Ok(newest.map_or_else(
-        || resolve_working_copy_dir_inner(src, false),
-        |(_, path)| path,
-    ))
+    Ok(newest.map(|(_, marker)| marker))
 }
 
 /// Select a new adjacent working copy without consuming any prior marker.
-#[must_use]
-pub fn resolve_fresh_working_copy_dir(src: &Path) -> PathBuf {
-    resolve_working_copy_dir_inner(src, false)
+pub fn resolve_fresh_working_copy_dir(src: &Path) -> std::io::Result<PathBuf> {
+    resolve_fresh_working_copy_dir_for_delivery(src, false)
 }
 
-fn resolve_working_copy_dir_inner(src: &Path, reuse_marked: bool) -> PathBuf {
-    let base = working_copy_dir(src);
+/// Select a fresh output without allocating it or consuming a prior checkpoint.
+pub fn resolve_fresh_working_copy_dir_for_delivery(
+    src: &Path,
+    photos: bool,
+) -> std::io::Result<PathBuf> {
+    resolve_working_copy_dir_inner(src, photos, |_, _| Ok(()))
+}
+
+/// Read the first fresh path and the exact occupied candidates preceding it.
+/// The bool records saved-task ownership, including reservations for absent paths.
+pub fn inspect_fresh_working_copy_dir(
+    src: &Path,
+    occupied_limit: usize,
+) -> std::io::Result<(PathBuf, Vec<(PathBuf, bool)>)> {
+    inspect_fresh_working_copy_dir_for_delivery(src, false, occupied_limit)
+}
+
+/// Observe fresh-path conflicts using the same placement as the executor.
+pub fn inspect_fresh_working_copy_dir_for_delivery(
+    src: &Path,
+    photos: bool,
+    occupied_limit: usize,
+) -> std::io::Result<(PathBuf, Vec<(PathBuf, bool)>)> {
+    let mut occupied = Vec::new();
+    let fresh = resolve_working_copy_dir_inner(src, photos, |candidate, reserved| {
+        if occupied.len() == occupied_limit {
+            return Err(std::io::Error::other(
+                "Fast IMG conflict preview has too many occupied outputs",
+            ));
+        }
+        let saved = reserved || crate::db::fast_img_store::has_saved_reservation(candidate)?;
+        occupied.push((candidate.to_owned(), saved));
+        Ok(())
+    })?;
+    Ok((fresh, occupied))
+}
+
+fn resolve_working_copy_dir_inner(
+    src: &Path,
+    photos: bool,
+    mut observe_occupied: impl FnMut(&Path, bool) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let base = if photos {
+        photos_working_copy_base(src)?
+    } else {
+        working_copy_dir(src)
+    };
     let mut suffix = 0usize;
     loop {
         let candidate = if suffix == 0 {
@@ -3281,127 +5694,21 @@ fn resolve_working_copy_dir_inner(src: &Path, reuse_marked: bool) -> PathBuf {
             };
             base.with_file_name(format!("{name}_{}", suffix + 1))
         };
-        let has_marker =
-            candidate.join(".mfb_wc").exists() || marker_path_for_working_copy(&candidate).exists();
-        if (!candidate.exists() && !has_marker) || (reuse_marked && has_marker) {
-            return candidate;
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => observe_occupied(&candidate, false)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !crate::db::fast_img_store::is_reserved(&candidate)? {
+                    return Ok(candidate);
+                }
+                observe_occupied(&candidate, true)?;
+            }
+            Err(error) => return Err(error),
         }
         suffix += 1;
     }
 }
 
-fn fast_img_marker_state_dir() -> PathBuf {
-    let mfb_home_root = match std::env::var(crate::constants::ENV_MFB_HOME_ROOT) {
-        Ok(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            }
-        }
-        Err(std::env::VarError::NotPresent) => None,
-        Err(err) => {
-            crate::media_conversion_gate::delivery_jxl_batch_audit(
-                "fast_img_marker_state_dir",
-                format!(
-                    "{} could not be read: {err}",
-                    crate::constants::ENV_MFB_HOME_ROOT
-                ),
-            );
-            None
-        }
-    };
-    let home_root = || match std::env::var(crate::constants::ENV_HOME) {
-        Ok(home) => Some(PathBuf::from(home).join(crate::constants::MFB_DEFAULT_HOME_DIRNAME)),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(err) => {
-            crate::media_conversion_gate::delivery_jxl_batch_audit(
-                "fast_img_marker_state_dir",
-                format!("{} could not be read: {err}", crate::constants::ENV_HOME),
-            );
-            None
-        }
-    };
-    let root = mfb_home_root
-        .or_else(home_root)
-        .unwrap_or_else(crate::media_conversion_gate::delivery_temp_mfb_root_ssot);
-    root.join("fast_img").join("markers")
-}
-
-#[must_use]
-fn fast_img_marker_key(working_copy: &Path) -> String {
-    let absolute = crate::media_conversion_gate::delivery_absolute_output_path_or_dot(
-        working_copy,
-        "fast_img_marker_key",
-    );
-    blake3::hash(absolute.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string()
-}
-
-#[must_use]
-pub fn marker_path_for_working_copy(working_copy: &Path) -> PathBuf {
-    fast_img_marker_state_dir().join(format!("{}.json", fast_img_marker_key(working_copy)))
-}
-
-pub fn write_marker_atomic(marker: &WorkingCopyMarker) -> std::io::Result<()> {
-    marker
-        .validate_relative_path_contract()
-        .map_err(std::io::Error::other)?;
-    marker
-        .validate_library_asset_receipts_unique()
-        .map_err(std::io::Error::other)?;
-    if marker.working_copy.exists() {
-        marker
-            .validate_checkpoint_path_contract(&marker.working_copy)
-            .map_err(std::io::Error::other)?;
-    }
-    if marker.working_copy == marker.src_dir || marker.working_copy.starts_with(&marker.src_dir) {
-        return Err(std::io::Error::other(format!(
-            "fast-img marker output must not be inside source tree: source={} output={}",
-            marker.src_dir.display(),
-            marker.working_copy.display()
-        )));
-    }
-    let path = marker_path_for_working_copy(&marker.working_copy);
-    let marker_dir = path.parent().ok_or_else(|| {
-        std::io::Error::other(format!(
-            "fast-img marker path has no parent: {}",
-            path.display()
-        ))
-    })?;
-    std::fs::create_dir_all(marker_dir)?;
-    let data = serde_json::to_vec(marker).map_err(std::io::Error::other)?;
-    let mut tmp_file = crate::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
-        "fast_img_checkpoint_write",
-        marker_dir,
-        ".mfb-checkpoint-",
-        ".tmp",
-    )?;
-    tmp_file.write_all(&data)?;
-    tmp_file.as_file().sync_all()?;
-    tmp_file.persist(&path).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    std::fs::File::open(marker_dir)?.sync_all()?;
-    for legacy in [
-        marker.working_copy.join(".mfb_wc"),
-        marker.working_copy.join(".mfb_wc.tmp"),
-    ] {
-        match std::fs::remove_file(&legacy) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-fn parse_marker_for_working_copy(
-    data: &[u8],
-    working_copy: &Path,
-) -> std::io::Result<WorkingCopyMarker> {
-    let marker: WorkingCopyMarker = serde_json::from_slice(data).map_err(std::io::Error::other)?;
+pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::Result<()> {
     if marker.schema != FAST_IMG_MARKER_SCHEMA_VERSION {
         return Err(std::io::Error::other(format!(
             "unsupported fast-img marker schema {}; expected {}",
@@ -3409,27 +5716,79 @@ fn parse_marker_for_working_copy(
         )));
     }
     marker
-        .validate_checkpoint_path_contract(working_copy)
+        .validate_photos_submission_history()
+        .map_err(std::io::Error::other)?;
+    if let Some(contract) = &marker.processing_contract {
+        contract
+            .validate(&marker.strategy)
+            .map_err(std::io::Error::other)?;
+    }
+    if let Some(hash) = &marker.failed_retry_manifest_blake3 {
+        validate_submission_blake3("failed-only manifest", hash).map_err(std::io::Error::other)?;
+    }
+    if let Some(hash) = &marker.admission_plan_blake3 {
+        validate_submission_blake3("admission plan", hash).map_err(std::io::Error::other)?;
+        if marker.failed_retry_manifest_blake3.is_some() {
+            return Err(std::io::Error::other(
+                "Fast IMG full-discovery plan cannot bind a failed-only task",
+            ));
+        }
+    }
+    if marker
+        .failed_retry_primary_source_count
+        .is_some_and(|count| {
+            marker.failed_retry_manifest_blake3.is_none() || count > marker.src_jpeg_count
+        })
+    {
+        return Err(std::io::Error::other(
+            "Invalid routed failed-only source count",
+        ));
+    }
+    if let Some(evidence) = &marker.failed_retry_finish_evidence {
+        evidence.validate().map_err(std::io::Error::other)?;
+        if !marker.is_terminal() || marker.failed_retry_manifest_blake3.is_none() {
+            return Err(std::io::Error::other(
+                "Failed-only finalization evidence requires a terminal manifest-bound child",
+            ));
+        }
+    }
+    marker
+        .validate_relative_path_contract()
         .map_err(std::io::Error::other)?;
     marker
         .validate_library_asset_receipts_unique()
+        .map_err(std::io::Error::other)?;
+    marker
+        .validate_source_disposition_disjoint()
+        .map_err(std::io::Error::other)?;
+    if marker.working_copy == marker.src_dir || marker.working_copy.starts_with(&marker.src_dir) {
+        return Err(std::io::Error::other(format!(
+            "fast-img marker output must not be inside source tree: source={} output={}",
+            marker.src_dir.display(),
+            marker.working_copy.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn write_marker_atomic(marker: &WorkingCopyMarker) -> std::io::Result<()> {
+    crate::db::fast_img_store::write_marker(marker)
+}
+
+pub(crate) fn parse_marker_for_working_copy(
+    data: &[u8],
+    working_copy: &Path,
+) -> std::io::Result<WorkingCopyMarker> {
+    let marker: WorkingCopyMarker = serde_json::from_slice(data).map_err(std::io::Error::other)?;
+    validate_marker_structure(&marker)?;
+    marker
+        .validate_checkpoint_path_contract(working_copy)
         .map_err(std::io::Error::other)?;
     Ok(marker)
 }
 
 pub fn read_marker(working_copy: &Path) -> std::io::Result<WorkingCopyMarker> {
-    let marker_path = marker_path_for_working_copy(working_copy);
-    match std::fs::read(&marker_path) {
-        Ok(data) => parse_marker_for_working_copy(&data, working_copy),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let legacy_path = working_copy.join(".mfb_wc");
-            let data = std::fs::read(&legacy_path)?;
-            let marker = parse_marker_for_working_copy(&data, working_copy)?;
-            write_marker_atomic(&marker)?;
-            Ok(marker)
-        }
-        Err(err) => Err(err),
-    }
+    crate::db::fast_img_store::read_marker(working_copy)
 }
 
 #[must_use]
@@ -3615,18 +5974,429 @@ pub fn marker_checks_from_result(result: &GateResult) -> String {
 }
 
 #[cfg(test)]
+mod photos_submission_tests {
+    use super::{
+        FastImgStageName, PhotosSubmissionBackend, PhotosSubmissionIntent, PhotosSubmissionKind,
+        WorkingCopyMarker, parse_marker_for_working_copy, read_marker, write_marker_atomic,
+    };
+    use std::path::Path;
+
+    fn intent(root: &Path) -> PhotosSubmissionIntent {
+        PhotosSubmissionIntent {
+            kind: PhotosSubmissionKind::Encoded,
+            source_rel: "旅行/photo.jpeg".into(),
+            source_blake3: "a".repeat(64),
+            output_rel: "旅行/photo.JXL".into(),
+            output_blake3: "b".repeat(64),
+            album_name: "归档/旅行".into(),
+            photos_library_path: Some(root.join("Archive.photoslibrary")),
+            backend: PhotosSubmissionBackend::Native {
+                journal_path: root.join("native/batch.json"),
+                request_blake3: "c".repeat(64),
+            },
+        }
+    }
+
+    fn marker(root: &Path) -> WorkingCopyMarker {
+        WorkingCopyMarker::new(root.join("Photos"), root.join("Photos_optimized"), 1)
+    }
+
+    #[test]
+    fn cleanup_complete_with_original_delivery_pending_is_not_terminal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut current = marker(root.path());
+        current.stage = FastImgStageName::CleanupComplete;
+        current.tier2_in_progress = true;
+        assert!(!current.is_terminal());
+        current.tier2_in_progress = false;
+        assert!(current.is_terminal());
+        current.stage = FastImgStageName::Gate3Passed;
+        assert!(!current.is_terminal());
+        let encoded = serde_json::to_value(&current).unwrap();
+        assert!(encoded.get("failed_retry_finish_evidence").is_none());
+        let older: WorkingCopyMarker = serde_json::from_value(encoded).unwrap();
+        assert!(older.failed_retry_finish_evidence().is_none());
+    }
+
+    #[test]
+    fn photos_submission_history_preserves_unknown_legacy_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        let current = marker(root.path());
+        let history = current.photos_submission_history().unwrap();
+        assert!(history.complete_from_creation);
+        assert_eq!(history.intents, []);
+
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("photos_submission_history");
+        let mut legacy = parse_marker_for_working_copy(
+            &serde_json::to_vec(&legacy).unwrap(),
+            &current.working_copy,
+        )
+        .unwrap();
+        assert!(legacy.photos_submission_history().is_none());
+        legacy.record_photos_submissions(&[]).unwrap();
+        assert!(legacy.photos_submission_history().is_none());
+        legacy
+            .record_photos_submissions(&[intent(root.path())])
+            .unwrap();
+        let history = legacy.photos_submission_history().unwrap();
+        assert!(!history.complete_from_creation);
+        assert_eq!(history.intents.len(), 1);
+        let parsed = parse_marker_for_working_copy(
+            &serde_json::to_vec(&legacy).unwrap(),
+            &current.working_copy,
+        )
+        .unwrap();
+        assert_eq!(parsed, legacy);
+    }
+
+    #[test]
+    fn photos_submission_history_appends_idempotently_without_delivery_credit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut marker = marker(root.path());
+        let native = intent(root.path());
+        let mut original = native.clone();
+        original.kind = PhotosSubmissionKind::Original;
+        original.output_rel = original.source_rel.clone();
+        original.output_blake3.clone_from(&original.source_blake3);
+        original.backend = PhotosSubmissionBackend::Applescript {
+            request_id: "d".repeat(64),
+        };
+        let batch = [native.clone(), native, original.clone()];
+        marker.record_photos_submissions(&batch).unwrap();
+        marker.record_photos_submissions(&batch).unwrap();
+        marker.record_photos_submissions(&[]).unwrap();
+        let history = marker.photos_submission_history().unwrap();
+        assert!(history.complete_from_creation);
+        assert_eq!(history.intents.len(), 2);
+        assert_eq!(history.intents[1], original);
+        assert_eq!(marker.stage, FastImgStageName::ScanComplete);
+        assert_eq!(marker.encoded_count, 0);
+        assert_eq!(marker.recorded_source_count(), 0);
+        assert_eq!(marker.photos_imported_assets, []);
+        assert_eq!(marker.tier2_imported_assets, []);
+        assert!(!marker.gate1_checks.blake3.0);
+        assert!(!marker.gate2_checks.blake3_sample.0);
+        assert!(!marker.gate3_checks.chain.0);
+    }
+
+    #[test]
+    fn photos_submission_history_rejects_conflicts_without_partial_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let original = intent(root.path());
+        let mut marker = marker(root.path());
+        marker
+            .record_photos_submissions(std::slice::from_ref(&original))
+            .unwrap();
+        let before = marker.clone();
+        let valid = serde_json::to_value(&original).unwrap();
+        for (pointer, value) in [
+            ("/kind", serde_json::json!("original")),
+            ("/source_rel", serde_json::json!("other.jpeg")),
+            ("/source_blake3", serde_json::json!("d".repeat(64))),
+            ("/output_blake3", serde_json::json!("e".repeat(64))),
+            ("/album_name", serde_json::json!("Different album")),
+            (
+                "/photos_library_path",
+                serde_json::json!(root.path().join("Other.photoslibrary")),
+            ),
+            ("/backend/request_blake3", serde_json::json!("f".repeat(64))),
+        ] {
+            let mut changed = valid.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            let conflict = serde_json::from_value(changed).unwrap();
+            let mut preceding = original.clone();
+            preceding.output_rel = "new.JXL".into();
+            assert!(
+                marker
+                    .record_photos_submissions(&[preceding, conflict])
+                    .is_err(),
+                "conflict at {pointer} must not mutate the marker"
+            );
+            assert_eq!(marker, before);
+        }
+
+        let mut conflicting_request = original.clone();
+        conflicting_request.output_rel = "new.JXL".into();
+        let PhotosSubmissionBackend::Native { request_blake3, .. } =
+            &mut conflicting_request.backend
+        else {
+            unreachable!()
+        };
+        *request_blake3 = "f".repeat(64);
+        assert!(
+            marker
+                .record_photos_submissions(&[conflicting_request])
+                .is_err()
+        );
+        assert_eq!(marker, before);
+    }
+
+    #[test]
+    fn photos_submission_history_rejects_malformed_persisted_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut marker = marker(root.path());
+        marker
+            .record_photos_submissions(&[intent(root.path())])
+            .unwrap();
+        let valid = serde_json::to_value(&marker).unwrap();
+        for (pointer, value) in [
+            ("/photos_submission_history/schema", serde_json::json!(2)),
+            (
+                "/photos_submission_history/intents/0/kind",
+                serde_json::json!("unknown"),
+            ),
+            (
+                "/photos_submission_history/intents/0/source_rel",
+                serde_json::json!("../escape.jpeg"),
+            ),
+            (
+                "/photos_submission_history/intents/0/output_rel",
+                serde_json::json!("a/./photo.JXL"),
+            ),
+            (
+                "/photos_submission_history/intents/0/output_rel",
+                serde_json::json!("a//photo.JXL"),
+            ),
+            (
+                "/photos_submission_history/intents/0/output_rel",
+                serde_json::json!("photo.JXL/"),
+            ),
+            (
+                "/photos_submission_history/intents/0/output_rel",
+                serde_json::json!("photo\0.JXL"),
+            ),
+            (
+                "/photos_submission_history/intents/0/source_blake3",
+                serde_json::json!("a".repeat(63)),
+            ),
+            (
+                "/photos_submission_history/intents/0/output_blake3",
+                serde_json::json!("B".repeat(64)),
+            ),
+            (
+                "/photos_submission_history/intents/0/album_name",
+                serde_json::json!(""),
+            ),
+            (
+                "/photos_submission_history/intents/0/photos_library_path",
+                serde_json::json!("relative.photoslibrary"),
+            ),
+            (
+                "/photos_submission_history/intents/0/backend/backend",
+                serde_json::json!("unknown"),
+            ),
+            (
+                "/photos_submission_history/intents/0/backend/journal_path",
+                serde_json::json!("relative-journal.json"),
+            ),
+            (
+                "/photos_submission_history/intents/0/backend/journal_path",
+                serde_json::json!(root.path().join("native/../batch.json")),
+            ),
+            (
+                "/photos_submission_history/intents/0/backend/request_blake3",
+                serde_json::json!("g".repeat(64)),
+            ),
+        ] {
+            let mut changed = valid.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                parse_marker_for_working_copy(
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &marker.working_copy,
+                )
+                .is_err(),
+                "invalid {pointer} must reject on read"
+            );
+            let changed = serde_json::from_value::<WorkingCopyMarker>(changed);
+            if matches!(
+                pointer,
+                "/photos_submission_history/intents/0/kind"
+                    | "/photos_submission_history/intents/0/backend/backend"
+            ) {
+                assert!(changed.is_err(), "unknown enum at {pointer} must reject");
+            } else {
+                assert!(write_marker_atomic(&changed.unwrap()).is_err(), "{pointer}");
+            }
+        }
+        for pointer in [
+            "/photos_submission_history",
+            "/photos_submission_history/intents/0",
+            "/photos_submission_history/intents/0/backend",
+        ] {
+            let mut changed = valid.clone();
+            changed.pointer_mut(pointer).unwrap()["unknown_field"] = serde_json::json!(true);
+            assert!(
+                parse_marker_for_working_copy(
+                    &serde_json::to_vec(&changed).unwrap(),
+                    &marker.working_copy,
+                )
+                .is_err()
+            );
+        }
+        let mut duplicate = valid;
+        let intents = duplicate["photos_submission_history"]["intents"]
+            .as_array_mut()
+            .unwrap();
+        intents.push(intents[0].clone());
+        assert!(
+            parse_marker_for_working_copy(
+                &serde_json::to_vec(&duplicate).unwrap(),
+                &marker.working_copy,
+            )
+            .is_err()
+        );
+        assert!(!marker.working_copy.exists());
+    }
+
+    #[test]
+    fn photos_submission_history_rejects_invalid_applescript_identity_and_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let mut marker = marker(root.path());
+        let mut original = intent(root.path());
+        original.backend = PhotosSubmissionBackend::Applescript {
+            request_id: "d".repeat(64),
+        };
+        marker
+            .record_photos_submissions(std::slice::from_ref(&original))
+            .unwrap();
+        let before = marker.clone();
+        let mut second = original.clone();
+        second.output_rel = "second.JXL".into();
+        second.photos_library_path = None;
+        assert!(marker.record_photos_submissions(&[second]).is_err());
+        assert_eq!(marker, before);
+        for id in ["", "bad\0id", "bad\nid"] {
+            let mut bad = original.clone();
+            bad.backend = PhotosSubmissionBackend::Applescript {
+                request_id: id.into(),
+            };
+            assert!(marker.record_photos_submissions(&[bad]).is_err());
+            assert_eq!(marker, before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn photos_submission_history_survives_marker_roundtrip_and_outcome_reset() {
+        if crate::common_utils::isolated_test_process() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let _home_guard = crate::common_utils::EnvGuard::set(
+            crate::constants::ENV_MFB_HOME_ROOT,
+            state.path().to_str().unwrap(),
+        );
+        let mut marker = marker(root.path());
+        marker
+            .record_photos_submissions(&[intent(root.path())])
+            .unwrap();
+        write_marker_atomic(&marker).unwrap();
+        let mut resumed = read_marker(&marker.working_copy).unwrap();
+        assert_eq!(resumed, marker);
+        resumed.blake3_log.clear();
+        resumed.failed_sources.clear();
+        resumed.skipped_sources.clear();
+        resumed.photos_imported_assets.clear();
+        resumed.tier2_imported_assets.clear();
+        resumed.gate1_checks = super::Gate1Checks::default();
+        resumed.gate2_checks = super::Gate2Checks::default();
+        resumed.gate3_checks = super::Gate3Checks::default();
+        resumed.stage = FastImgStageName::CleanupComplete;
+        write_marker_atomic(&resumed).unwrap();
+        let after_cleanup = read_marker(&marker.working_copy).unwrap();
+        assert_eq!(
+            after_cleanup.photos_submission_history(),
+            marker.photos_submission_history()
+        );
+        assert!(!marker.working_copy.exists());
+        assert!(!marker.src_dir.exists());
+    }
+}
+
+#[cfg(test)]
 mod working_copy_tests {
     use super::{
         Blake3Entry, FAST_IMG_MARKER_SCHEMA_VERSION, FastImgStageName, LibraryAssetRecord,
-        SkippedSourceEntry, WorkingCopyMarker, marker_path_for_working_copy,
-        parse_marker_for_working_copy, prepare_jxl_output_dir, read_marker,
-        resolve_fresh_working_copy_dir, resolve_working_copy_dir, working_copy_dir,
+        SkippedSourceEntry, WorkingCopyMarker, canonical_working_copy_path,
+        inspect_fresh_working_copy_dir_for_delivery, parse_marker_for_working_copy,
+        photos_working_copy_base, photos_working_copy_directory, prepare_jxl_output_dir,
+        prepare_photos_working_copy_parent, read_marker, resolve_fresh_working_copy_dir,
+        resolve_working_copy_dir, resolve_working_copy_dir_for_delivery, working_copy_dir,
         write_marker_atomic,
     };
     use crate::common_utils::EnvGuard;
     use serial_test::serial;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    fn processing_contract() -> super::FastImgProcessingContract {
+        super::FastImgProcessingContract {
+            schema: 1,
+            tool_policy: crate::runtime_config::ToolPolicy::Fallback,
+            fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
+            encoding: super::FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                jpeg_effort: 11,
+                jpeg_effort_search: crate::runtime_config::JpegEffortSearch::Full,
+                archive: false,
+                allow_expert_options: false,
+            },
+        }
+    }
+
+    #[test]
+    fn marker_processing_contract_rejects_unknown_or_invalid_evidence() {
+        let root = TempDir::new().unwrap();
+        let wc = root.path().join("Photos_optimized");
+        let mut marker = WorkingCopyMarker::new(root.path().join("Photos"), wc.clone(), 0);
+        marker.processing_contract = Some(processing_contract());
+        let valid = serde_json::to_value(&marker).unwrap();
+        let parsed =
+            parse_marker_for_working_copy(&serde_json::to_vec(&valid).unwrap(), &wc).unwrap();
+        assert_eq!(parsed.processing_contract, marker.processing_contract);
+
+        let mut legacy = valid.clone();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("processing_contract");
+        let parsed =
+            parse_marker_for_working_copy(&serde_json::to_vec(&legacy).unwrap(), &wc).unwrap();
+        assert!(parsed.processing_contract.is_none());
+
+        for (pointer, invalid) in [
+            ("/processing_contract/schema", serde_json::json!(2)),
+            (
+                "/processing_contract/encoding/jpeg_effort",
+                serde_json::json!(0),
+            ),
+            (
+                "/processing_contract/encoding/jpeg_effort",
+                serde_json::json!(12),
+            ),
+            ("/strategy", serde_json::json!("avif")),
+        ] {
+            let mut changed = valid.clone();
+            *changed.pointer_mut(pointer).unwrap() = invalid;
+            assert!(
+                parse_marker_for_working_copy(&serde_json::to_vec(&changed).unwrap(), &wc).is_err()
+            );
+        }
+        let mut unknown = valid;
+        unknown["processing_contract"]["encoding"]["unknown_policy"] = serde_json::json!(true);
+        assert!(
+            parse_marker_for_working_copy(&serde_json::to_vec(&unknown).unwrap(), &wc).is_err()
+        );
+        marker.processing_contract.as_mut().unwrap().schema = 2;
+        assert!(write_marker_atomic(&marker).is_err());
+        assert!(!wc.exists());
+    }
 
     #[test]
     fn source_disposition_disjoint_rejects_overlap() {
@@ -3756,8 +6526,170 @@ mod working_copy_tests {
     }
 
     #[test]
+    #[serial]
+    fn photos_working_copy_selection_is_read_only_and_keeps_exact_reservations()
+    -> anyhow::Result<()> {
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let state = temp.path().join("state");
+        let _home = EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, state.to_str().unwrap());
+        let source = temp.path().join("input").join("Album");
+        std::fs::create_dir_all(&source)?;
+        let source = source.canonicalize()?;
+        let sibling = working_copy_dir(&source);
+        std::fs::write(&sibling, b"unowned sibling")?;
+        let (private, conflicts) = inspect_fresh_working_copy_dir_for_delivery(&source, true, 10)?;
+        assert_eq!(conflicts.len(), 0);
+        assert_eq!(
+            private,
+            resolve_working_copy_dir_for_delivery(&source, "jxl", true)?
+        );
+        assert_eq!(private, canonical_working_copy_path(&private)?);
+        assert!(!state.exists());
+
+        let lease = crate::process_lock::acquire_output_dir_lock(&private)?;
+        assert!(!private.parent().unwrap().exists());
+        prepare_photos_working_copy_parent(&source, &private)?;
+        assert!(!private.exists());
+        std::fs::create_dir(&private)?;
+        assert!(crate::process_lock::acquire_output_dir_lock(&private).is_err());
+        drop(lease);
+
+        write_marker_atomic(&WorkingCopyMarker::new(source.clone(), private.clone(), 0))?;
+        std::fs::remove_dir(&private)?;
+        let (next, conflicts) = inspect_fresh_working_copy_dir_for_delivery(&source, true, 10)?;
+        assert_eq!(conflicts, [(private.clone(), true)]);
+        assert_ne!(private, next);
+        assert_eq!(
+            private,
+            resolve_working_copy_dir_for_delivery(&source, "jxl", true)?
+        );
+        assert_eq!(std::fs::read(&sibling)?, b"unowned sibling");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn photos_working_copy_storage_rejects_links_and_shared_permissions() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let state = temp.path().join("state");
+        let _home = EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, state.to_str().unwrap());
+        let source = temp.path().join("input").join("Album");
+        std::fs::create_dir_all(&source)?;
+        std::fs::create_dir(&state)?;
+        let source = source.canonicalize()?;
+        let storage = photos_working_copy_directory()?;
+        symlink(&source, &storage)?;
+        let blocked = || photos_working_copy_base(&source).unwrap_err();
+        assert!(super::is_photos_working_copy_unavailable(&blocked()));
+        assert!(canonical_working_copy_path(&storage.join("unallocated")).is_err());
+        std::fs::remove_file(&storage)?;
+        std::fs::create_dir(&storage)?;
+        for mode in [0o750, 0o500] {
+            std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(mode))?;
+            assert!(super::is_photos_working_copy_unavailable(&blocked()));
+        }
+        symlink(&source, state.join("tmp"))?;
+        assert!(!super::is_photos_working_copy_unavailable(&blocked()));
+        std::fs::remove_file(state.join("tmp"))?;
+        std::fs::create_dir(state.join("runtime"))?;
+        for child in ["state", "runtime/toolchains", "runtime/toolchains/sources"] {
+            let path = state.join(child);
+            symlink(&source, &path)?;
+            let error = super::validate_photos_state_location(&source).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Photos task state must be a real directory")
+            );
+            std::fs::remove_file(&path)?;
+            std::fs::create_dir(path)?;
+        }
+        assert_eq!(std::fs::read_dir(&source)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn photos_working_copy_rejects_state_creation_in_source_parent() -> anyhow::Result<()> {
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let parent = temp.path().canonicalize()?;
+        let source = parent.join("Album");
+        std::fs::create_dir(&source)?;
+        let state = parent.join("absent").join("state");
+        let _home = EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, state.to_str().unwrap());
+        assert!(super::validate_new_photos_working_copy_location(&source).is_err());
+        assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn photos_working_copy_rejects_source_overlap_with_runtime_writes() -> anyhow::Result<()> {
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let state = temp.path().join("state");
+        let _home = EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, state.to_str().unwrap());
+        for child in [
+            "tmp",
+            "logs",
+            "locks",
+            "cache",
+            "state",
+            "runtime/toolchains",
+            "photos-native",
+        ] {
+            let source = state.join(child).join("Album");
+            std::fs::create_dir_all(&source)?;
+            let error = super::validate_photos_state_location(&source.canonicalize()?).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("overlaps the source or its parent")
+            );
+        }
+        let source = temp.path().join("Album");
+        std::fs::create_dir(&source)?;
+        let control = tempfile::tempdir_in(&source)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(control.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = control.path().join("control");
+        let _control = EnvGuard::set("MFB_BATCH_CONTROL_FILE", path.to_str().unwrap());
+        let error = super::validate_photos_state_location(&source.canonicalize()?).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("overlaps the source or its parent")
+        );
+        assert_eq!(std::fs::read_dir(control.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn working_copy_collision_uses_numbered_optimized_dir_without_marker() {
+        if crate::common_utils::isolated_test_process() {
+            return;
+        }
         let root = TempDir::new().unwrap();
+        let _home = EnvGuard::set(
+            crate::constants::ENV_MFB_HOME_ROOT,
+            root.path().to_str().unwrap(),
+        );
         let src = root.path().join("Photos");
         std::fs::create_dir(&src).unwrap();
         std::fs::create_dir_all(root.path().join("Photos_optimized")).unwrap();
@@ -3765,6 +6697,63 @@ mod working_copy_tests {
         assert_eq!(
             resolve_working_copy_dir(&src, "jxl").unwrap(),
             root.path().join("Photos_optimized_2")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn working_copy_collision_keeps_non_owned_paths_and_missing_reservations() {
+        if crate::common_utils::isolated_test_process() {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let _home_guard = EnvGuard::set(
+            crate::constants::ENV_MFB_HOME_ROOT,
+            state.path().to_str().unwrap(),
+        );
+        let src = root.path().join("Photos");
+        std::fs::create_dir(&src).unwrap();
+        let src = src.canonicalize().unwrap();
+        let base = working_copy_dir(&src);
+        std::fs::write(&base, b"keep this file").unwrap();
+        let directory = base.with_file_name("Photos_optimized_2");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("unrelated"), b"keep this directory").unwrap();
+        let third = base.with_file_name("Photos_optimized_3");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("missing"), &third).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&third, b"keep this numbered file").unwrap();
+        let reservation = base.with_file_name("Photos_optimized_4");
+        let marker = WorkingCopyMarker::new(src.clone(), reservation.clone(), 1)
+            .with_strategy("avif".into());
+        write_marker_atomic(&marker).unwrap();
+        let unrelated = base.with_file_name("Photos_optimized_notes");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join(".mfb_wc"), b"unrelated marker name").unwrap();
+
+        let next = base.with_file_name("Photos_optimized_5");
+        assert_eq!(resolve_fresh_working_copy_dir(&src).unwrap(), next);
+        assert_eq!(resolve_working_copy_dir(&src, "jxl").unwrap(), next);
+        assert_eq!(resolve_working_copy_dir(&src, "avif").unwrap(), reservation);
+        assert!(!reservation.exists());
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&base).unwrap(), b"keep this file");
+        assert_eq!(
+            std::fs::read(directory.join("unrelated")).unwrap(),
+            b"keep this directory"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(&third).unwrap(),
+            root.path().join("missing")
+        );
+        #[cfg(not(unix))]
+        assert_eq!(std::fs::read(&third).unwrap(), b"keep this numbered file");
+        assert_eq!(
+            std::fs::read(unrelated.join(".mfb_wc")).unwrap(),
+            b"unrelated marker name"
         );
     }
 
@@ -3829,6 +6818,7 @@ mod working_copy_tests {
         assert_eq!(resolve_working_copy_dir(&src, "jxl").unwrap(), newer);
 
         let mut ambiguous = read_marker(&base).unwrap();
+        ambiguous.working_copy = base.with_file_name("Photos_optimized_4");
         ambiguous.started_at = "2026-10-15T10:00:00+00:00".to_owned();
         write_marker_atomic(&ambiguous).unwrap();
         assert!(resolve_working_copy_dir(&src, "jxl").is_err());
@@ -3852,14 +6842,14 @@ mod working_copy_tests {
         write_marker_atomic(&WorkingCopyMarker::new(src.clone(), wc, 1)).unwrap();
 
         assert_eq!(
-            resolve_fresh_working_copy_dir(&src),
+            resolve_fresh_working_copy_dir(&src).unwrap(),
             root.path().join("Photos_optimized_2")
         );
     }
 
     #[test]
     #[serial]
-    fn marker_write_is_readable_after_atomic_rename() {
+    fn marker_write_is_readable_after_atomic_sql_transaction() {
         if crate::common_utils::isolated_test_process() {
             return;
         }
@@ -3876,15 +6866,17 @@ mod working_copy_tests {
         marker.stage = FastImgStageName::OutputPrepared;
 
         write_marker_atomic(&marker).unwrap();
-        let stored = std::fs::read(marker_path_for_working_copy(&marker.working_copy)).unwrap();
-        assert_eq!(stored, serde_json::to_vec(&marker).unwrap());
-        assert!(stored.len() < serde_json::to_vec_pretty(&marker).unwrap().len());
         let read = read_marker(&marker.working_copy).unwrap();
 
         assert_eq!(read.stage, FastImgStageName::OutputPrepared);
         assert_eq!(read, marker);
         assert!(!marker.working_copy.join(".mfb_wc").exists());
-        assert!(marker_path_for_working_copy(&marker.working_copy).exists());
+        assert!(
+            crate::db::fast_img_store::database_path()
+                .unwrap()
+                .is_file()
+        );
+        assert!(!state.path().join("fast_img/markers").exists());
     }
 
     #[test]
@@ -3904,12 +6896,11 @@ mod working_copy_tests {
         let wc = root.path().join("Photos_optimized");
         std::fs::create_dir_all(&wc).unwrap();
         let mut marker = WorkingCopyMarker::new(src, wc, 1);
-        let path = marker_path_for_working_copy(&marker.working_copy);
-        let marker_dir = path.parent().unwrap();
-        std::fs::create_dir_all(marker_dir).unwrap();
+        let marker_dir = state.path().join("unrelated-old-artifacts");
+        std::fs::create_dir_all(&marker_dir).unwrap();
         let unrelated = root.path().join("unrelated-file");
         std::fs::write(&unrelated, b"retain these bytes").unwrap();
-        let old_temp = path.with_extension("json.tmp");
+        let old_temp = marker_dir.join("old-marker.json.tmp");
         std::os::unix::fs::symlink(&unrelated, &old_temp).unwrap();
 
         write_marker_atomic(&marker).unwrap();
@@ -3919,7 +6910,7 @@ mod working_copy_tests {
         assert_eq!(read_marker(&marker.working_copy).unwrap(), marker);
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"retain these bytes");
         assert_eq!(std::fs::read_link(&old_temp).unwrap(), unrelated);
-        assert_eq!(std::fs::read_dir(marker_dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(marker_dir).unwrap().count(), 1);
         assert!(
             std::fs::read_dir(&marker.working_copy)
                 .unwrap()
@@ -3944,6 +6935,105 @@ mod working_copy_tests {
             err.to_string()
                 .contains("unsupported fast-img marker schema")
         );
+    }
+
+    #[test]
+    fn migration_marker_rejects_unknown_fields_and_duplicate_source_entries() {
+        let root = TempDir::new().unwrap();
+        let wc = root.path().join("Photos_optimized");
+        let marker = WorkingCopyMarker::new(root.path().join("Photos"), wc.clone(), 1);
+        let encoded = serde_json::to_string(&marker).unwrap();
+        for field in ["blake3_log", "skipped_sources", "failed_sources"] {
+            let value = if field == "blake3_log" {
+                serde_json::to_string(&Blake3Entry::default()).unwrap()
+            } else {
+                serde_json::to_string(&SkippedSourceEntry {
+                    src: "hash".into(),
+                    reason: "test".into(),
+                })
+                .unwrap()
+            };
+            let duplicated = encoded.replace(
+                &format!("\"{field}\":{{}}"),
+                &format!("\"{field}\":{{\"same.jpg\":{value},\"same.jpg\":{value}}}"),
+            );
+            let error = parse_marker_for_working_copy(duplicated.as_bytes(), &wc).unwrap_err();
+            assert!(
+                error.to_string().contains("duplicate marker source path"),
+                "{field}: {error}"
+            );
+        }
+        let mut unknown = serde_json::to_value(marker).unwrap();
+        unknown["unknown_future_intent"] = serde_json::json!(true);
+        assert!(
+            parse_marker_for_working_copy(&serde_json::to_vec(&unknown).unwrap(), &wc)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn marker_rejects_relative_path_aliases_without_rewriting_saved_keys() {
+        if crate::common_utils::isolated_test_process() {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let _home_guard = EnvGuard::set(
+            crate::constants::ENV_MFB_HOME_ROOT,
+            state.path().to_str().expect("utf-8 state path"),
+        );
+        let src = root.path().canonicalize().unwrap().join("source");
+        let wc = src.with_file_name("source_optimized");
+        let source_rel = PathBuf::from("nested").join("合成.jpg");
+        let output_rel = source_rel.with_extension("JXL");
+        let source_rel = source_rel.to_str().unwrap();
+        let output_rel = output_rel.to_str().unwrap();
+        let mut marker = WorkingCopyMarker::new(src, wc.clone(), 1);
+        marker.blake3_log.insert(
+            source_rel.into(),
+            Blake3Entry {
+                out_rel: Some(output_rel.into()),
+                src: "source-hash".into(),
+                out: "output-hash".into(),
+                library_asset: None,
+            },
+        );
+        write_marker_atomic(&marker).unwrap();
+
+        let sep = std::path::MAIN_SEPARATOR;
+        for alias in [
+            format!("nested{sep}{sep}合成.jpg"),
+            format!("nested{sep}.{sep}合成.jpg"),
+            format!("{source_rel}{sep}"),
+            format!("{source_rel}\0"),
+        ] {
+            let mut changed = marker.clone();
+            changed.skipped_sources.insert(
+                alias,
+                SkippedSourceEntry {
+                    src: "source-hash".into(),
+                    reason: "synthetic skip".into(),
+                },
+            );
+            assert!(
+                write_marker_atomic(&changed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("normalized relative path")
+            );
+            assert!(
+                parse_marker_for_working_copy(&serde_json::to_vec(&changed).unwrap(), &wc)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("normalized relative path")
+            );
+        }
+        let saved = read_marker(&wc).unwrap();
+        assert_eq!(saved.blake3_log, marker.blake3_log);
+        assert!(saved.skipped_sources.is_empty());
     }
 
     #[test]
@@ -3986,10 +7076,8 @@ mod working_copy_tests {
         assert!(err.to_string().contains("contains a symlink"));
 
         marker.working_copy = outside;
-        let marker_path = marker_path_for_working_copy(&wc);
-        std::fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
-        std::fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
-        let err = read_marker(&wc).unwrap_err();
+        let err =
+            parse_marker_for_working_copy(&serde_json::to_vec(&marker).unwrap(), &wc).unwrap_err();
         assert!(err.to_string().contains("working copy mismatch"));
     }
 
@@ -4033,8 +7121,9 @@ mod working_copy_tests {
         assert!(!src.join(".mfb_wc").exists());
         assert!(!wc.join(".mfb_wc").exists());
         assert!(!wc.join(".mfb_wc.tmp").exists());
-        assert!(marker_path_for_working_copy(&wc).starts_with(state.path()));
-        assert!(marker_path_for_working_copy(&wc).exists());
+        let database = crate::db::fast_img_store::database_path().unwrap();
+        assert!(database.starts_with(state.path()));
+        assert!(database.is_file());
         assert_eq!(wc, root.path().join("Photos_optimized"));
     }
 
@@ -4053,7 +7142,8 @@ mod working_copy_tests {
         let src = root.path().join("Photos");
         let wc = root.path().join("Photos_optimized");
         std::fs::create_dir_all(&wc).unwrap();
-        let mut marker = WorkingCopyMarker::new(src, wc.clone(), 1);
+        std::fs::create_dir_all(&src).unwrap();
+        let mut marker = WorkingCopyMarker::new(src.clone(), wc.clone(), 1);
         marker.stage = FastImgStageName::OutputPrepared;
         std::fs::write(
             wc.join(".mfb_wc"),
@@ -4061,11 +7151,23 @@ mod working_copy_tests {
         )
         .unwrap();
 
+        let error = read_marker(&wc).unwrap_err();
+        assert!(error.to_string().contains("MFB_STATE_MIGRATION_REQUIRED"));
+        assert!(wc.join(".mfb_wc").exists());
+        let report = crate::db::fast_img_store::migrate_legacy_for_source(&src, Some(&wc)).unwrap();
+        assert_eq!(report.migrated, 1);
         let read = read_marker(&wc).unwrap();
-
         assert_eq!(read.stage, FastImgStageName::OutputPrepared);
+        assert!(
+            read.processing_contract.is_none(),
+            "migration must not invent old processing intent"
+        );
         assert!(!wc.join(".mfb_wc").exists());
-        assert!(marker_path_for_working_copy(&wc).exists());
+        assert!(
+            crate::db::fast_img_store::database_path()
+                .unwrap()
+                .is_file()
+        );
     }
 }
 
@@ -4082,6 +7184,7 @@ mod fast_gate_policy_tests {
                 expected: "expected detail".to_string(),
                 actual: "actual detail".to_string(),
                 affected_files: Vec::new(),
+                file_failure_reasons: Default::default(),
                 failure_scope: super::CheckFailureScope::Shared,
             }],
         }

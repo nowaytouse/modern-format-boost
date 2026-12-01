@@ -1,0 +1,18 @@
+[package]
+name = "pemia-media-router"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+fluxdown_media_animation = { path = "../media-animation" }
+fluxdown-media-jpeg = { path = "../media-jpeg" }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tempfile = "3"

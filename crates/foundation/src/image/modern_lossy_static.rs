@@ -1,13 +1,13 @@
-//! Lossy modern static image probing for fast-img tier-2 Photos import.
+//! Content-based static image routing for fast-img encoding and original-format import.
 //!
 //! Uses the same authoritative-tools-first, cascading-fallback strategy as PNG
-//! validation. Only static, modern-format, lossy images are admitted.
+//! validation. Each admitted source belongs to exactly one delivery route.
 //! Generic HEIF is admitted only after the same positive static/lossy codec
 //! probe as every other candidate; its filename brand is never used as proof.
 
 use crate::image_detection::{CompressionType, DetectedFormat, detect_compression};
 use crate::unified_error::{ImgQualityError, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,7 @@ pub const fn is_modern_static_image_format(format: FormatKind) -> bool {
 
 const fn detected_format_from_kind(format: FormatKind) -> Option<DetectedFormat> {
     match format {
+        FormatKind::Png => Some(DetectedFormat::PNG),
         FormatKind::WebP => Some(DetectedFormat::WebP),
         FormatKind::Jp2 => Some(DetectedFormat::JP2),
         FormatKind::Jxl => Some(DetectedFormat::JXL),
@@ -54,17 +55,78 @@ const fn detected_format_from_kind(format: FormatKind) -> Option<DetectedFormat>
 /// lossless, or inconclusive). Returns `Err` on parse/decode failure for
 /// non-standard media.
 pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStaticCandidate>> {
+    Ok(probe_static(
+        path,
+        detect_true_format(path)?,
+        false,
+        &mut crate::live_photo::LivePhotoScan::default(),
+    )?
+    .admitted()
+    .map(|(_, candidate)| candidate))
+}
+
+/// Check the file content and complete static-image evidence before d=0 encoding.
+///
+/// # Errors
+/// Returns a probe error if a supported container is damaged or changes during inspection.
+pub fn probe_fast_img_lossless_static(path: &Path) -> Result<bool> {
     let format = detect_true_format(path)?;
-    if !is_modern_static_image_format(format) {
-        return Ok(None);
+    if !matches!(
+        format,
+        FormatKind::Png | FormatKind::WebP | FormatKind::Avif
+    ) {
+        return Ok(false);
     }
-    if crate::live_photo::is_live(path) {
+    Ok(probe_static(
+        path,
+        format,
+        true,
+        &mut crate::live_photo::LivePhotoScan::default(),
+    )?
+    .admitted()
+    .is_some_and(|(codec, _)| codec == CompressionType::Lossless))
+}
+
+/// Why a modern input was retained after a completed source inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModernRetention {
+    StaticNotConfirmed,
+    CompressionUnproven,
+    LosslessOutsidePolicy,
+    ProtectedContainer,
+}
+
+enum StaticProbe {
+    OutsideScope,
+    Retained(ModernRetention),
+    Admitted(CompressionType, ModernLossyStaticCandidate),
+}
+
+impl StaticProbe {
+    fn admitted(self) -> Option<(CompressionType, ModernLossyStaticCandidate)> {
+        match self {
+            Self::Admitted(codec, source) => Some((codec, source)),
+            Self::OutsideScope | Self::Retained(_) => None,
+        }
+    }
+}
+
+fn probe_static(
+    path: &Path,
+    format: FormatKind,
+    include_lossless: bool,
+    live_photos: &mut crate::live_photo::LivePhotoScan,
+) -> Result<StaticProbe> {
+    if !(is_modern_static_image_format(format) || include_lossless && format == FormatKind::Png) {
+        return Ok(StaticProbe::OutsideScope);
+    }
+    if live_photos.is_live(path)? {
         tracing::info!(
             target: "modern_lossy_static",
             path = %path.display(),
             "retaining Live Photo asset outside standalone tier-2 import"
         );
-        return Ok(None);
+        return Ok(StaticProbe::OutsideScope);
     }
 
     // Bind every classification decision to the exact bytes later offered to
@@ -83,63 +145,59 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
         ))
     })?;
 
-    let webp_compression = if format == FormatKind::WebP {
-        let Some(compression) = probe_static_webp_compression(path)? else {
-            tracing::debug!(
-                target: "modern_lossy_static",
-                path = %path.display(),
-                "retaining WebP without positive static codec evidence"
-            );
-            return Ok(None);
-        };
-        Some(compression)
+    let compression = if format == FormatKind::Png {
+        if super::png_validation::parse_apng_animation(&read_static_probe_input(path)?)?.is_some() {
+            return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
+        }
+        if !crate::image::png_validation::is_true_png(path)? {
+            return Err(ImgQualityError::AnalysisError(
+                "static PNG failed validation".into(),
+            ));
+        }
+        if crate::image::png_validation::png_heuristic_enabled() {
+            detect_compression(&detected, path)?
+        } else {
+            CompressionType::Lossless
+        }
     } else {
-        None
+        let webp = if format == FormatKind::WebP {
+            let Some(codec) = probe_static_webp_compression(path)? else {
+                return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
+            };
+            Some(codec)
+        } else {
+            if !confirmed_static_only(path, &detected)? {
+                return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
+            }
+            None
+        };
+        detect_modern_compression_authoritative(path, format, &detected, webp)?
     };
-    if format != FormatKind::WebP && !confirmed_static_only(path, &detected)? {
-        tracing::debug!(
-            target: "modern_lossy_static",
-            path = %path.display(),
-            format = ?format,
-            "skipping animated or inconclusive modern format"
-        );
-        return Ok(None);
+    match compression {
+        CompressionType::Lossy if format != FormatKind::Png => {}
+        CompressionType::Lossless
+            if include_lossless
+                && matches!(
+                    format,
+                    FormatKind::Png | FormatKind::WebP | FormatKind::Avif
+                ) => {}
+        CompressionType::Unknown => {
+            return Ok(StaticProbe::Retained(ModernRetention::CompressionUnproven));
+        }
+        CompressionType::Lossless => {
+            return Ok(StaticProbe::Retained(
+                ModernRetention::LosslessOutsidePolicy,
+            ));
+        }
+        _ => return Ok(StaticProbe::OutsideScope),
     }
 
-    let compression =
-        detect_modern_compression_authoritative(path, format, &detected, webp_compression)?;
-    match compression {
-        CompressionType::Lossy => {}
-        CompressionType::Lossless => {
-            tracing::debug!(
-                target: "modern_lossy_static",
-                path = %path.display(),
-                format = ?format,
-                "skipping lossless modern format (not eligible for tier-2 lossy import)"
-            );
-            return Ok(None);
-        }
-        CompressionType::JpegReconstruction => {
-            tracing::debug!(
-                target: "modern_lossy_static",
-                path = %path.display(),
-                format = ?format,
-                "skipping jbrd JPEG-reconstruction JXL (reversible-JPEG route, not a lossy modern source)"
-            );
-            return Ok(None);
-        }
-        // Unproven compression semantics: admitting the file as "lossy" would
-        // be a fabricated verdict; tier-2 direct import requires the positive
-        // ConfirmedLossy proof.
-        CompressionType::Unknown => {
-            tracing::debug!(
-                target: "modern_lossy_static",
-                path = %path.display(),
-                format = ?format,
-                "skipping modern format with unproven compression semantics (fail-closed)"
-            );
-            return Ok(None);
-        }
+    if compression == CompressionType::Lossless
+        && let Some(reason) = crate::image_formats::original_archive_reason(path)?
+    {
+        tracing::info!(target: "modern_lossy_static", path = %path.display(), reason,
+            "retaining original container outside lossless pixel encoding");
+        return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
     }
 
     let after_blake3 = crate::common_utils::calculate_blake3_hash(path).map_err(|err| {
@@ -161,12 +219,15 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_string();
-    Ok(Some(ModernLossyStaticCandidate {
-        path: path.to_path_buf(),
-        rel_path,
-        format,
-        blake3: after_blake3,
-    }))
+    Ok(StaticProbe::Admitted(
+        compression,
+        ModernLossyStaticCandidate {
+            path: path.to_path_buf(),
+            rel_path,
+            format,
+            blake3: after_blake3,
+        },
+    ))
 }
 
 /// Result of a tier-2 scan: admitted candidates plus per-file probe failures.
@@ -177,13 +238,19 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
 #[derive(Debug, Default)]
 pub struct ModernLossyStaticScan {
     pub candidates: Vec<ModernLossyStaticCandidate>,
+    /// Positive source evidence for the separate d=0 encoder, keyed by actual path.
+    pub lossless_sources: BTreeMap<PathBuf, String>,
     pub probe_failures: Vec<(PathBuf, String)>,
+    pub retained: BTreeMap<PathBuf, ModernRetention>,
 }
 
 impl ModernLossyStaticScan {
+    /// Whether there are any files to process or probe failures to report.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.candidates.is_empty() && self.probe_failures.is_empty()
+        self.candidates.is_empty()
+            && self.lossless_sources.is_empty()
+            && self.probe_failures.is_empty()
     }
 }
 
@@ -197,35 +264,65 @@ pub fn scan_modern_lossy_static_candidates(
     src_root: &Path,
     file_paths: &[PathBuf],
 ) -> Result<ModernLossyStaticScan> {
+    scan_static_sources(src_root, file_paths, false)
+}
+
+/// Inspect each source once and separate original-format delivery from d=0 encoding.
+///
+/// # Errors
+/// Returns an error for duplicate or unbound source keys.
+pub fn scan_fast_img_static_candidates(
+    src_root: &Path,
+    file_paths: &[PathBuf],
+) -> Result<ModernLossyStaticScan> {
+    scan_static_sources(src_root, file_paths, true)
+}
+
+fn scan_static_sources(
+    src_root: &Path,
+    file_paths: &[PathBuf],
+    include_lossless: bool,
+) -> Result<ModernLossyStaticScan> {
     let progress = crate::progress::FileStageProgress::new(
         file_paths.len() as u64,
         crate::progress::FileProgressStage::ModernSourceInspection,
     );
     let mut scan = ModernLossyStaticScan::default();
     let mut relative_paths = BTreeSet::new();
+    let mut live_photos = crate::live_photo::LivePhotoScan::default();
     for (index, path) in file_paths.iter().enumerate() {
-        let result = probe_modern_lossy_static(path);
+        crate::batch_control::checkpoint()?;
+        let result = detect_true_format(path)
+            .and_then(|format| probe_static(path, format, include_lossless, &mut live_photos));
         // Inspection counts every completed probe, including skips and failures.
         progress.set((index + 1) as u64);
         match result {
-            Ok(Some(candidate)) => {
-                let rel = crate::media_conversion_gate::strip_prefix_or_self(
+            Ok(StaticProbe::Admitted(compression, candidate)) => {
+                let rel_path = crate::pipeline::verification::fast_img_relative_key(
                     path,
                     src_root,
-                    "modern_lossy_static_rel",
-                );
-                let rel_path = rel.to_string_lossy().to_string();
+                    "Tier-2 source",
+                )
+                .map_err(ImgQualityError::AnalysisError)?;
                 if !relative_paths.insert(rel_path.clone()) {
                     return Err(ImgQualityError::AnalysisError(format!(
                         "modern lossy static scan produced duplicate relative path {rel_path}"
                     )));
                 }
-                scan.candidates.push(ModernLossyStaticCandidate {
-                    rel_path,
-                    ..candidate
-                });
+                if compression == CompressionType::Lossless {
+                    scan.lossless_sources
+                        .insert(candidate.path, candidate.blake3);
+                } else {
+                    scan.candidates.push(ModernLossyStaticCandidate {
+                        rel_path,
+                        ..candidate
+                    });
+                }
             }
-            Ok(None) => {}
+            Ok(StaticProbe::Retained(reason)) => {
+                scan.retained.insert(path.clone(), reason);
+            }
+            Ok(StaticProbe::OutsideScope) => {}
             Err(err) => {
                 tracing::warn!(
                     target: "modern_lossy_static",
@@ -238,12 +335,13 @@ pub fn scan_modern_lossy_static_candidates(
         }
     }
     scan.candidates.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    live_photos.verify_unchanged()?;
     scan.probe_failures.sort();
     progress.finish();
     Ok(scan)
 }
 
-fn confirmed_static_only(path: &Path, detected: &DetectedFormat) -> Result<bool> {
+pub(super) fn confirmed_static_only(path: &Path, detected: &DetectedFormat) -> Result<bool> {
     use crate::image_detection::{animatable_format_confirmed_static_only, detect_animation};
 
     let (is_animated, frame_count, _) = detect_animation(path, detected)?;
@@ -253,7 +351,7 @@ fn confirmed_static_only(path: &Path, detected: &DetectedFormat) -> Result<bool>
     animatable_format_confirmed_static_only(path, detected, false, frame_count)
 }
 
-fn probe_static_webp_compression(path: &Path) -> Result<Option<CompressionType>> {
+pub(super) fn read_static_probe_input(path: &Path) -> Result<Vec<u8>> {
     let limit = crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE;
     crate::common_utils::validate_file_size_limit(path, limit)
         .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?;
@@ -262,18 +360,23 @@ fn probe_static_webp_compression(path: &Path) -> Result<Option<CompressionType>>
         .take(limit + 1)
         .read_to_end(&mut data)?;
     let read_bytes =
-        crate::numeric_cast::usize_to_u64_strict(data.len(), "modern_webp_read_length")
+        crate::numeric_cast::usize_to_u64_strict(data.len(), "static_probe_read_length")
             .ok_or_else(|| {
                 ImgQualityError::AnalysisError(
-                    "WebP read byte count cannot be represented".to_string(),
+                    "Static image read byte count cannot be represented".to_string(),
                 )
             })?;
     if read_bytes > limit {
         return Err(ImgQualityError::AnalysisError(format!(
-            "WebP compressed input exceeded the {limit}-byte analysis limit while reading {}",
+            "Static image exceeded the {limit}-byte analysis limit while reading {}",
             path.display()
         )));
     }
+    Ok(data)
+}
+
+fn probe_static_webp_compression(path: &Path) -> Result<Option<CompressionType>> {
+    let data = read_static_probe_input(path)?;
     let has_animation_chunks =
         crate::image_formats::webp::contains_top_level_chunk(&data, *b"ANIM")?
             || crate::image_formats::webp::contains_top_level_chunk(&data, *b"ANMF")?;
@@ -284,6 +387,11 @@ fn probe_static_webp_compression(path: &Path) -> Result<Option<CompressionType>>
         ))
     })?;
     if features.has_animation() || has_animation_chunks {
+        tracing::debug!(
+            target: "modern_lossy_static",
+            path = %path.display(),
+            "retaining animated WebP outside static-only delivery"
+        );
         return Ok(None);
     }
     if features.width() == 0 || features.height() == 0 {
@@ -292,10 +400,18 @@ fn probe_static_webp_compression(path: &Path) -> Result<Option<CompressionType>>
             path.display()
         )));
     }
-    let compression = match features.format() {
-        Some(::webp::BitstreamFormat::Lossy) => CompressionType::Lossy,
-        Some(::webp::BitstreamFormat::Lossless) => CompressionType::Lossless,
-        Some(::webp::BitstreamFormat::Undefined) | None => return Ok(None),
+    if !matches!(
+        features.format(),
+        Some(::webp::BitstreamFormat::Lossy | ::webp::BitstreamFormat::Lossless)
+    ) {
+        return Ok(Some(CompressionType::Unknown));
+    }
+    // A native decoder can ignore a second, conflicting image chunk. Require one
+    // top-level VP8/VP8L payload consistent with libwebp, as in normal IMG.
+    let compression = if crate::image_formats::webp::is_lossless_from_bytes(&data)? {
+        CompressionType::Lossless
+    } else {
+        CompressionType::Lossy
     };
     // Header features establish codec semantics, not complete pixel validity.
     let decoded = crate::image_detection::open_image_with_limits(path).map_err(|error| {
@@ -335,15 +451,14 @@ fn detect_modern_compression_authoritative(
         return detect_compression(detected, path);
     }
 
-    // The internal JP2 parser proves the effective first-tile wavelet but is
-    // intentionally not a full codestream decoder. Require the existing
-    // ImageMagick/OpenJPEG-backed structural validation before its positive
-    // result can reach the destructive tier; absence of the tool is a retain.
-    if format == FormatKind::Jp2 && !tool_available {
+    // A codec configuration can describe subsampling without proving that
+    // the image payload is decodable. Require forensic validation for AVIF and JP2.
+    if matches!(format, FormatKind::Avif | FormatKind::Jp2) && !tool_available {
         tracing::debug!(
             target: "modern_lossy_static",
             path = %path.display(),
-            "retaining JP2 because authoritative structural validation is unavailable"
+            format = ?format,
+            "retaining image because authoritative decode validation is unavailable"
         );
         return Ok(CompressionType::Unknown);
     }
@@ -354,6 +469,9 @@ fn detect_modern_compression_authoritative(
         forensic_validator_available.then(|| validate_format_forensic(path, format)),
     )?;
 
+    if format == FormatKind::Avif {
+        return super::image_detection::detect_avif_compression(path, true);
+    }
     if format == FormatKind::WebP {
         return webp_compression.ok_or_else(|| {
             ImgQualityError::AnalysisError(format!(
@@ -450,6 +568,25 @@ mod tests {
         );
         assert!(probe_modern_lossy_static(&lossy_path)?.is_some());
         assert!(probe_modern_lossy_static(&lossless_path)?.is_none());
+        let scan = scan_fast_img_static_candidates(
+            directory.path(),
+            &[lossy_path.clone(), lossless_path.clone()],
+        )?;
+        assert_eq!(scan.probe_failures, Vec::<(PathBuf, String)>::new());
+        assert_eq!(scan.candidates.len(), 1);
+        assert_eq!(scan.candidates[0].path, lossy_path);
+        assert_eq!(scan.lossless_sources.len(), 1);
+        assert!(scan.lossless_sources.contains_key(&lossless_path));
+
+        let mut conflicting = lossless.clone();
+        conflicting.extend_from_slice(&lossy[12..]);
+        let riff_size = u32::try_from(conflicting.len() - 8).expect("synthetic RIFF length");
+        conflicting[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        let conflicting_path = directory.path().join("two-images.webp");
+        std::fs::write(&conflicting_path, &conflicting)?;
+        let conflict = scan_fast_img_static_candidates(directory.path(), &[conflicting_path])?;
+        assert_eq!(conflict.probe_failures.len(), 1);
+        assert!(conflict.candidates.is_empty() && conflict.lossless_sources.is_empty());
 
         assert_eq!(&lossy[12..16], b"VP8 ");
         let payload_len = usize::try_from(u32::from_le_bytes(
@@ -500,6 +637,19 @@ mod tests {
         assert_eq!(std::fs::read(&incomplete_path)?, incomplete);
         assert_eq!(std::fs::read(&lossy_path)?, lossy);
         assert_eq!(std::fs::read(&lossless_path)?, lossless);
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_png_uses_content_and_rejects_partial_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("synthetic.jpg");
+        image::RgbaImage::new(3, 5).save_with_format(&file, image::ImageFormat::Png)?;
+        assert!(probe_fast_img_lossless_static(&file)?);
+        let mut bytes = std::fs::read(&file)?;
+        bytes.pop();
+        std::fs::write(&file, bytes)?;
+        assert!(probe_fast_img_lossless_static(&file).is_err());
         Ok(())
     }
 

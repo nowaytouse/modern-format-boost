@@ -17,29 +17,10 @@ fn adjacent_dir(target_dir: &Path, suffix_name: &str) -> PathBuf {
     target_dir.with_file_name(file_name)
 }
 
-fn unique_adjacent_dir(target_dir: &Path, suffix_name: &str) -> PathBuf {
-    let base = adjacent_dir(target_dir, suffix_name);
-    let mut candidate = base.clone();
-    let mut suffix = 2;
-    while candidate.exists() {
-        let mut file_name = base.file_name().unwrap_or_default().to_os_string();
-        file_name.push(format!("_{suffix}"));
-        candidate = base.with_file_name(file_name);
-        suffix += 1;
-    }
-    candidate
-}
-
 /// Resolve the adjacent JPEG restoration output directory.
 #[must_use]
 pub fn fast_img_restore_output_dir_for_target(target_dir: &Path) -> PathBuf {
     adjacent_dir(target_dir, "restored_jpeg")
-}
-
-/// Resolve the adjacent full-pipeline output directory for vid `FastMode`.
-#[must_use]
-pub fn fast_vid_output_dir_for_target(target_dir: &Path) -> PathBuf {
-    unique_adjacent_dir(target_dir, "optimized")
 }
 
 /// Build the Rust fast-img command for drag-and-drop launches.
@@ -113,59 +94,38 @@ pub fn build_fast_img_restore_command(
     command
 }
 
-/// Build the Rust animated-image/video `FastMode` command.
-#[must_use]
-pub fn build_fast_vid_command(
-    vid_binary: &Path,
-    target_dir: &Path,
-    output_dir: &Path,
-    shortest_path: bool,
-    strategy: Option<&str>,
-) -> Vec<String> {
-    let mut command = vec![
-        vid_binary.to_string_lossy().to_string(),
-        "fast-gif".to_string(),
-        target_dir.to_string_lossy().to_string(),
-        "--output".to_string(),
-        output_dir.to_string_lossy().to_string(),
-        "--recursive".to_string(),
-        "--apple-compat".to_string(),
-    ];
-    if shortest_path {
-        command.push("--shortest-path".to_string());
-    }
-    command.push("--strategy".to_string());
-    command.push(
-        if strategy == Some("avif") {
-            "avif"
-        } else {
-            "default"
-        }
-        .to_string(),
-    );
-    command
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
-    #[serial]
-    fn test_fastmode_state_root_defaults_to_user_home_for_app_launch() {
-        let tmp = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("HOME", tmp.path());
-            std::env::set_var("FROM_APP", "1");
-            std::env::remove_var("MFB_HOME_ROOT");
+    fn test_fastmode_state_root_defaults_to_user_home_for_app_launch() -> Result<()> {
+        const TEST: &str = "infra::fastmode_paths::tests::test_fastmode_state_root_defaults_to_user_home_for_app_launch";
+        const FIXTURE_HOME: &str = "MFB_TEST_FASTMODE_FIXTURE_HOME";
+        if let Some(home) = std::env::var_os(FIXTURE_HOME) {
+            assert_eq!(
+                default_mfb_state_root()?,
+                PathBuf::from(home).join(".modern_format_boost")
+            );
+            return Ok(());
         }
-        let root = default_mfb_state_root().unwrap();
-        assert_eq!(root, tmp.path().join(".modern_format_boost"));
-        unsafe {
-            std::env::remove_var("FROM_APP");
-            std::env::remove_var("HOME");
-        }
+
+        // The formal root is fixed after the first lookup in a process.
+        let tmp = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(FIXTURE_HOME, tmp.path())
+            .env("HOME", tmp.path())
+            .env("FROM_APP", "1")
+            .env_remove("MFB_HOME_ROOT")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "isolated FastMode state root test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     #[test]
@@ -294,7 +254,7 @@ mod tests {
             None,
             false,
         );
-        assert!(command.contains(&"--retry".to_string()));
+        assert!(command.iter().any(|i| i == "--retry"));
     }
 
     #[test]
@@ -310,8 +270,8 @@ mod tests {
             None,
             false,
         );
-        assert!(command.contains(&"--no-resume".to_string()));
-        assert!(!command.contains(&"--retry".to_string()));
+        assert!(command.iter().any(|i| i == "--no-resume"));
+        assert!(!command.iter().any(|i| i == "--retry"));
     }
 
     #[test]
@@ -327,9 +287,9 @@ mod tests {
             Some("avif"),
             true,
         );
-        assert!(command.contains(&"--extreme-precision".to_string()));
-        assert!(command.contains(&"--strategy".to_string()));
-        assert!(command.contains(&"avif".to_string()));
+        assert!(command.iter().any(|i| i == "--extreme-precision"));
+        assert!(command.iter().any(|i| i == "--strategy"));
+        assert!(command.iter().any(|i| i == "avif"));
     }
 
     #[test]
@@ -370,61 +330,6 @@ mod tests {
                 "--output".to_string(),
                 "/Users/example/Pictures/Album_restored_jpeg".to_string(),
             ]
-        );
-    }
-
-    #[test]
-    fn test_fast_vid_dirs_use_adjacent_suffixes() {
-        let src = Path::new("/Users/example/Movies/Clips");
-        assert_eq!(
-            fast_vid_output_dir_for_target(src),
-            PathBuf::from("/Users/example/Movies/Clips_optimized")
-        );
-    }
-
-    #[test]
-    fn test_fast_vid_command_uses_fast_gif_pipeline_and_maps_jxl_strategy() {
-        let command = build_fast_vid_command(
-            Path::new("/opt/mfb/vid"),
-            Path::new("/Users/example/Movies/Clips"),
-            Path::new("/Users/example/Movies/Clips_optimized"),
-            false,
-            Some("jxl"),
-        );
-        assert_eq!(
-            command,
-            vec![
-                "/opt/mfb/vid".to_string(),
-                "fast-gif".to_string(),
-                "/Users/example/Movies/Clips".to_string(),
-                "--output".to_string(),
-                "/Users/example/Movies/Clips_optimized".to_string(),
-                "--recursive".to_string(),
-                "--apple-compat".to_string(),
-                "--strategy".to_string(),
-                "default".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_fast_vid_shortest_path_enables_verified_import_and_avif_strategy() {
-        let command = build_fast_vid_command(
-            Path::new("/opt/mfb/vid"),
-            Path::new("/Users/example/Movies/Clips"),
-            Path::new("/Users/example/Movies/Clips_optimized"),
-            true,
-            Some("avif"),
-        );
-        assert!(command.contains(&"fast-gif".to_string()));
-        assert!(command.contains(&"--shortest-path".to_string()));
-        assert!(!command.contains(&"--auto-import".to_string()));
-        assert_eq!(
-            command
-                .windows(2)
-                .find(|pair| pair[0] == "--strategy")
-                .map(|pair| pair[1].as_str()),
-            Some("avif")
         );
     }
 }

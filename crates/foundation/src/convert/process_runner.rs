@@ -6,11 +6,12 @@
 
 use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MANAGED_PROCESS_CAPTURE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MANAGED_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(35);
 
 fn capture_text_stream_bounded<R: Read>(
     stream: R,
@@ -18,6 +19,7 @@ fn capture_text_stream_bounded<R: Read>(
     stream_name: &'static str,
     command_line: &str,
     stream_verbose_stderr: bool,
+    relay_line: impl Fn(&str) -> bool,
 ) -> Result<String> {
     let mut reader = BufReader::new(stream);
     let mut output = String::with_capacity(max_bytes.min(8 * 1024));
@@ -57,6 +59,9 @@ fn capture_text_stream_bounded<R: Read>(
             };
             match std::str::from_utf8(line) {
                 Ok(line) => {
+                    if had_newline && relay_line(line) {
+                        continue;
+                    }
                     if stream_verbose_stderr
                         && crate::progress_mode::is_verbose_mode()
                         && should_stream_verbose_stderr_line(command_line, line)
@@ -113,6 +118,16 @@ pub const fn video_process_hard_timeout() -> Duration {
     Duration::from_secs(crate::constants::VIDEO_PROCESS_HARD_TIMEOUT_SECS)
 }
 
+fn report_process_still_running(context: &str, soft_timeout: Duration, hard_timeout: Duration) {
+    tracing::info!(
+        target: "mfb::process",
+        context,
+        ?soft_timeout,
+        ?hard_timeout,
+        "Subprocess is still running; continuing to wait"
+    );
+}
+
 /// Wait for a raw child process with a hard timeout.
 ///
 /// # Errors
@@ -152,13 +167,7 @@ pub fn wait_child_with_liveness_timeout(
         let elapsed = start.elapsed();
         if !soft_deadline_reported && elapsed >= soft_timeout {
             soft_deadline_reported = true;
-            crate::media_conversion_gate::delivery_runtime_batch_audit(
-                "process_soft_timeout_alive",
-                format!(
-                    "{context}: subprocess is still alive after {soft_timeout:?}; allowing it to \
-                     continue until hard timeout {hard_timeout:?}"
-                ),
-            );
+            report_process_still_running(context, soft_timeout, hard_timeout);
         }
         if elapsed >= hard_timeout {
             kill_child_after_timeout(child, context)?;
@@ -237,7 +246,14 @@ impl ManagedProcess {
     /// # Errors
     /// Returns error if spawning fails.
     pub fn spawn(cmd: &mut Command) -> Result<Self> {
-        Self::spawn_with_policy(cmd, true, true, MANAGED_PROCESS_CAPTURE_MAX_BYTES, false)
+        Self::spawn_with_policy(
+            cmd,
+            true,
+            true,
+            MANAGED_PROCESS_CAPTURE_MAX_BYTES,
+            false,
+            |_, _| false,
+        )
     }
 
     /// Spawn a command whose non-zero exit is an expected, caller-inspected
@@ -247,7 +263,32 @@ impl ManagedProcess {
     /// # Errors
     /// Returns an error if spawning fails.
     pub fn spawn_captured(cmd: &mut Command) -> Result<Self> {
-        Self::spawn_with_policy(cmd, false, false, MANAGED_PROCESS_CAPTURE_MAX_BYTES, false)
+        Self::spawn_with_policy(
+            cmd,
+            false,
+            false,
+            MANAGED_PROCESS_CAPTURE_MAX_BYTES,
+            false,
+            |_, _| false,
+        )
+    }
+
+    /// Relay selected complete stdout lines while preserving the captured result and stderr.
+    ///
+    /// # Errors
+    /// Returns an error if spawning fails.
+    pub fn spawn_captured_relaying(
+        cmd: &mut Command,
+        relay_stdout: impl Fn(u32, &str) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn_with_policy(
+            cmd,
+            false,
+            false,
+            MANAGED_PROCESS_CAPTURE_MAX_BYTES,
+            false,
+            relay_stdout,
+        )
     }
 
     /// Capture a diagnostic command in a group whose descendants are stopped before draining.
@@ -260,7 +301,14 @@ impl ManagedProcess {
             use std::os::unix::process::CommandExt;
             // shortcut: descendants must retain this group; add deadline-aware pipe draining if daemonizing tools need support.
             cmd.process_group(0);
-            Self::spawn_with_policy(cmd, false, false, MANAGED_PROCESS_CAPTURE_MAX_BYTES, true)
+            Self::spawn_with_policy(
+                cmd,
+                false,
+                false,
+                MANAGED_PROCESS_CAPTURE_MAX_BYTES,
+                true,
+                |_, _| false,
+            )
         }
         #[cfg(not(unix))]
         {
@@ -275,19 +323,63 @@ impl ManagedProcess {
         audit_nonzero_exit: bool,
         capture_max_bytes: usize,
         isolated: bool,
+        relay_stdout: impl Fn(u32, &str) -> bool + Send + 'static,
     ) -> Result<Self> {
+        let (mut process, stdout) = Self::spawn_with_pipes(
+            cmd,
+            stream_verbose_stderr,
+            audit_nonzero_exit,
+            capture_max_bytes,
+            isolated,
+        )?;
+        let pid = process.pid();
+        let stdout_command_line = process.command_line.clone();
+        let stdout_thread = thread::spawn(move || {
+            capture_text_stream_bounded(
+                stdout,
+                capture_max_bytes,
+                "stdout",
+                &stdout_command_line,
+                false,
+                |line| relay_stdout(pid, line),
+            )
+        });
+
+        process.stdout_thread = Some(stdout_thread);
+        Ok(process)
+    }
+
+    /// Give a binary stdout stream to its consumer while retaining managed stderr and deadlines.
+    /// The caller must drain stdout concurrently with waiting.
+    ///
+    /// # Errors
+    /// Returns an error if the process or its pipes cannot be opened.
+    pub(crate) fn spawn_captured_binary_stdout(cmd: &mut Command) -> Result<(Self, ChildStdout)> {
+        Self::spawn_with_pipes(cmd, false, false, MANAGED_PROCESS_CAPTURE_MAX_BYTES, false)
+    }
+
+    fn spawn_with_pipes(
+        cmd: &mut Command,
+        stream_verbose_stderr: bool,
+        audit_nonzero_exit: bool,
+        capture_max_bytes: usize,
+        isolated: bool,
+    ) -> Result<(Self, ChildStdout)> {
         let command_line = crate::common_utils::format_command_for_audit(cmd);
         crate::log_debug!(
             &crate::infra::static_logs::messages::MSG_PROCESS_SPAWN.replace("{}", &command_line)
         );
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::infra::production_lock::inherit_active_lease(cmd)
+            .context("attach active production task lease to managed subprocess")?;
 
         let child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn command: {command_line}"))?;
 
-        let isolated_group = isolated.then(|| child.id());
+        let pid = child.id();
+        let isolated_group = isolated.then_some(pid);
         let mut process = Self {
             child,
             stdout_thread: None,
@@ -309,17 +401,6 @@ impl ManagedProcess {
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to capture stderr"))?;
 
-        let stdout_command_line = process.command_line.clone();
-        let stdout_thread = thread::spawn(move || {
-            capture_text_stream_bounded(
-                stdout,
-                capture_max_bytes,
-                "stdout",
-                &stdout_command_line,
-                false,
-            )
-        });
-
         let stderr_command_line = process.command_line.clone();
         let stderr_thread = thread::spawn(move || {
             capture_text_stream_bounded(
@@ -328,12 +409,12 @@ impl ManagedProcess {
                 "stderr",
                 &stderr_command_line,
                 stream_verbose_stderr,
+                |_| false,
             )
         });
 
-        process.stdout_thread = Some(stdout_thread);
         process.stderr_thread = Some(stderr_thread);
-        Ok(process)
+        Ok((process, stdout))
     }
 
     fn stop_isolated_group(&mut self) -> Result<()> {
@@ -403,18 +484,20 @@ impl ManagedProcess {
 
     fn finalize(mut self, status: ExitStatus) -> Result<ProcessOutput> {
         self.stop_isolated_group()?;
-        let stdout_thread = self
-            .stdout_thread
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Stdout thread missing during join"))?;
+        // Binary stdout belongs to the caller and is never copied into the text log.
+        let stdout_thread = self.stdout_thread.take();
         let stderr_thread = self
             .stderr_thread
             .take()
             .ok_or_else(|| anyhow::anyhow!("Stderr thread missing during join"))?;
-        let stdout = stdout_thread.join();
+        let stdout = stdout_thread.map(JoinHandle::join);
         let stderr = stderr_thread.join();
-        let stdout =
-            stdout.map_err(|error| anyhow::anyhow!("Stdout reader panicked: {error:?}"))??;
+        let stdout = match stdout {
+            Some(output) => {
+                output.map_err(|error| anyhow::anyhow!("Stdout reader panicked: {error:?}"))??
+            }
+            None => String::new(),
+        };
         let stderr =
             stderr.map_err(|error| anyhow::anyhow!("Stderr reader panicked: {error:?}"))??;
 
@@ -476,11 +559,74 @@ impl ManagedProcess {
         hard_timeout: Duration,
         context: &str,
     ) -> Result<ProcessOutput> {
+        self.wait_liveness_timeout_cancellable(soft_timeout, hard_timeout, context, || Ok(false))
+    }
+
+    /// Wait for a short task with finer initial polling and the usual deadlines.
+    ///
+    /// # Errors
+    /// Returns error if waiting, killing, or draining fails, or when the hard
+    /// deadline is exceeded.
+    pub fn wait_liveness_timeout_for_short_task(
+        self,
+        soft_timeout: Duration,
+        hard_timeout: Duration,
+        context: &str,
+    ) -> Result<ProcessOutput> {
+        self.wait_liveness_timeout_with_poll_interval(
+            soft_timeout,
+            hard_timeout,
+            context,
+            Duration::from_millis(1),
+            || Ok(false),
+        )
+    }
+
+    /// Wait with the same liveness policy, while allowing a diagnostic probe to
+    /// stop at an explicit cancellation request. Cancellation drains and reaps.
+    ///
+    /// # Errors
+    /// Preserves cancellation as `Interrupted`; propagates wait/capture/cleanup failures.
+    pub fn wait_liveness_timeout_cancellable(
+        self,
+        soft_timeout: Duration,
+        hard_timeout: Duration,
+        context: &str,
+        cancelled: impl FnMut() -> std::io::Result<bool>,
+    ) -> Result<ProcessOutput> {
+        self.wait_liveness_timeout_with_poll_interval(
+            soft_timeout,
+            hard_timeout,
+            context,
+            MANAGED_PROCESS_POLL_INTERVAL,
+            cancelled,
+        )
+    }
+
+    fn wait_liveness_timeout_with_poll_interval(
+        self,
+        soft_timeout: Duration,
+        hard_timeout: Duration,
+        context: &str,
+        mut poll_interval: Duration,
+        mut cancelled: impl FnMut() -> std::io::Result<bool>,
+    ) -> Result<ProcessOutput> {
         let soft_timeout = soft_timeout.min(hard_timeout);
         let mut this = self;
         let start = Instant::now();
         let mut soft_deadline_reported = soft_timeout == hard_timeout;
         loop {
+            if cancelled()? {
+                this.stop_isolated_group()?;
+                kill_child_after_timeout(&mut this.child, context)?;
+                let status = this.child.wait()?;
+                let _ = this.finalize(status)?;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!("{context} cancelled by user"),
+                )
+                .into());
+            }
             if let Some(status) = this.child.try_wait().with_context(|| {
                 format!(
                     "Failed to poll process: {command_line}",
@@ -492,13 +638,7 @@ impl ManagedProcess {
             let elapsed = start.elapsed();
             if !soft_deadline_reported && elapsed >= soft_timeout {
                 soft_deadline_reported = true;
-                crate::media_conversion_gate::delivery_runtime_batch_audit(
-                    "process_soft_timeout_alive",
-                    format!(
-                        "{context}: subprocess is still alive after {soft_timeout:?}; allowing it \
-                         to continue until hard timeout {hard_timeout:?}"
-                    ),
-                );
+                report_process_still_running(context, soft_timeout, hard_timeout);
             }
             if elapsed >= hard_timeout {
                 let child_id = this.child.id();
@@ -551,7 +691,10 @@ impl ManagedProcess {
                      Stdout tail: {stdout_tail}\n   Stderr:\n{stderr_summary}\n",
                 );
             }
-            thread::sleep(Duration::from_millis(35));
+            thread::sleep(poll_interval);
+            poll_interval = poll_interval
+                .saturating_mul(2)
+                .min(MANAGED_PROCESS_POLL_INTERVAL);
         }
     }
 }
@@ -701,6 +844,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cancelled_diagnostic_probe_is_drained_reaped_and_preserves_interrupted() -> Result<()> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf ready; printf diagnostic >&2; sleep 5"]);
+        let process = ManagedProcess::spawn_captured_isolated(&mut command)?;
+        let pid = libc::pid_t::try_from(process.pid())?;
+        let started = Instant::now();
+        let error = process
+            .wait_liveness_timeout_cancellable(
+                Duration::from_millis(5),
+                Duration::from_secs(2),
+                "cancelled probe fixture",
+                || Ok(started.elapsed() >= Duration::from_millis(50)),
+            )
+            .err()
+            .context("explicit cancellation must not become a tool failure")?;
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+        }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let exists = unsafe { libc::kill(pid, 0) };
+        let last = std::io::Error::last_os_error();
+        assert_eq!(exists, -1);
+        assert_eq!(last.raw_os_error(), Some(libc::ESRCH));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn wait_child_with_timeout_kills_slow_process() {
         let mut child = Command::new("sh")
             .arg("-c")
@@ -782,6 +955,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn short_task_wait_captures_output_and_preserves_hard_deadline() -> Result<()> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf done; printf diagnostic >&2"]);
+        let output = ManagedProcess::spawn_captured(&mut command)?
+            .wait_liveness_timeout_for_short_task(
+                Duration::from_millis(5),
+                Duration::from_secs(2),
+                "short captured fixture",
+            )?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, "done\n");
+        assert_eq!(output.stderr, "diagnostic\n");
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5");
+        let process = ManagedProcess::spawn_captured(&mut command)?;
+        let pid = libc::pid_t::try_from(process.pid())?;
+        let error = process
+            .wait_liveness_timeout_for_short_task(
+                Duration::from_millis(5),
+                Duration::from_millis(30),
+                "short wait hard deadline fixture",
+            )
+            .err()
+            .context("sleep fixture unexpectedly finished before its deadline")?;
+        assert!(error.to_string().contains("hard timeout"));
+        let exists = unsafe { libc::kill(pid, 0) };
+        let last = std::io::Error::last_os_error();
+        assert_eq!(exists, -1);
+        assert_eq!(last.raw_os_error(), Some(libc::ESRCH));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn isolated_capture_stops_pipe_holding_descendants_after_leader_exit() -> Result<()> {
         let mut command = Command::new("sh");
         command
@@ -853,10 +1061,11 @@ mod tests {
         command.arg("-c").arg(
             "i=0; while [ \"$i\" -lt 8192 ]; do printf 0123456789abcdef; i=$((i+1)); done; printf done >&2",
         );
-        let result = ManagedProcess::spawn_with_policy(&mut command, false, false, 64, false)
-            .and_then(|process| {
-                process.wait_timeout(Duration::from_secs(2), "bounded output fixture")
-            });
+        let result =
+            ManagedProcess::spawn_with_policy(&mut command, false, false, 64, false, |_, _| false)
+                .and_then(|process| {
+                    process.wait_timeout(Duration::from_secs(2), "bounded output fixture")
+                });
         let error = match result {
             Ok(_) => panic!("oversized captured output must fail loudly"),
             Err(error) => error,
@@ -870,8 +1079,14 @@ mod tests {
     #[test]
     fn capture_text_stream_bounded_scopes_borrow_and_drains() {
         let data = b"line1\nline2\nline3\nline4\n";
-        let captured =
-            capture_text_stream_bounded(&data[..], 12, "test_stream", "mock_command", false);
+        let captured = capture_text_stream_bounded(
+            &data[..],
+            12,
+            "test_stream",
+            "mock_command",
+            false,
+            |_| false,
+        );
         let err = captured.unwrap_err();
         assert!(err.to_string().contains("exceeded 12 captured bytes"));
     }

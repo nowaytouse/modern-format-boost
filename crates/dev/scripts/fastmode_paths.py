@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Callable
 from pathlib import Path
 
 MFB_DEFAULT_HOME_DIRNAME = ".modern_format_boost"
@@ -25,44 +24,6 @@ def default_mfb_state_root() -> Path:
     return Path(tempfile.gettempdir()) / MFB_DEFAULT_HOME_DIRNAME
 
 
-def fast_img_output_dir_for_target(
-    target_dir: Path,
-    has_resume_marker: Callable[[Path], bool] | None = None,
-) -> Path:
-    """Resolve fastmode's adjacent JXL-only output directory.
-
-    Mirrors Rust ``resolve_working_copy_dir`` collision policy: an existing
-    directory is reused only when it carries a resume marker — the legacy
-    in-tree ``.mfb_wc`` or (via ``has_resume_marker``) the central state-dir
-    marker the current Rust binary writes. Without the callback Python would
-    skip to ``_optimized_2`` while Rust resumes into ``_optimized``.
-    """
-    target = target_dir.expanduser()
-    base = target.with_name(f"{target.name}_optimized")
-    candidate = base
-    suffix = 2
-    # Legacy Rust builds wrote `.mfb_wc` inside the output tree. Treat it only as
-    # a one-time resume signal so the fixed Rust binary can migrate/delete it.
-    while (
-        candidate.exists()
-        and not (candidate / ".mfb_wc").exists()
-        and not (has_resume_marker(candidate) if has_resume_marker else False)
-    ):
-        candidate = base.with_name(f"{base.name}_{suffix}")
-        suffix += 1
-    return candidate
-
-
-def _unique_adjacent_dir(target_dir: Path, suffix_name: str) -> Path:
-    base = _adjacent_dir(target_dir, suffix_name)
-    candidate = base
-    suffix = 2
-    while candidate.exists():
-        candidate = base.with_name(f"{base.name}_{suffix}")
-        suffix += 1
-    return candidate
-
-
 def _adjacent_dir(target_dir: Path, suffix_name: str) -> Path:
     target = target_dir.expanduser()
     return target.with_name(f"{target.name}_{suffix_name}")
@@ -71,11 +32,6 @@ def _adjacent_dir(target_dir: Path, suffix_name: str) -> Path:
 def fast_img_restore_output_dir_for_target(target_dir: Path) -> Path:
     """Resolve the stable adjacent JPEG restoration output directory."""
     return _adjacent_dir(target_dir, "restored_jpeg")
-
-
-def fast_vid_output_dir_for_target(target_dir: Path) -> Path:
-    """Resolve the adjacent full-pipeline output directory for vid FastMode."""
-    return _unique_adjacent_dir(target_dir, "optimized")
 
 
 def build_fast_img_command(
@@ -129,25 +85,10 @@ def build_fast_img_restore_command(
 
 
 def build_fast_vid_command(
-    vid_binary: Path,
-    target_dir: Path,
-    *,
-    output_dir: Path,
-    shortest_path: bool,
+    vid_binary: Path, target: Path, *, shortest_path: bool = False
 ) -> list[str]:
-    """Build the Rust full loop-intent video FastMode command."""
-    del shortest_path
-    command = [
-        str(vid_binary),
-        "run",
-        str(target_dir),
-        "--output",
-        str(output_dir),
-        "--base-dir",
-        str(target_dir),
-        "--recursive",
-        "--apple-compat",
-        "--ultimate",
-        "--archive",
-    ]
-    return command
+    """Check GIF originals locally or deliver them to Photos when selected."""
+    command = [str(vid_binary), "fast-vid"]
+    if shortest_path:
+        command.append("--shortest-path")
+    return [*command, "--", str(target)]

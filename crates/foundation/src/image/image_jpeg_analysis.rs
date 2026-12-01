@@ -472,7 +472,7 @@ const ZIGZAG_ORDER: [usize; 64] = [
 /// trailing metadata cannot supply or invalidate its end marker.
 #[must_use]
 pub fn is_jpeg_complete(data: &[u8]) -> bool {
-    match scan_jpeg_primary_image(data, false) {
+    match scan_jpeg_primary_image(data, |_, _, _| Ok(())) {
         Ok((_, saw_scan)) => saw_scan,
         Err((position, reason)) => {
             tracing::debug!(
@@ -508,30 +508,26 @@ pub fn analyze_jpeg_quality(data: &[u8]) -> Result<JpegQualityAnalysis, String> 
 
     let confidence = calculate_confidence(&luma_estimate, chroma_estimate.as_ref());
 
-    let final_quality = chroma_estimate.as_ref().map_or_else(
-        || luma_estimate.quality,
-        |chroma| {
-            if luma_estimate.is_exact_match && chroma.is_exact_match {
-                luma_estimate.quality
-            } else if (i16::from(luma_estimate.quality) - i16::from(chroma.quality)).abs()
-                <= i16::from(crate::constants::JPEG_QUALITY_MISMATCH_TOLERANCE)
-            {
-                let weighted = luma_estimate.interpolated_quality.mul_add(
-                    crate::constants::JPEG_LUMA_WEIGHT,
-                    chroma.interpolated_quality * crate::constants::JPEG_CHROMA_WEIGHT,
-                );
-                crate::media_conversion_gate::jpeg_weighted_quality_or_luma(
-                    crate::numeric_cast::f64_to_u8_strict(
-                        weighted.round(),
-                        "jpeg_weighted_quality",
-                    ),
-                    luma_estimate.quality,
-                )
-            } else {
-                luma_estimate.quality
-            }
-        },
-    );
+    let final_quality = if let Some(chroma) = chroma_estimate.as_ref() {
+        if luma_estimate.is_exact_match && chroma.is_exact_match {
+            luma_estimate.quality
+        } else if (i16::from(luma_estimate.quality) - i16::from(chroma.quality)).abs()
+            <= i16::from(crate::constants::JPEG_QUALITY_MISMATCH_TOLERANCE)
+        {
+            let weighted = luma_estimate.interpolated_quality.mul_add(
+                crate::constants::JPEG_LUMA_WEIGHT,
+                chroma.interpolated_quality * crate::constants::JPEG_CHROMA_WEIGHT,
+            );
+            crate::media_conversion_gate::jpeg_weighted_quality_or_luma(
+                crate::numeric_cast::f64_to_u8_strict(weighted.round(), "jpeg_weighted_quality"),
+                luma_estimate.quality,
+            )
+        } else {
+            luma_estimate.quality
+        }
+    } else {
+        luma_estimate.quality
+    };
 
     let is_standard_table =
         luma_estimate.is_exact_match && chroma_estimate.as_ref().is_none_or(|c| c.is_exact_match);
@@ -771,18 +767,73 @@ pub fn extract_xmp_from_jpeg_data(data: &[u8]) -> Option<Vec<String>> {
 pub(crate) fn extract_xmp_from_jpeg_markers(
     data: &[u8],
 ) -> Result<Option<Vec<String>>, (usize, &'static str)> {
-    scan_jpeg_primary_image(data, true).map(|(xmp, _)| xmp)
+    let mut xmp_blocks = Vec::new();
+    scan_jpeg_primary_image(data, |_, marker, payload| {
+        if marker == 0xE1 {
+            if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") && payload.len() > 29 {
+                xmp_blocks.push(String::from_utf8_lossy(&payload[29..]).to_string());
+            } else if payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0")
+                && payload.len() > 35 + 32 + 8
+            {
+                xmp_blocks.push(String::from_utf8_lossy(&payload[(35 + 32 + 8)..]).to_string());
+            }
+        }
+        Ok(())
+    })?;
+    Ok((!xmp_blocks.is_empty()).then_some(xmp_blocks))
+}
+
+/// Detect an 8-bit three-component JFIF image with no additional APP segments
+/// or trailing data.
+///
+/// The color-matrix retry still requires decoded sample proof.
+#[must_use]
+pub fn is_unprofiled_color_jfif(data: &[u8]) -> bool {
+    let mut saw_jfif = false;
+    let mut saw_frame = false;
+    scan_jpeg_primary_image(data, |position, marker, payload| {
+        match marker {
+            0xE0 if position == 2
+                && payload.len() == 14
+                && payload.starts_with(b"JFIF\0\x01")
+                && payload[6] <= 2
+                && payload[7] <= 2
+                && payload[8..10] != [0, 0]
+                && payload[10..12] != [0, 0]
+                && payload[12..] == [0, 0] =>
+            {
+                saw_jfif = true;
+            }
+            0xE0..=0xEF => return Err((position, "unexpected JPEG application metadata")),
+            0xC0 | 0xC2
+                if !saw_frame
+                    && payload.len() == 15
+                    && payload[0] == 8
+                    && payload[1..3] != [0, 0]
+                    && payload[3..5] != [0, 0]
+                    && payload[5] == 3
+                    && [payload[6], payload[9], payload[12]] == [1, 2, 3] =>
+            {
+                saw_frame = true;
+            }
+            0xC0..=0xCF if !matches!(marker, 0xC4) => {
+                return Err((position, "unexpected JPEG frame or arithmetic coding"));
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .is_ok_and(|(end, saw_scan)| end == data.len() && saw_scan && saw_jfif && saw_frame)
 }
 
 fn scan_jpeg_primary_image(
     data: &[u8],
-    collect_xmp: bool,
-) -> Result<(Option<Vec<String>>, bool), (usize, &'static str)> {
+    mut visit_segment: impl FnMut(usize, u8, &[u8]) -> Result<(), (usize, &'static str)>,
+) -> Result<(usize, bool), (usize, &'static str)> {
     if data.get(0..2) != Some(&[0xFF, MARKER_SOI]) {
         return Err((0, "missing SOI marker"));
     }
 
-    let mut xmp_blocks = Vec::new();
     let mut pos = 2;
     let mut in_scan = false;
     let mut saw_eoi = false;
@@ -857,15 +908,7 @@ fn scan_jpeg_primary_image(
             return Err((marker_start, "segment exceeds input boundary"));
         };
 
-        if collect_xmp && marker == 0xE1 {
-            if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") && payload.len() > 29 {
-                xmp_blocks.push(String::from_utf8_lossy(&payload[29..]).to_string());
-            } else if payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0")
-                && payload.len() > 35 + 32 + 8
-            {
-                xmp_blocks.push(String::from_utf8_lossy(&payload[(35 + 32 + 8)..]).to_string());
-            }
-        }
+        visit_segment(marker_start, marker, payload)?;
 
         pos = segment_end;
         in_scan = marker == MARKER_SOS || marker == MARKER_DNL;
@@ -875,7 +918,7 @@ fn scan_jpeg_primary_image(
     if !saw_eoi {
         return Err((pos, "missing EOI marker"));
     }
-    Ok(((!xmp_blocks.is_empty()).then_some(xmp_blocks), saw_scan))
+    Ok((pos, saw_scan))
 }
 
 /// Extract gainmap image from `UltraHDR` JPEG.

@@ -11,14 +11,10 @@ Policy chooses the archival route and its fidelity obligations. Settings adjust
 only parameters that route permits. A global preference is not a per-file proof
 and cannot authorize lossy conversion, container flattening or source deletion.
 
-Nullable pixel D/E preferences retain source/mode decisions when unset. CLI,
-configuration and GUI use the same typed preferences. Existing mode flags remain
-interfaces to their existing behavior, not an additional source of quality rules.
-Normal direct encoding has an E7 policy ceiling; Ultimate/archive uses E10. The native launcher
-retains its historical Ultimate mode. PNG's dedicated default is E10, while
-ordinary reversible JPEG transcode defaults to full E1..E11 comparison. E11 is
-the initial manual value if fixed is explicitly chosen. Eligible pixel E and D
-searches default to adaptive. Persisted explicit choices are not overwritten.
+Pixel JXL settings bound adaptive E and policy-eligible D exploration.
+Reversible JPEG defaults to full E1–E11 comparison and also supports a
+bounded adaptive comparison. Both modes preserve exact JPEG reconstruction.
+Fast AVIF explores quality separately within its locator and final speed domains.
 
 ## Source Routes
 
@@ -26,7 +22,7 @@ searches default to adaptive. Persisted explicit choices are not overwritten.
 | --- | --- | --- |
 | Ordinary JPEG | Reversible JPEG-to-JXL transcode, independent JPEG E | Exact source-byte reconstruction, not pixel D selection |
 | Genuine PNG and confirmed-lossless stills | Lossless JXL pixels, D0 | D0 is a private archival contract, not merely a GUI default |
-| Eligible legacy-lossy stills | Existing near-lossless/fixed D or guarded D search | Content-based compression admission, size and verification remain required |
+| Eligible legacy-lossy stills | Guarded distance search | Content-based compression admission, size and verification remain required |
 | Modern lossy static containers or existing JXL | Preserve native encoding | Selecting D/search does not override retention |
 | Unknown or structurally protected containers | Existing retain/ignore/error decisions | Missing evidence does not unlock lossy encoding |
 | Strictly verified one-frame video container | Existing static IMG route | Frame count, streams, timing and metadata admission remain required; not a VID handoff |
@@ -51,8 +47,21 @@ codestream fields reported by `jxlinfo -v`. The independently decoded display
 dimensions must also match that source orientation. Equal dimensions are only
 one required geometry fact, never an orientation oracle. Missing, conflicting,
 invalid or failed probes reject the proof; an incomplete source metadata read
-cannot silently become orientation 1. A failed PNG rendering decode cannot be
-replaced with JPEG reconstruction and called a successful rendering proof.
+cannot silently become orientation 1. The orientation probe collects every
+ExifTool diagnostic, including duplicate warnings. Precisely recognized warnings
+about ICC length, IPTC digest consistency, UserComment text or an unrecognized
+MakerNotes payload do not describe the IFD0 orientation, so they remain recorded
+and are assessed by the separate
+metadata gate. A JPEG orientation of 0 denotes stored geometry. Structural EXIF
+warnings and other out-of-range values still reject orientation proof. After a successful, quiet metadata request with complete
+and exact source/output identities, an ExifTool file Warning that lacks independent
+preservation proof fails that file, including previously unknown warning text.
+Process errors, stderr diagnostics, Error records and malformed responses remain
+shared failures. In record-and-continue mode, failed files can be isolated only
+after every required local check completes, followed by full verification of the
+remaining outputs. The JXL display and decode checks consume a complete independently decoded
+binary raster. A header alone, a truncated raster or a JPEG reconstruction
+cannot establish successful rendering.
 
 Pixel-encoded JXL uses exact samples in the source display domain, preserving
 integer precision, alpha and floating-point bit patterns through orientation
@@ -179,21 +188,60 @@ and explicit stream orientation, before atomic publication. Later batch,
 delivery and deletion gates remain independent. Encoder partial bytes are not
 published merely because they have a final extension.
 
+Within one full reversible JPEG effort search, the complete source BLAKE3
+binds a single gain-map preparation. UltraHDR gain-map encoding and semantic
+verification run once. All eleven candidates include the gain-map and XMP bytes
+used in the size comparison. Each embedded sidecar is checked against the
+digest observed at the start of the search. Before accepting the winner the
+worker scans the source directory again and checks the current sidecar bytes.
+Only the delivered file needs Finder metadata, permissions, timestamps and
+durable publication. Its filesystem and complete reconstruction checks run on
+the final staging file. Search observations expire with the attempt.
+
 Fast AVIF Meme Mode deliberately clears removable embedded metadata. It is not
 the maximal-preservation archival route. Filesystem precision/policy exclusions
 also remain explicit; verified Photos local resource custody does not certify
 every visible Photos field or iCloud synchronization. The native question-mark
 guide explains these distinctions in its metadata topic.
 
+The existing intent is explicit in `img.avif_metadata_policy=clear`, shared by
+the encoder, candidate publication, existing-AVIF custody and local Gate 1.
+Unsupported preservation intent is rejected rather than represented by an
+unimplemented switch. Gate 1 requires an explicit supported metadata policy;
+container type alone cannot grant permission to clear metadata. Policy version
+4 binds progressive output to new AVIF reuse. Version 3 outputs need fresh
+progressive proof before reuse.
+
+Matching decoded samples cannot establish color equivalence after an embedded
+ICC profile is removed. Fast AVIF under Clear therefore keeps such inputs.
+An older output cannot be reused for import or used as cleanup evidence while
+its source still has a profile. This also applies to embedded sRGB profiles
+until equivalence can be established.
+
 ## Fast IMG Saved-Task Choice And Recovery Boundaries
 
-Without an explicit resume/fresh selection, a saved Fast IMG task requires a
+Saved tasks must first have a valid, matching typed processing contract. Missing
+historical intent or changed effective encoding/permission settings blocks
+reuse before tool preparation, without assigning current settings to old
+evidence. The same comparison repeats under the output lock. Inactive manual E
+and Q values are normalized to the behavior of their selected search modes;
+irrelevant settings do not invalidate the task. This is not a complete source,
+sidecar, delivery or file-task manifest.
+
+Without an explicit resume/fresh selection, a compatible saved Fast IMG task requires a
 choice before recursive inventory, codec probes or source hashing. The native
 host owns that choice; a GUI launch cannot wait for terminal input even if output
 uses a PTY. Continue means revalidate and continue, not trust an old success flag.
 Explicit resume still performs the complete existing source/output/hash and
 delivery reconciliation; fresh selects a separate output rather than overwriting
 the recorded task. Dry-run remains observational.
+
+For a single-file selection, the launcher captures its canonical path and full
+BLAKE3 before the worker can unlink it. Independent delivery verification joins
+that selection to one exact admission and its outcome, checks the published
+output and any recorded Photos UUID, and reports the selected file. Other
+media in the parent directory belong to separate selections. An unrelated
+checkpoint or changed file blocks reuse and cleanup.
 
 Checkpoint updates use a private unpredictable temporary file in the state
 directory, sync its bytes and atomically persist it, then sync the directory.
@@ -210,6 +258,51 @@ filesystem/checkpoint journaling or complete failed-only retry.
 
 ## Inspection Progress And Process Interruption
 
+Photos delivery has two major verification gates. Gate 1 checks the local
+inventory, nonempty sizes, complete BLAKE3 identities, metadata, orientation and
+independent rendering decode. A filtered retry within the same running task can
+reuse successful per-file work only after rehashing the source, output and both
+XMP companions. Failed, interrupted or changed-input results are never reused.
+This bounded memory memo is advisory; it is not persistent tool authority or
+permission to remove a source.
+
+Final Gate 2 bypasses both memory proofs and stored verification receipts. It
+repeats the applicable local checks, reads current Photos original resources,
+and requires all former import/custody and deep-delivery checks together before
+cleanup. Phase-local source/output maps and directory-name indexes remain in use;
+they avoid repeated directory traversal without substituting cached content for
+fresh verification. Pending source deletion still requires the current attempt's
+typed integrity proof and the last content-drift guard at removal. Legacy saved
+Gate 2/deep-scan/Gate 3 stage names remain readable for recovery, but cannot bypass
+this final gate or authorize a new cleanup attempt from an old success flag.
+
+The final phase explicitly disables reusable proof reads and writes process-wide,
+including worker threads, tool-health observations and decoder-version audit
+memoization. Nested verification factories obey that policy; an unbound output
+mapping or inactive final policy cannot become an alternative successful path.
+Current-attempt observations contain full media/XMP hashes and native file
+identity, rather than a reusable success verdict. They are compared during
+checks, after the Photos query and immediately before consuming a deletion
+proof. A changed or newly appeared input blocks the remaining cleanup.
+
+Deleting the last local output requires a separate live Photos custody
+capability. Every unlink re-queries the bound UUID and rereads its current
+original bytes; historical Gate fields or pixel-only equivalence cannot grant
+permission. Referenced Photos resources that point at pending source, sidecar
+or output deletion targets are rejected. Cleanup failures remain errors in the
+persisted result and cannot be reported as CLEAN.
+
+For the recognized managed-original Photos layout, UUID custody lookup uses a
+single read-only database transaction and indexed asset/resource queries. It
+checks unique identity, original-resource availability, cloud state and a safe
+regular-file path inside the selected library, then leaves the existing fresh
+file-hash and custody checks in place. It does not load album association tables
+or assume their numbered names. Recognized older, shared, syndicated or referenced
+layouts explicitly use the existing verifier. Missing core fields, conflicting
+records and unsafe paths fail closed. Permanent schema errors are not retried as
+temporary Photos visibility failures; error summaries retain the primary cause
+without expanding a crash reporter's traceback into the GUI result record.
+
 Modern-source inspection reports actual completed probes against that stage's
 known inventory. Eligible, ineligible and failed probes all count as inspected;
 none is thereby a successful conversion or Photos delivery. Stage completion is
@@ -224,13 +317,19 @@ the signal, certify retained originals or invent missing file counts. Other
 signals, mismatched observations and integrity conflicts keep their serious or
 unconfirmed presentation.
 
+A fully reconciled batch with verified delivery, retained failed originals and
+zero unfinished work can complete with file errors while preserving a nonzero
+exit. Its result notification uses that validated outcome. Unread badges count
+task results, not failed files, and clear through explicit result review. Native
+notifications and Dock badges respect system authorization; the in-app count and
+accessibility description remain available without it. Final outcome and Gate
+changes have concise accessibility announcements without per-file speech or
+focus changes.
+
 ## Search Semantics
 
-Fixed E passes one effort to the encoder. Optional E exploration compares
-verified pure-media payload sizes at one quality in a bounded candidate range;
-equal sizes prefer lower E. Search is the default, subject to the policy ceiling:
-Normal E7 may admit E7 alone. A selected E is not evidence
-that an exhaustive optimum was found, and E exploration is not a speed optimizer.
+Pixel E exploration compares verified pure-media payloads at a common quality.
+It uses the configured effort ceiling and prefers lower E when payloads tie.
 JPEG `adaptive` E comparison independently proves exact reconstruction for every
 bounded candidate. Default `full` comparison covers all eleven E values using
 complete JXL bytes after the same metadata enrichment, with lower E breaking
@@ -238,7 +337,7 @@ ties. E9 establishes the first size reference, followed by E1..E8, E10 and E11;
 this changes execution order, not coverage or the winner's priority. It verifies
 the first candidate and every contender with a better `(complete size, E)` pair, retains only
 the winner and challenger, and reuses the winning physical file. It neither
-changes JPEG quality nor uses pixel D. Fixed is an explicit manual alternative.
+changes JPEG quality nor uses pixel D.
 Full comparison does not use compatibility/repair retries or unproven equivalent
 Effort groups: a failed/unsupported candidate makes the search incomplete and
 preserves the source. Input, associated XMP and encoder executable content must
@@ -303,15 +402,9 @@ individual probes recheck the bound sidecar's content without rescanning the
 source directory. A changed association rejects the whole exploration before
 final metadata processing, including a search that otherwise found no winner.
 
-`mode-default` retains the historical mode trigger and the manual D where that
-route does not explore. Explicit adaptive D search leaves the saved manual D
-inactive without replacing it. The native checkbox distinguishes inherited
-policy from an explicit choice; resetting the tab restores inheritance.
-
-Both explorations enabled means sequential E selection followed by D exploration
-in that domain. It does not mean exhaustive joint search. Low-E assistance for
-high-E distance search is a separate research proposal, not this implementation.
-It must not replace the historical explorer without comparative evidence.
+An explicit maximum D bounds screening, finalist verification and refinement.
+The explorer uses the lowest verified candidate that meets the size policy.
+Effort selection precedes distance exploration in that single effort domain.
 
 All screening, finalist and refinement probes obey the same alternative-encoder
 permission: `tools.policy=single` blocks switching to ImageMagick even when
@@ -321,26 +414,36 @@ authorize otherwise forbidden repairs or weaken the route's fidelity checks.
 
 ## Fast IMG
 
-Fast JXL retains its independent JPEG reconstruction and native-media delivery
-workflow. Its settings expose JPEG E and applicable verified E comparison, not
-the pixel encoder's D. Normal IMG and Fast JXL use the same full-search engine,
-while GUI profiles keep their own selected settings. Same-semantics compatibility
-retries in fixed/adaptive modes remain subject to the configured fallback policy
+Fast JXL uses independent effort searches for reversible JPEG reconstruction
+and for confirmed lossless stills. The latter encodes pixels at D0, compares
+all pixel effort candidates from E1 through E10 by default (or through the explicitly
+configured `img.jxl_effort` ceiling), and prefers a
+verified JXL on a size tie with the source. Normal IMG and Fast JXL share the
+JPEG full-search engine, while GUI profiles keep separate effort ceilings. Same-semantics compatibility
+retries in adaptive comparison remain subject to the configured fallback policy
 and exact reconstruction checks; full mode requires exact independent efforts.
 
-Fast AVIF retains the existing bounded Q search, locator Speed and final Speed
-domains. `img.avif_quality` (10..100, default 100) supplies the one requested
-quality only when search is fixed; automatic search retains but does not use it.
-The existing progressive-output policy requires the fixed quality to be at least
-10; general encoder support for non-progressive Q0 does not relax that policy.
+Pixel encoding excludes E11 at the shared policy boundary. In a historical two-thread synthetic D0 encode on
+Apple Silicon (cjxl 0.14.0, 12e4bf40), E10 and E11 both reproduced all samples
+of a 96×96 graphic in 0.064 s and 1.287 s respectively. For a 512×384 textured
+image E10 finished in 3.331 s. E11 had produced no file at the 90-second limit.
+
+Fast AVIF retains its bounded quality search and its locator and final speed
+domains. The existing progressive-output policy limits the search to Q10–Q100.
 `img.avif_speed` (0..10, default 0) selects the final domain for lossless and
-quality probes. The locator remains Speed6 and its candidate is discarded before
-re-probing in that final domain. Confirmed-lossless input still attempts the
-existing true-lossless route first; existing AVIF is not re-encoded by these
-settings. Final verification uses the actual delivery domain. Its Meme Mode
+quality probes. The locator remains Speed6. A different final Speed requires
+fresh probes. At final Speed6, a repeated coordinate can reuse same-run
+proof of the candidate and its exact input and encoder parameters. Reuse
+preserves the final search's coordinates and keeps delivery verification
+independent. Confirmed-lossless input still attempts the
+existing true-lossless route first. A verified progressive AVIF can be adopted
+with its encoded media intact. A non-progressive AVIF with a proven, compatible
+8-bit RGB layout can be normalized in the selected final speed domain if its
+full decoded samples, color features, cleared metadata, and payload budget
+all pass. Exact normalization starts at Q100. Other non-progressive layouts are retained.
+Final verification uses the actual delivery domain. Its Meme Mode
 metadata cleanup policy is distinct from ordinary JXL archival metadata
-preservation; these settings do not silently unify them. Fixed Q is not lowered
-to manufacture success if its candidate fails verification or the size policy.
+preservation.
 
 ## Photos Query Recovery
 
@@ -426,7 +529,7 @@ acceptance. See the dated changelog for the executed validation scope.
 
 This correction establishes historical algorithm/configuration boundaries and
 native parameter semantics. Full per-file persistent execution plans, a complete
-private policy file/runtime binding, further AVIF metadata-policy configuration,
+private policy file/runtime binding,
 representative performance comparisons and full real-media/Photos acceptance
 remain separate work. Do not delete the temporary strategy requirements merely
 because this document or individual controls exist.
@@ -434,3 +537,25 @@ because this document or individual controls exist.
 Encoder success, a smaller output and matching counts never authorize deletion
 on their own. Source cleanup still requires the owning route's verified delivery
 and durable proof.
+
+### Synthetic JPEG Effort Comparison
+
+On macOS arm64 with cjxl/djxl `0.14.0 9e020710` and one codec thread,
+66 direct encodes and 66 independent reconstructions covered E1–E11 on six
+generated JPEGs (549–114,887 bytes). Every reconstructed JPEG matched its
+input byte for byte. Replaying the resulting sizes with the project's
+`(file size, effort)` tie rule selected E9 on four fixtures and E8 on two.
+The count of candidates that improved the current best was 22 in ascending
+order, 20 in descending order, and 9 in the project's reference-first order.
+These counts compare the same measured candidate files. This experiment
+excludes project metadata enrichment, final delivery checks, and Photos,
+so it does not measure end-to-end speed or justify changing the search order.
+## Standard IMG AVIF Fallback
+
+The standard extreme AVIF fallback can retain one direct, pixel-verified
+candidate of at most 64 MiB in private temporary storage. It reuses the chosen
+quality only when the original source, encoder input, XMP association,
+effective encoder command and candidate bytes still match. A changed or
+unavailable candidate falls back to the normal final encode. A changed input
+or associated sidecar prevents publication from that search. The standard
+metadata-preservation and final pure-payload check still run before publication.

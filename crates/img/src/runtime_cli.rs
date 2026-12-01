@@ -11,6 +11,150 @@ use foundation::infra::runtime_config::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Bind the effective tools once, before any media inventory or output writes.
+pub(super) fn prepare_tool_runtime(
+    required: &[&str],
+    recorded: Option<&(PathBuf, String)>,
+) -> Result<()> {
+    use foundation::common_utils::{ToolRuntimeError, emit_tool_runtime_status};
+    let prepare = || -> Result<()> {
+        let supplied = std::env::var_os(foundation::tool_snapshot::MANIFEST_ENV).map(PathBuf::from);
+        if let (Some(supplied), Some((recorded, _))) = (&supplied, &recorded) {
+            anyhow::ensure!(
+                supplied == recorded,
+                "supplied tool runtime differs from the saved task runtime"
+            );
+        }
+        let manifest = recorded
+            .as_ref()
+            .map(|(path, _)| path)
+            .or(supplied.as_ref());
+        if let Some(manifest) = manifest {
+            anyhow::ensure!(
+                manifest.is_absolute(),
+                "tool runtime manifest must be an absolute path"
+            );
+        }
+        let mut observed = BTreeMap::new();
+        for &name in foundation::runtime_config::IMG_MEDIA_TOOL_NAMES {
+            if let Some(path) = foundation::common_utils::resolve_tool_path(name) {
+                observed.insert(name.to_owned(), path);
+            }
+        }
+        let snapshot = if let Some(manifest) = manifest {
+            let snapshot = foundation::tool_snapshot::load_and_verify(manifest)?;
+            if let Some((_, identity)) = &recorded {
+                anyhow::ensure!(
+                    snapshot.identity == *identity,
+                    "saved task tool runtime identity does not match its manifest"
+                );
+            }
+            for name in required {
+                anyhow::ensure!(
+                    snapshot.tools.contains_key(*name),
+                    "saved tool runtime has no required {name}; refusing PATH reselection"
+                );
+            }
+            for name in snapshot.tools.keys() {
+                if let Some(path) = foundation::common_utils::explicit_tool_override(name) {
+                    snapshot
+                        .verify_selection(name, &path)
+                        .map_err(|error| ToolRuntimeError {
+                            cause_code: "configuration_mismatch",
+                            tool: Some(name.clone()),
+                            message: format!("{error:#}"),
+                        })?;
+                }
+            }
+            Some(snapshot)
+        } else {
+            let selected = required
+                .iter()
+                .map(|name| {
+                    observed
+                        .get(*name)
+                        .cloned()
+                        .map(|path| ((*name).to_owned(), path))
+                        .ok_or_else(|| {
+                            ToolRuntimeError {
+                                cause_code: "tool_unavailable",
+                                tool: Some((*name).to_owned()),
+                                message: format!(
+                                    "required tool {name} is unavailable before media processing"
+                                ),
+                            }
+                            .into()
+                        })
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            #[cfg(target_os = "macos")]
+            {
+                Some(foundation::tool_snapshot::prepare(
+                    &foundation::process_lock::get_mfb_root()?,
+                    &selected,
+                )?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = selected;
+                None
+            }
+        };
+        foundation::common_utils::bind_tool_runtime(snapshot, observed, required)?;
+        emit_tool_runtime_status("ready", None)?;
+        Ok(())
+    };
+    emit_tool_runtime_status("preparing", None)?;
+    if let Err(error) = prepare() {
+        if error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+        }) {
+            return Err(error);
+        }
+        let shared = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ToolRuntimeError>())
+            .cloned()
+            .unwrap_or_else(|| ToolRuntimeError {
+                cause_code: if recorded.is_some() {
+                    "snapshot_invalid"
+                } else {
+                    "prepare_failed"
+                },
+                tool: None,
+                message: format!("{error:#}"),
+            });
+        emit_tool_runtime_status("blocked", Some(&shared))?;
+        return Err(shared.into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_tool_runtime() -> Result<()> {
+    report_tool_runtime_result(foundation::common_utils::verify_tool_runtime())
+}
+
+pub(super) fn check_tool_runtime_after_failure() -> Result<()> {
+    report_tool_runtime_result(foundation::common_utils::verify_tool_runtime_after_failure())
+}
+
+pub(super) fn check_tool_runtime_snapshot() -> Result<()> {
+    report_tool_runtime_result(foundation::common_utils::verify_tool_runtime_snapshot())
+}
+
+fn report_tool_runtime_result(result: Result<()>) -> Result<()> {
+    if let Err(error) = &result
+        && let Some(shared) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<foundation::common_utils::ToolRuntimeError>())
+    {
+        foundation::common_utils::emit_tool_runtime_status("blocked", Some(shared))?;
+    }
+    result
+}
+
 #[derive(Args, Debug, Default)]
 pub(super) struct RuntimeArgs {
     /// Overlay an explicit JSON configuration after user and project preferences.
@@ -34,34 +178,34 @@ pub(super) struct RuntimeArgs {
     /// Standard IMG only: maximum pure-media growth in bytes when tolerance is enabled.
     #[arg(long, global = true)]
     size_tolerance_bytes: Option<u64>,
-    /// Fixed AVIF quality for Fast IMG AVIF; progressive AVIF requires Q10 or higher.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u8).range(10..=100))]
-    avif_quality: Option<u8>,
     /// Final AVIF encoder speed for Fast IMG AVIF, in the backend's 0..10 range.
     #[arg(long, global = true, value_parser = clap::value_parser!(u8).range(0..=10))]
     avif_speed: Option<u8>,
+    /// Fast AVIF private policy: clear removable metadata; archival preservation is not supported by this route.
+    #[arg(long, global = true, value_enum)]
+    avif_metadata_policy: Option<runtime_config::AvifMetadataPolicy>,
     /// Permit supported compatibility retries or repairs; separate from tool permission and batch continuation.
     #[arg(long, global = true, value_enum)]
     fallback_policy: Option<FallbackPolicy>,
     /// Permit alternate encoding/recovery tools, not repairs by itself; required analysis, decoding, metadata and verification tools remain available.
     #[arg(long, global = true, value_enum)]
     tool_policy: Option<ToolPolicy>,
-    /// Effort for fixed/sparse reversible JPEG-to-JXL encoding; full search always compares E1..E11.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u8).range(1..=11))]
+    /// Upper effort (E2..E11) for adaptive JPEG-to-JXL exploration.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u8).range(2..=11))]
     jpeg_effort: Option<u8>,
-    /// JPEG search: full (default) compares E1..E11; adaptive compares selected efforts; fixed uses one.
+    /// JPEG search: full (default) compares E1..E11; adaptive searches within an effort ceiling.
     #[arg(long, global = true, value_enum)]
     jpeg_effort_search: Option<runtime_config::JpegEffortSearch>,
-    /// Override distance for media where the private policy permits lossy encoding.
+    /// Maximum lossy JXL distance where the policy permits it. Zero allows only exact output.
     #[arg(long, global = true, value_parser = runtime_config::parse_jxl_distance)]
     jxl_distance: Option<f32>,
-    /// Fixed effort for direct pixel JXL encoding, or the highest candidate when searching.
+    /// Optional upper effort (E2..E10) for direct JXL exploration. Default: E10.
     #[arg(long, global = true, value_parser = runtime_config::parse_direct_jxl_effort)]
     jxl_effort: Option<u8>,
-    /// Direct JXL effort: adaptive (default) compares verified encodes; fixed uses one effort.
+    /// Compare every direct JXL effort from E1 through the ceiling (default E10).
     #[arg(long, global = true, value_enum)]
     jxl_effort_search: Option<runtime_config::EffortSearch>,
-    /// Quality search: adaptive (default) searches policy-eligible media; fixed disables the search.
+    /// Search for a fitting quality on eligible media.
     #[arg(long, global = true, value_enum)]
     quality_search: Option<runtime_config::QualitySearch>,
     #[command(flatten)]
@@ -70,6 +214,9 @@ pub(super) struct RuntimeArgs {
     performance: runtime_config::PerformanceArgs,
     #[command(flatten)]
     execution: runtime_config::ExecutionArgs,
+    /// Pin and verify external IMG tools for this task (off by default).
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    external_tool_snapshot: Option<bool>,
     #[command(flatten)]
     cache: runtime_config::cache_args::CacheArgs,
     #[command(flatten)]
@@ -98,31 +245,33 @@ impl RuntimeArgs {
     pub(crate) fn validate_fast_strategy(&self, strategy: &str) -> Result<()> {
         anyhow::ensure!(
             self.jxl_distance.is_none(),
-            "Fast IMG does not use JXL pixel distance; JPEG reconstruction is a separate primitive"
+            "Fast IMG JXL uses reversible JPEG reconstruction or lossless pixels at distance zero"
         );
         anyhow::ensure!(
-            self.jxl_effort.is_none() && self.jxl_effort_search.is_none(),
-            "Fast IMG does not directly encode JXL pixels; use JPEG effort for JXL strategy"
+            strategy == "jxl" || (self.jxl_effort.is_none() && self.jxl_effort_search.is_none()),
+            "JXL pixel effort settings require the Fast IMG JXL strategy"
         );
         anyhow::ensure!(
-            strategy != "avif" || (self.jpeg_effort.is_none() && self.jpeg_effort_search.is_none()),
-            "JPEG effort settings do not apply to Fast IMG AVIF"
+            strategy == "jxl" || (self.jpeg_effort.is_none() && self.jpeg_effort_search.is_none()),
+            "JPEG effort settings require the Fast IMG JXL strategy"
         );
         anyhow::ensure!(
-            strategy != "jxl" || self.quality_search.is_none(),
-            "Fast IMG JXL reconstructs exact JPEG bytes and has no quality search"
+            strategy == "avif" || self.quality_search.is_none(),
+            "Lossy quality search settings require the Fast IMG AVIF strategy"
         );
         anyhow::ensure!(
-            strategy != "jxl" || (self.avif_quality.is_none() && self.avif_speed.is_none()),
-            "AVIF quality and speed settings apply only to Fast IMG AVIF"
+            strategy == "avif"
+                || (self.avif_speed.is_none() && self.avif_metadata_policy.is_none()),
+            "AVIF speed and metadata policy settings apply only to Fast IMG AVIF"
         );
         Ok(())
     }
 
     pub(crate) fn validate_avif_settings_scope(&self, fast_avif_or_config: bool) -> Result<()> {
         anyhow::ensure!(
-            fast_avif_or_config || (self.avif_quality.is_none() && self.avif_speed.is_none()),
-            "AVIF quality and speed flags require Fast IMG AVIF or img config"
+            fast_avif_or_config
+                || (self.avif_speed.is_none() && self.avif_metadata_policy.is_none()),
+            "AVIF speed and metadata policy flags require Fast IMG AVIF or img config"
         );
         Ok(())
     }
@@ -257,18 +406,18 @@ impl RuntimeArgs {
             "img.size_tolerance_bytes",
         );
         apply(
-            self.avif_quality,
-            &mut config.img.avif_quality,
-            sources,
-            source_chain,
-            "img.avif_quality",
-        );
-        apply(
             self.avif_speed,
             &mut config.img.avif_speed,
             sources,
             source_chain,
             "img.avif_speed",
+        );
+        apply(
+            self.avif_metadata_policy,
+            &mut config.img.avif_metadata_policy,
+            sources,
+            source_chain,
+            "img.avif_metadata_policy",
         );
         apply(
             self.fallback_policy,
@@ -326,11 +475,24 @@ impl RuntimeArgs {
             source_chain,
             "img.quality_search",
         );
+        apply(
+            self.external_tool_snapshot,
+            &mut config.execution.external_tool_snapshot,
+            sources,
+            source_chain,
+            "execution.external_tool_snapshot",
+        );
         self.photos.apply_to(&mut loaded);
         self.performance.apply_to(&mut loaded);
         self.execution.apply_to(&mut loaded);
         self.cache.apply_to(&mut loaded);
         self.tools.apply_to(&mut loaded)?;
+        anyhow::ensure!(
+            self.jpeg_effort.is_none()
+                || loaded.config.img.jpeg_effort_search
+                    == runtime_config::JpegEffortSearch::Adaptive,
+            "--jpeg-effort requires adaptive JPEG search (--jpeg-effort-search adaptive)"
+        );
         loaded.config.validate()?;
         Ok(loaded)
     }
@@ -361,8 +523,12 @@ mod tests {
         assert_eq!(loaded.config.img.avif_quality, 100);
         assert_eq!(loaded.config.img.avif_speed, 0);
         assert_eq!(
+            loaded.config.img.avif_metadata_policy,
+            runtime_config::AvifMetadataPolicy::Clear
+        );
+        assert_eq!(
             loaded.config.img.jxl_effort_search,
-            runtime_config::EffortSearch::Adaptive
+            runtime_config::EffortSearch::Full
         );
         assert_eq!(
             loaded.config.img.jpeg_effort_search,
@@ -381,7 +547,7 @@ mod tests {
         let config = temp.path().join("image.json");
         std::fs::write(
             &config,
-            br#"{"config_version":1,"img":{"avif_quality":85,"avif_speed":4,"quality_search":"adaptive"}}"#,
+            br#"{"config_version":1,"img":{"avif_quality":85,"avif_speed":4,"avif_metadata_policy":"clear","quality_search":"adaptive"}}"#,
         )?;
         let path = config.to_str().context("test configuration path")?;
         let cli = crate::Cli::try_parse_from([
@@ -392,25 +558,35 @@ mod tests {
             "avif",
             "--config",
             path,
-            "--avif-quality",
-            "10",
             "--avif-speed",
             "10",
+            "--avif-metadata-policy",
+            "clear",
         ])?;
         let loaded = cli.policy.resolve(false)?;
-        assert_eq!(loaded.config.img.avif_quality, 10);
+        assert_eq!(loaded.config.img.avif_quality, 100);
+        assert!(
+            serde_json::to_value(&loaded.config)?["img"]
+                .get("avif_quality")
+                .is_none()
+        );
         assert_eq!(loaded.config.img.avif_speed, 10);
+        assert_eq!(
+            loaded.config.img.avif_metadata_policy,
+            runtime_config::AvifMetadataPolicy::Clear
+        );
         assert_eq!(
             loaded.config.img.quality_search,
             runtime_config::QualitySearch::Adaptive
         );
-        assert_eq!(loaded.sources["img.avif_quality"], "CLI");
+        assert!(!loaded.sources.contains_key("img.avif_quality"));
         assert_eq!(loaded.sources["img.avif_speed"], "CLI");
+        assert_eq!(loaded.sources["img.avif_metadata_policy"], "CLI");
+        assert_eq!(loaded.sources["img.quality_search"], path);
         assert_eq!(
-            loaded.source_chain["img.avif_quality"],
+            loaded.source_chain["img.avif_metadata_policy"],
             ["default", path, "CLI"]
         );
-        assert_eq!(loaded.sources["img.quality_search"], path);
         assert!(cli.policy.validate_fast_strategy("avif").is_ok());
         assert!(cli.policy.validate_avif_settings_scope(true).is_ok());
         Ok(())
@@ -418,8 +594,8 @@ mod tests {
 
     #[test]
     fn fast_avif_flags_are_scoped_before_processing() -> Result<()> {
-        for flag in ["--avif-quality", "--avif-speed"] {
-            let run = crate::Cli::try_parse_from(["img", "run", "/unused", flag, "10"])?;
+        for (flag, value) in [("--avif-speed", "10"), ("--avif-metadata-policy", "clear")] {
+            let run = crate::Cli::try_parse_from(["img", "run", "/unused", flag, value])?;
             assert!(run.policy.validate_avif_settings_scope(false).is_err());
 
             let fast_jxl = crate::Cli::try_parse_from([
@@ -429,18 +605,19 @@ mod tests {
                 "--strategy",
                 "jxl",
                 flag,
-                "10",
+                value,
             ])?;
             assert!(fast_jxl.policy.validate_fast_strategy("jxl").is_err());
 
-            let config = crate::Cli::try_parse_from(["img", "config", "show", flag, "10"])?;
+            let config = crate::Cli::try_parse_from(["img", "config", "show", flag, value])?;
             assert!(config.policy.validate_avif_settings_scope(true).is_ok());
         }
         for (flag, invalid) in [
-            ("--avif-quality", "0"),
-            ("--avif-quality", "9"),
-            ("--avif-quality", "101"),
+            ("--avif-quality", "85"),
             ("--avif-speed", "11"),
+            ("--avif-metadata-policy", "preserve"),
+            ("--avif-metadata-policy", "unknown"),
+            ("--avif-metadata-policy", ""),
         ] {
             assert!(crate::Cli::try_parse_from(["img", "config", "show", flag, invalid]).is_err());
         }
@@ -453,16 +630,19 @@ mod tests {
             "img",
             "fast-img",
             "/unused",
+            "--jxl-effort",
+            "8",
             "--jxl-effort-search",
             "adaptive",
         ])?;
-        assert!(fast.policy.validate_fast_strategy("jxl").is_err());
+        fast.policy.validate_fast_strategy("jxl")?;
+        assert!(fast.policy.validate_fast_strategy("avif").is_err());
         let fast = crate::Cli::try_parse_from([
             "img",
             "fast-img",
             "/unused",
             "--quality-search",
-            "fixed",
+            "adaptive",
         ])?;
         assert!(fast.policy.validate_fast_strategy("jxl").is_err());
         fast.policy.validate_fast_strategy("avif")?;
@@ -507,7 +687,7 @@ mod tests {
         .resolve(false)?;
         assert_eq!(
             loaded.config.img.jxl_effort_search,
-            runtime_config::EffortSearch::Adaptive
+            runtime_config::EffortSearch::Full
         );
         assert_eq!(
             loaded.config.img.quality_search,
@@ -533,6 +713,58 @@ mod tests {
     }
 
     #[test]
+    fn saved_fixed_settings_migrate_and_fixed_cli_values_are_rejected() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("legacy.json");
+        std::fs::write(
+            &path,
+            br#"{"config_version":1,"img":{"avif_quality":85,"quality_search":"fixed","jxl_effort_search":"fixed","jpeg_effort_search":"fixed","jxl_effort":1,"jxl_distance":0.0001}}"#,
+        )?;
+        let path = path.to_str().context("test configuration path")?;
+        let loaded = crate::Cli::try_parse_from(["img", "config", "show", "--config", path])?
+            .policy
+            .resolve(false)?;
+        assert_eq!(
+            loaded.config.img.jpeg_effort_search,
+            runtime_config::JpegEffortSearch::Full
+        );
+        assert_eq!(
+            loaded.config.img.jxl_effort_search,
+            runtime_config::EffortSearch::Full
+        );
+        assert_eq!(
+            loaded.config.img.quality_search,
+            runtime_config::QualitySearch::Adaptive
+        );
+        assert_eq!(loaded.config.img.jxl_effort, Some(2));
+        assert_eq!(loaded.config.img.jxl_distance, Some(0.0));
+        assert_eq!(loaded.sources["img.jxl_distance"], "exploration migration");
+        assert_eq!(loaded.config.img.avif_quality, 100);
+        for (flag, mode) in [
+            ("--jpeg-effort-search", "fixed"),
+            ("--jxl-effort-search", "fixed"),
+            ("--quality-search", "fixed"),
+            ("--quality-search", "mode-default"),
+        ] {
+            assert!(crate::Cli::try_parse_from(["img", "config", "show", flag, mode]).is_err());
+        }
+        let implicit_full = crate::Cli::try_parse_from([
+            "img",
+            "config",
+            "show",
+            "--no-config",
+            "--jpeg-effort",
+            "8",
+        ])?;
+        let Err(error) = implicit_full.policy.resolve(false) else {
+            anyhow::bail!("full search must reject an effort ceiling")
+        };
+        let error = error.to_string();
+        assert!(error.contains("requires adaptive JPEG search"));
+        Ok(())
+    }
+
+    #[test]
     fn full_jpeg_search_is_available_to_both_image_commands() -> Result<()> {
         for command in ["run", "fast-img"] {
             let defaults = crate::Cli::try_parse_from(["img", command, "/unused", "--no-config"])?
@@ -547,8 +779,6 @@ mod tests {
                 command,
                 "/unused",
                 "--no-config",
-                "--jpeg-effort",
-                "1",
                 "--jpeg-effort-search",
                 "full",
             ])?;
@@ -561,16 +791,16 @@ mod tests {
                 loaded.config.img.jpeg_effort_search,
                 runtime_config::JpegEffortSearch::Full
             );
-            assert_eq!(loaded.config.img.jpeg_effort, 1);
+            assert_eq!(loaded.config.img.jpeg_effort, 11);
             assert_eq!(
                 loaded.config.img.jxl_effort_search,
-                runtime_config::EffortSearch::Adaptive
+                runtime_config::EffortSearch::Full
             );
             assert_eq!(loaded.sources["img.jpeg_effort_search"], "CLI");
         }
         assert!(
             crate::Cli::try_parse_from(["img", "run", "/unused", "--jxl-effort-search", "full"])
-                .is_err()
+                .is_ok()
         );
         Ok(())
     }
@@ -593,8 +823,7 @@ mod tests {
                 (Vec::new(), 8, path),
                 (vec!["--jxl-effort", "7"], 7, "CLI"),
                 (vec!["--jxl-effort", "10"], 10, "CLI"),
-                (vec!["--jxl-effort", "1"], 1, "CLI"),
-                (vec!["--jxl-effort", "11"], 11, "CLI"),
+                (vec!["--jxl-effort", "2"], 2, "CLI"),
             ] {
                 let argv = [vec!["img", command, tail, "--config", path], flags].concat();
                 let loaded = crate::Cli::try_parse_from(argv)?.policy.resolve(false)?;
@@ -610,7 +839,7 @@ mod tests {
                 );
             }
         }
-        for effort in ["0", "12", "255", "256", "null"] {
+        for effort in ["0", "1", "11", "12", "255", "256", "null"] {
             assert!(
                 crate::Cli::try_parse_from(["img", "config", "show", "--jxl-effort", effort])
                     .is_err()
@@ -630,7 +859,7 @@ mod tests {
         assert_eq!(loaded.config.img.jxl_effort, Some(8));
         assert_eq!(loaded.sources["img.jxl_distance"], path);
         assert_eq!(loaded.sources["img.jxl_effort"], path);
-        for distance in ["-0.1", "25.1", "NaN", "inf"] {
+        for distance in ["-0.1", "0.0009", "25.1", "NaN", "inf"] {
             assert!(
                 crate::Cli::try_parse_from(["img", "config", "show", "--jxl-distance", distance,])
                     .is_err()
@@ -665,38 +894,36 @@ mod tests {
 
     #[test]
     fn product_flags_do_not_rewrite_typed_parameter_overrides() -> Result<()> {
-        for quality in ["mode-default", "fixed", "adaptive"] {
-            for product_flag in ["--ultimate", "--archive", "--match-quality", "--explore"] {
-                let cli = crate::Cli::try_parse_from([
-                    "img",
-                    "run",
-                    "/unused",
-                    "--no-config",
-                    product_flag,
-                    "--jxl-effort",
-                    "7",
-                    "--jxl-distance",
-                    "0.4",
-                    "--quality-search",
-                    quality,
-                ])?;
-                let loaded = cli.policy.resolve(false)?;
-                assert_eq!(loaded.config.img.jxl_effort, Some(7));
-                assert_eq!(loaded.config.img.jxl_distance, Some(0.4));
-                assert_eq!(loaded.sources["img.jxl_effort"], "CLI");
-                assert_eq!(loaded.sources["img.jxl_distance"], "CLI");
-                assert_eq!(loaded.sources["img.quality_search"], "CLI");
-                assert_eq!(
-                    loaded.source_chain["img.jxl_effort"]
-                        .last()
-                        .map(String::as_str),
-                    Some("CLI")
-                );
-                assert_eq!(
-                    serde_json::to_value(loaded.config.img.quality_search)?,
-                    quality
-                );
-            }
+        for product_flag in ["--ultimate", "--archive", "--match-quality", "--explore"] {
+            let cli = crate::Cli::try_parse_from([
+                "img",
+                "run",
+                "/unused",
+                "--no-config",
+                product_flag,
+                "--jxl-effort",
+                "7",
+                "--jxl-distance",
+                "0.4",
+                "--quality-search",
+                "adaptive",
+            ])?;
+            let loaded = cli.policy.resolve(false)?;
+            assert_eq!(loaded.config.img.jxl_effort, Some(7));
+            assert_eq!(loaded.config.img.jxl_distance, Some(0.4));
+            assert_eq!(loaded.sources["img.jxl_effort"], "CLI");
+            assert_eq!(loaded.sources["img.jxl_distance"], "CLI");
+            assert_eq!(loaded.sources["img.quality_search"], "CLI");
+            assert_eq!(
+                loaded.source_chain["img.jxl_effort"]
+                    .last()
+                    .map(String::as_str),
+                Some("CLI")
+            );
+            assert_eq!(
+                serde_json::to_value(loaded.config.img.quality_search)?,
+                "adaptive"
+            );
         }
         Ok(())
     }
@@ -920,6 +1147,8 @@ mod tests {
             "--quality-heuristic=false",
             "--jpeg-effort",
             "9",
+            "--jpeg-effort-search",
+            "adaptive",
             "--photos-import-root",
             "Archive",
             "--photos-album-name",

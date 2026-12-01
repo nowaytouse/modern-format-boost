@@ -1,0 +1,15 @@
+[package]
+name = "fluxdown-media-jpeg"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+jpegxl-rs = { git = "https://github.com/inflation/jpegxl-rs", rev = "625d8fbba9f3d8d3b1346ff762a195209541f9a7", default-features = false, features = ["vendored"] }
+tempfile = "3"
+thiserror.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[lints]
+workspace = true

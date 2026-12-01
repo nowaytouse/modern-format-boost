@@ -9,6 +9,10 @@
 //! Covered paths: `convert_to_jxl`, `convert_jpeg_to_jxl` (including fallback),
 //! `convert_to_avif`, `convert_to_avif_lossless`, `convert_to_jxl_matched`.
 
+mod fast_lossless_jxl;
+pub use fast_lossless_jxl::{
+    encode_fast_lossless_jxl, fast_lossless_jxl_fits, verify_fast_lossless_jxl_pixels,
+};
 mod jxl_probe_cache;
 mod jxl_probe_identity;
 
@@ -21,13 +25,17 @@ use foundation::avif_quality_search::{
     AVIF_HANDOFF_QUALITY_FLOOR as JXL_AVIF_HANDOFF_QUALITY_FLOOR,
     search_highest_fitting_avif_quality_with,
 };
+use foundation::fast_img_store::{
+    AvifEncoderInvocation, JpegEncoderInvocation, ReconstructedJpegExecution,
+};
 use foundation::ffprobe_json::ColorInfo;
 use foundation::image_analyzer::{ConversionColorContext, ConversionColorRole};
 use foundation::image_jpeg_analysis::is_jpeg_complete;
 use foundation::infra::runtime_config::{self, FallbackPolicy, ToolPolicy};
 use foundation::jxl_effort_policy::JxlEffortPlan;
+use foundation::process_runner::ProcessOutput;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::time::Duration;
@@ -72,9 +80,8 @@ const fn input_size_allows_jxl_distance_exploration(file_size: u64) -> bool {
     file_size >= JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES
 }
 
-fn format_jxl_effort_plan(plan: &[JxlEffortPlan]) -> String {
+fn format_jxl_effort_plan(plan: &[u8]) -> String {
     plan.iter()
-        .map(|item| item.effort())
         .map(|effort| format!("e{effort}"))
         .collect::<Vec<_>>()
         .join(", ")
@@ -167,6 +174,7 @@ fn commit_with_size_check(
     pixel_audit: PixelAudit,
     preserve_codec_embedded_metadata: bool,
 ) -> Result<CommitOutcome> {
+    foundation::common_utils::verify_tool_runtime_snapshot()?;
     let input = source.original;
     let input_size = source.complete_size;
     let input_label = foundation::media_conversion_gate::path_file_name_for_log(input);
@@ -198,6 +206,8 @@ fn commit_with_size_check(
         pixel_audit.already_verified(),
         preserve_codec_embedded_metadata,
         |candidate| {
+            foundation::common_utils::verify_tool_runtime_snapshot()
+                .map_err(std::io::Error::other)?;
             if let Some(expected) = &prepared_jpeg_hash {
                 let actual = foundation::common_utils::calculate_blake3_hash(candidate)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -1045,17 +1055,20 @@ fn resolved_jxl_distance_for_source(
     if !jxl_distance_exploration_allowed(source) {
         return Ok(0.0);
     }
-    let distance = runtime_config::active()
-        .filter(|config| config.img.quality_search != runtime_config::QualitySearch::Adaptive)
-        .and_then(|config| config.img.jxl_distance)
-        .unwrap_or_else(|| {
-            if requested_distance <= 0.0 {
-                0.0
-            } else {
-                foundation::constants::jxl_distance_for_mode(requested_distance, ultimate)
-            }
-        });
+    let distance = if requested_distance <= 0.0 {
+        0.0
+    } else {
+        foundation::constants::jxl_distance_for_mode(requested_distance, ultimate)
+    };
     validate_jxl_distance_for_source(distance, source)
+        .map(|distance| distance.min(jxl_lossy_distance_limit()))
+}
+
+/// Upper bound for lossy JXL only. It cannot widen the source or probe policy.
+pub(crate) fn jxl_lossy_distance_limit() -> f32 {
+    runtime_config::active()
+        .and_then(|config| config.img.jxl_distance)
+        .unwrap_or(25.0)
 }
 
 fn validate_jxl_distance_for_source(distance: f32, source: JxlSourceSemantics) -> Result<f32> {
@@ -1178,6 +1191,7 @@ pub fn convert_to_jxl(
     let exploration_requested = !is_genuine_png
         && input_size_allows_jxl_distance_exploration(input_size)
         && !options.archive()
+        && jxl_lossy_distance_limit() > 0.0
         && foundation::jxl_effort_policy::quality_search_enabled(
             options.ultimate() && options.explore(),
         );
@@ -1208,7 +1222,7 @@ pub fn convert_to_jxl(
             options.archive(),
         )
     };
-    let effort_plan = vec![JxlEffortPlan::Single(actual_eff)];
+    let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
 
     // Report the source color evidence; the encoder below applies a validated
     // named `cjxl` color-space mapping when one is unambiguous.
@@ -1236,17 +1250,13 @@ pub fn convert_to_jxl(
             "{} Orchestrating cjxl (D:{:.2}, E-plan:[{}], T:{}) -> {} to {}",
             foundation::infra::static_logs::messages::LABEL_PHASE_1,
             actual_dist,
-            format_jxl_effort_plan(&effort_plan),
+            format_jxl_effort_plan(&efforts),
             max_threads,
             actual_input.display(),
             temp_output.display()
         ));
     }
 
-    let efforts = foundation::jxl_effort_policy::effort_candidates(
-        foundation::jxl_effort_policy::JxlEffortContext::DirectEncode,
-        actual_eff,
-    );
     let result = foundation::jxl_effort_policy::run_effort_search(
         &actual_input,
         &temp_output,
@@ -1440,9 +1450,8 @@ pub fn convert_to_jxl(
             }
 
             let explored_optimized = explore_result.is_some();
-            let (final_output_size, extra_info) = explore_result.map_or_else(
-                || (output_size, None),
-                |result| {
+            let (final_output_size, extra_info) =
+                explore_result.map_or((output_size, None), |result| {
                     (
                         result.output_size,
                         Some(format!(
@@ -1452,8 +1461,7 @@ pub fn convert_to_jxl(
                             )
                         )),
                     )
-                },
-            );
+                });
 
             let task = if matches!(source_semantics, JxlSourceSemantics::SingleFrameVideo) {
                 finalize_single_frame_video_with_size_check(
@@ -1617,21 +1625,24 @@ fn is_jpeg_reconstruction_cjxl_error(stderr: &str) -> bool {
 }
 
 fn cjxl_exit_summary(status: ExitStatus) -> String {
-    status.code().map_or_else(
-        || "terminated by signal".to_string(),
-        |code| format!("exit code {code}"),
-    )
+    let termination = foundation::media_conversion_gate::process_termination_label_for_context(
+        &status,
+        "cjxl",
+        "JPEG lossless transcode",
+    );
+    format!("{termination}; native status: {status}")
 }
 
 fn cjxl_failure_summary(stage: &str, output: &foundation::process_runner::ProcessOutput) -> String {
-    let stderr_tail = output
-        .stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("<empty stderr>");
+    // The last line is often only "EncodeImageJXL() failed."; preserve the
+    // preceding decoder or reconstruction cause within the existing byte limit.
+    let diagnostic = if output.stderr.trim().is_empty() {
+        "<empty stderr>".to_string()
+    } else {
+        truncate_jpeg_ladder_stderr(&output.stderr)
+    };
     format!(
-        "{stage}: {} | stderr: {stderr_tail}",
+        "{stage}: {} | stderr: {diagnostic}",
         cjxl_exit_summary(output.status)
     )
 }
@@ -1794,12 +1805,16 @@ fn jpeg_full_effort_search_enabled() -> bool {
     })
 }
 
-fn jpeg_search_sidecar_identity(input: &Path) -> anyhow::Result<Option<(PathBuf, String)>> {
-    foundation::metadata::find_xmp_sidecar(input)?
-        .map(|sidecar| {
-            foundation::common_utils::calculate_blake3_hash(&sidecar).map(|hash| (sidecar, hash))
-        })
-        .transpose()
+struct JpegEncodeOutput {
+    process: ProcessOutput,
+    invocation: Option<JpegEncoderInvocation>,
+}
+
+#[derive(Clone, Copy)]
+enum JpegInvocationObservation<'a> {
+    Disabled,
+    CurrentExecutable,
+    SearchExecutable { path: &'a Path, digest: &'a str },
 }
 
 fn run_cjxl_jpeg_encode_with_effort(
@@ -1809,17 +1824,18 @@ fn run_cjxl_jpeg_encode_with_effort(
     max_threads: usize,
     allow_jpeg_reconstruction: Option<u8>,
     effort: u8,
-) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    observation: JpegInvocationObservation<'_>,
+) -> anyhow::Result<JpegEncodeOutput> {
     let run = |selected_effort: u8,
-               allow_expert: bool,
+               _allow_expert: bool,
                apple_compat: bool|
-     -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+     -> anyhow::Result<JpegEncodeOutput> {
+        use anyhow::Context;
         let mut builder = foundation::CjxlBuilder::new();
         builder
             .input(input)
             .output(temp_output)
             .lossless_jpeg(true)
-            .allow_expert_options(allow_expert)
             .effort(selected_effort)
             .threads(max_threads)
             .apple_compat(apple_compat);
@@ -1829,14 +1845,78 @@ fn run_cjxl_jpeg_encode_with_effort(
         }
 
         let mut command = builder.build();
-        foundation::process_runner::ManagedProcess::spawn(&mut command)?.wait_liveness_timeout(
-            cjxl_timeout()?,
-            foundation::process_runner::image_process_hard_timeout(),
-            "cjxl JPEG lossless transcode",
-        )
+        let idle = cjxl_timeout()?;
+        let hard = foundation::process_runner::image_process_hard_timeout();
+        let executable = PathBuf::from(command.get_program());
+        let digest = match observation {
+            JpegInvocationObservation::Disabled => None,
+            JpegInvocationObservation::CurrentExecutable => {
+                anyhow::ensure!(
+                    executable.is_absolute(),
+                    "cannot identify the resolved cjxl executable"
+                );
+                Some(foundation::common_utils::calculate_blake3_hash(
+                    &executable,
+                )?)
+            }
+            JpegInvocationObservation::SearchExecutable { path, digest } => {
+                anyhow::ensure!(
+                    executable == path,
+                    "cjxl resolution changed before JPEG candidate execution"
+                );
+                Some(digest.to_owned())
+            }
+        };
+        let argv = digest
+            .as_ref()
+            .map(|_| {
+                command
+                    .get_args()
+                    .map(|arg| {
+                        arg.to_str()
+                            .map(str::to_owned)
+                            .context("cjxl argument is not UTF-8")
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let process = foundation::process_runner::ManagedProcess::spawn(&mut command)?
+            .wait_liveness_timeout_for_short_task(idle, hard, "cjxl JPEG lossless transcode")?;
+        let invocation = if let (Some(executable_blake3), Some(argv)) = (digest, argv)
+            && process.status.success()
+        {
+            if matches!(observation, JpegInvocationObservation::CurrentExecutable) {
+                anyhow::ensure!(
+                    foundation::common_utils::calculate_blake3_hash(&executable)?
+                        == executable_blake3,
+                    "cjxl executable changed during the recorded JPEG invocation"
+                );
+            }
+            Some(JpegEncoderInvocation {
+                executable: executable
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+                    .context("cjxl executable path is not UTF-8")?,
+                executable_blake3,
+                argv,
+                idle_timeout_seconds: idle.as_secs(),
+                hard_timeout_seconds: hard.as_secs(),
+                exit_code: process
+                    .status
+                    .code()
+                    .context("successful cjxl has no exit code")?,
+            })
+        } else {
+            None
+        };
+        Ok(JpegEncodeOutput {
+            process,
+            invocation,
+        })
     };
 
-    run_cjxl_jpeg_encode_attempts(
+    run_cjxl_jpeg_encode_attempts_observed(
         input,
         temp_output,
         effort,
@@ -1852,79 +1932,289 @@ fn run_cjxl_jpeg_full_effort_search(
     temp_output: &Path,
     options: &ConvertOptions,
     max_threads: usize,
-) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    record_invocation: bool,
+) -> anyhow::Result<(
+    JpegEncodeOutput,
+    foundation::jxl_effort_policy::JpegFullEffortDigests,
+)> {
     use anyhow::Context;
     let tool = foundation::common_utils::resolve_tool_path("cjxl")
         .context("JPEG full effort search requires cjxl")?;
     let tool_hash = foundation::common_utils::calculate_blake3_hash(&tool)?;
-    let sidecar = jpeg_search_sidecar_identity(input)?;
+    let invocation_observation = if record_invocation {
+        JpegInvocationObservation::SearchExecutable {
+            path: &tool,
+            digest: &tool_hash,
+        }
+    } else {
+        JpegInvocationObservation::Disabled
+    };
     log_detail!(&format!(
         "JPEG full effort search: E1..E11, exact requested efforts, complete JXL bytes after delivery metadata; cjxl_blake3={tool_hash}; compatibility retries disabled"
     ));
-    foundation::jxl_effort_policy::run_jpeg_full_effort_search(
-        input,
-        temp_output,
-        |effort, candidate| {
-            anyhow::ensure!(
-                jpeg_search_sidecar_identity(input)? == sidecar,
-                "JPEG full effort search incomplete: XMP sidecar changed"
-            );
-            let observation = run_cjxl_jpeg_encode_with_effort(
-                input,
-                candidate,
-                options,
-                max_threads,
-                None,
-                effort,
-            )?;
-            anyhow::ensure!(
-                observation.status.success(),
-                "JPEG full effort search incomplete at E{effort}: {}",
-                cjxl_failure_summary("full effort candidate", &observation)
-            );
-            foundation::conversion::enrich_reconstructible_jxl_candidate(input, candidate)?;
-            anyhow::ensure!(
-                jpeg_search_sidecar_identity(input)? == sidecar,
-                "JPEG full effort search incomplete: XMP sidecar changed during metadata delivery"
-            );
-            anyhow::ensure!(
-                foundation::common_utils::resolve_tool_path("cjxl").as_ref() == Some(&tool)
-                    && foundation::common_utils::calculate_blake3_hash(&tool)? == tool_hash,
-                "JPEG full effort search incomplete: cjxl executable changed"
-            );
-            Ok(observation)
-        },
-        |observation| observation.status.success(),
-        |candidate| {
-            foundation::fast_img::verify_jxl_roundtrip_integrity(input, candidate)?;
-            Ok(())
-        },
-    )
-    .map(|(observation, _)| observation)
+    let attempt = if record_invocation {
+        match (
+            std::env::var("MFB_RUN_ID"),
+            std::env::var("MFB_INVOCATION_ID"),
+        ) {
+            (Ok(run_id), Ok(invocation_id)) => {
+                Some(foundation::fast_img_store::JpegExecutionAttempt {
+                    run_id: Some(run_id),
+                    invocation_id,
+                })
+            }
+            (Err(std::env::VarError::NotPresent), Ok(invocation_id)) => {
+                Some(foundation::fast_img_store::JpegExecutionAttempt {
+                    run_id: None,
+                    invocation_id,
+                })
+            }
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+            _ => anyhow::bail!("Fast IMG JPEG scratch worker identity is incomplete"),
+        }
+    } else {
+        None
+    };
+    let mut metadata = None;
+    let (winner, _, digests) =
+        foundation::jxl_effort_policy::run_jpeg_full_effort_search_for_worker_observed(
+            input,
+            temp_output,
+            attempt.as_ref(),
+            |effort, candidate, input_blake3| {
+                if metadata.is_none() {
+                    metadata = Some(foundation::conversion::JpegEffortMetadata::prepare(
+                        input,
+                        input_blake3,
+                    )?);
+                }
+                let observation = run_cjxl_jpeg_encode_with_effort(
+                    input,
+                    candidate,
+                    options,
+                    max_threads,
+                    None,
+                    effort,
+                    invocation_observation,
+                )?;
+                anyhow::ensure!(
+                    observation.process.status.success(),
+                    "JPEG full effort search incomplete at E{effort}: {}",
+                    cjxl_failure_summary("full effort candidate", &observation.process)
+                );
+                metadata
+                    .as_ref()
+                    .context("JPEG full effort metadata preparation")?
+                    .enrich(candidate)?;
+                anyhow::ensure!(
+                    foundation::common_utils::resolve_tool_path("cjxl").as_ref() == Some(&tool)
+                        && foundation::common_utils::calculate_blake3_hash(&tool)? == tool_hash,
+                    "JPEG full effort search incomplete: cjxl executable changed"
+                );
+                Ok(observation)
+            },
+            |observation| observation.process.status.success(),
+            |candidate| {
+                foundation::fast_img::verify_jxl_roundtrip_integrity(input, candidate)?;
+                Ok(())
+            },
+        )?;
+    metadata
+        .context("JPEG full effort search has no metadata observation")?
+        .verify_sidecar_unchanged()?;
+    Ok((winner, digests))
 }
 
+/// The result of comparing an existing JPEG-reconstructible JXL to the full effort winner.
+pub enum ExistingJxlCandidate {
+    Keep(String),
+    Replace {
+        candidate: tempfile::TempPath,
+        execution: Option<ReconstructedJpegExecution>,
+    },
+}
+
+fn reconstruct_existing_jxl(input: &Path) -> anyhow::Result<(tempfile::NamedTempFile, String)> {
+    use anyhow::Context;
+    let jpeg = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+        "existing_jxl_reconstruction",
+        Some("mfb-jxl-"),
+        Some(".jpg"),
+    )?;
+    foundation::image::jxl_utils::run_exact_jpeg_reconstruction(
+        input,
+        jpeg.path(),
+        "existing JXL exact JPEG reconstruction",
+    )
+    .map_err(anyhow::Error::msg)?;
+    let hash = foundation::image::jxl_utils::verify_reconstructed_jpeg_bytes(input, jpeg.path())
+        .map_err(anyhow::Error::msg)
+        .context("verify complete reconstruction independently")?;
+    Ok((jpeg, hash))
+}
+
+fn verify_existing_jxl_candidate(input: &Path, jpeg: &Path, output: &Path) -> anyhow::Result<()> {
+    use foundation::image::{
+        format_detect::FormatKind,
+        orientation::{DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff},
+    };
+    foundation::fast_img::verify_final_jxl_delivery_integrity(jpeg, output)?;
+    foundation::image::jxl_utils::verify_reconstructed_jpeg_bytes(output, jpeg)
+        .map_err(anyhow::Error::msg)?;
+    foundation::image::static_payload::verify_jxl_recompression_boxes(input, output)?;
+    foundation::metadata::verify_output_embedded_metadata(
+        input,
+        output,
+        foundation::metadata::MetadataOutputPolicy::Preserve,
+    )?;
+    anyhow::ensure!(
+        matches!(
+            verify_orientation_pixel_diff(input, output, FormatKind::Jxl, DiffTolerance::Exact)?,
+            PixelDiffResult::Match
+        ),
+        "JXL normalization could not prove identical displayed samples"
+    );
+    Ok(())
+}
+
+/// Recheck the complete JPEG and original JXL semantics before publishing a replacement.
+///
+/// # Errors
+/// Rejects invalid reconstruction, metadata changes, or displayed sample differences.
+pub fn verify_existing_jxl_replacement(input: &Path, output: &Path) -> anyhow::Result<()> {
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
+    let filesystem = foundation::metadata::verify_exact_metadata_copy(input, output)?;
+    anyhow::ensure!(
+        filesystem.passed,
+        "JXL filesystem metadata differs: {}",
+        filesystem.mismatches.join("; ")
+    );
+    let (jpeg, _) = reconstruct_existing_jxl(input)?;
+    verify_existing_jxl_candidate(input, jpeg.path(), output)
+}
+
+/// Normalize an existing JXL with the same exact JPEG search used for new JPEG inputs.
+///
+/// # Errors
+/// Retains the source when reconstruction or the full candidate search cannot be proven.
+pub fn prepare_existing_jxl(
+    input: &Path,
+    options: &ConvertOptions,
+    record_invocation: bool,
+) -> anyhow::Result<ExistingJxlCandidate> {
+    use anyhow::Context;
+    use foundation::common_utils::calculate_blake3_hash;
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
+    let source = fs::symlink_metadata(input)?;
+    anyhow::ensure!(
+        source.file_type().is_file(),
+        "existing JXL must be a regular file"
+    );
+    let source_hash = calculate_blake3_hash(input)?;
+    let (jpeg, reconstructed_jpeg_blake3) = reconstruct_existing_jxl(input)?;
+    anyhow::ensure!(
+        is_jpeg_complete(&fs::read(jpeg.path())?),
+        "reconstructed JPEG is incomplete"
+    );
+    foundation::image::orientation::read_exif_orientation(jpeg.path())
+        .context("verify reconstructed JPEG orientation before effort search")?;
+    let output = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+        "existing_jxl_candidate",
+        Some("mfb-jxl-"),
+        Some(".JXL"),
+    )?
+    .into_temp_path();
+    let (winner, digests) = run_cjxl_jpeg_full_effort_search(
+        jpeg.path(),
+        &output,
+        options,
+        jpeg_encode_threads(options),
+        record_invocation,
+    )?;
+    anyhow::ensure!(
+        digests.input_blake3 == reconstructed_jpeg_blake3,
+        "reconstructed JPEG changed before searching JPEG efforts"
+    );
+    verify_existing_jxl_candidate(input, jpeg.path(), &output)?;
+    let candidate_size = fs::metadata(&output)?.len();
+    let keep = candidate_size >= source.len()
+        && foundation::fast_img::verify_final_jxl_delivery_integrity(jpeg.path(), input).is_ok();
+    anyhow::ensure!(
+        calculate_blake3_hash(input)? == source_hash,
+        "existing JXL changed during normalization"
+    );
+    if keep {
+        Ok(ExistingJxlCandidate::Keep(format!(
+            "existing JXL verified; full E1–E11 winner is not smaller ({candidate_size} B)"
+        )))
+    } else {
+        let execution = record_invocation
+            .then(|| {
+                Ok::<_, anyhow::Error>(ReconstructedJpegExecution {
+                    reconstructed_jpeg_blake3,
+                    candidate_blake3: digests.winner_blake3,
+                    encoder: winner
+                        .invocation
+                        .context("Missing actual cjxl winning invocation")?,
+                })
+            })
+            .transpose()?;
+        Ok(ExistingJxlCandidate::Replace {
+            candidate: output,
+            execution,
+        })
+    }
+}
+
+#[cfg(test)]
 fn run_cjxl_jpeg_encode_attempts(
+    input: &Path,
+    temp_output: &Path,
+    effort: u8,
+    allow_expert: bool,
+    apple_compat: bool,
+    allow_same_semantics: bool,
+    mut run: impl FnMut(u8, bool, bool) -> anyhow::Result<ProcessOutput>,
+) -> anyhow::Result<ProcessOutput> {
+    run_cjxl_jpeg_encode_attempts_observed(
+        input,
+        temp_output,
+        effort,
+        allow_expert,
+        apple_compat,
+        allow_same_semantics,
+        |effort, expert, apple| {
+            Ok(JpegEncodeOutput {
+                process: run(effort, expert, apple)?,
+                invocation: None,
+            })
+        },
+    )
+    .map(|output| output.process)
+}
+
+fn run_cjxl_jpeg_encode_attempts_observed(
     input: &Path,
     temp_output: &Path,
     effort: u8,
     mut allow_expert: bool,
     mut apple_compat: bool,
     allow_same_semantics: bool,
-    mut run: impl FnMut(u8, bool, bool) -> anyhow::Result<foundation::process_runner::ProcessOutput>,
-) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    mut run: impl FnMut(u8, bool, bool) -> anyhow::Result<JpegEncodeOutput>,
+) -> anyhow::Result<JpegEncodeOutput> {
     let mut selected_effort = effort;
     loop {
         let output = run(selected_effort, allow_expert, apple_compat)?;
-        if output.status.success() {
+        if output.process.status.success() {
             return Ok(output);
         }
         // Lossless-JPEG e11 itself requires the expert switch in CjxlBuilder,
         // even when the broader expert-options flag is off.
         if allow_same_semantics
-            && (cjxl_rejected_expert_option(selected_effort, &output.stderr)
+            && (cjxl_rejected_expert_option(selected_effort, &output.process.stderr)
                 || (allow_expert
                     && cjxl_rejected_option(
-                        &output.stderr,
+                        &output.process.stderr,
                         foundation::constants::JXL_ARG_ALLOW_EXPERT_OPTIONS,
                     )))
         {
@@ -1946,7 +2236,9 @@ fn run_cjxl_jpeg_encode_attempts(
             allow_expert = false;
             continue;
         }
-        if allow_same_semantics && apple_compat && cjxl_rejected_apple_compat_option(&output.stderr)
+        if allow_same_semantics
+            && apple_compat
+            && cjxl_rejected_apple_compat_option(&output.process.stderr)
         {
             foundation::media_conversion_gate::delivery_remove_file_or_audit(
                 "cjxl_apple_compat_retry",
@@ -2032,6 +2324,32 @@ fn run_cjxl_jpeg_encode_with_plan_mode(
     allow_jpeg_reconstruction: Option<u8>,
     mode: JpegLosslessTranscodePlanMode,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    run_cjxl_jpeg_encode_with_plan_observed(
+        input,
+        temp_output,
+        options,
+        max_threads,
+        allow_jpeg_reconstruction,
+        mode,
+        false,
+    )
+    .map(|output| output.process)
+}
+
+fn run_cjxl_jpeg_encode_with_plan_observed(
+    input: &Path,
+    temp_output: &Path,
+    options: &ConvertOptions,
+    max_threads: usize,
+    allow_jpeg_reconstruction: Option<u8>,
+    mode: JpegLosslessTranscodePlanMode,
+    record_invocation: bool,
+) -> anyhow::Result<JpegEncodeOutput> {
+    foundation::image::orientation::read_exif_orientation(input).map_err(|error| {
+        anyhow::anyhow!(
+            "JPEG source orientation could not be proven; encoding was not started: {error}"
+        )
+    })?;
     let plan = jpeg_lossless_encode_plan(mode, options);
     match plan.as_slice() {
         [JxlEffortPlan::Single(effort)] => {
@@ -2043,7 +2361,14 @@ fn run_cjxl_jpeg_encode_with_plan_mode(
                 )
                 && allow_jpeg_reconstruction != Some(0)
             {
-                return run_cjxl_jpeg_full_effort_search(input, temp_output, options, max_threads);
+                return run_cjxl_jpeg_full_effort_search(
+                    input,
+                    temp_output,
+                    options,
+                    max_threads,
+                    record_invocation,
+                )
+                .map(|(observation, _)| observation);
             }
             let efforts = if matches!(
                 mode,
@@ -2070,9 +2395,14 @@ fn run_cjxl_jpeg_encode_with_plan_mode(
                         max_threads,
                         allow_jpeg_reconstruction,
                         selected,
+                        if record_invocation {
+                            JpegInvocationObservation::CurrentExecutable
+                        } else {
+                            JpegInvocationObservation::Disabled
+                        },
                     )
                 },
-                |observation| observation.status.success(),
+                |observation| observation.process.status.success(),
                 |candidate| {
                     foundation::fast_img::verify_jxl_roundtrip_integrity(input, candidate)?;
                     foundation::image::static_payload::jxl(candidate)
@@ -2681,6 +3011,27 @@ pub fn convert_jpeg_to_jxl(
     options: &ConvertOptions,
     _color_context: Option<&ConversionColorContext>,
 ) -> Result<TaskResult> {
+    convert_jpeg_to_jxl_at(input, options, None)
+}
+
+pub fn convert_jpeg_to_jxl_at(
+    input: &Path,
+    options: &ConvertOptions,
+    reserved_output: Option<&Path>,
+) -> Result<TaskResult> {
+    convert_jpeg_to_jxl_at_observed(input, options, reserved_output, None)
+}
+
+/// Run the same JPEG conversion while capturing its actual successful cjxl invocation.
+///
+/// # Errors
+/// Returns the conversion error, including failure to establish encoder identity.
+pub fn convert_jpeg_to_jxl_at_observed(
+    input: &Path,
+    options: &ConvertOptions,
+    reserved_output: Option<&Path>,
+    invocation: Option<&mut Option<JpegEncoderInvocation>>,
+) -> Result<TaskResult> {
     resolved_jxl_distance_for_source(
         0.0,
         options.ultimate(),
@@ -2691,7 +3042,7 @@ pub fn convert_jpeg_to_jxl(
         return Err(ImgQualityError::ConversionError(e));
     }
 
-    if !options.force() && is_already_processed(input) {
+    if reserved_output.is_none() && !options.force() && is_already_processed(input) {
         return Ok(TaskResult::skipped_duplicate(input)?);
     }
 
@@ -2728,7 +3079,15 @@ pub fn convert_jpeg_to_jxl(
         ));
     }
 
-    let output = get_output_path(input, EXT_JXL, options)?;
+    let output = match reserved_output {
+        Some(path) => {
+            foundation::ensure_parent_dir_exists(path)?;
+            foundation::conversion::validate_output_path(path, options.base_dir.as_deref())
+                .map_err(ImgQualityError::ConversionError)?;
+            path.to_path_buf()
+        }
+        None => get_output_path(input, EXT_JXL, options)?,
+    };
 
     if output.exists() && !options.force() {
         return Ok(TaskResult::skipped_exists(input, &output)?);
@@ -2744,13 +3103,14 @@ pub fn convert_jpeg_to_jxl(
         JpegLosslessTranscodePlanMode::Policy
     };
 
-    let result = run_cjxl_jpeg_encode_with_plan_mode(
+    let result = run_cjxl_jpeg_encode_with_plan_observed(
         input,
         &temp_output,
         options,
         max_threads,
         None,
         encode_plan_mode,
+        invocation.is_some(),
     );
 
     let output_cmd = match result {
@@ -2790,8 +3150,8 @@ pub fn convert_jpeg_to_jxl(
         }
     };
 
-    if output_cmd.status.success() {
-        return commit_jpeg_to_jxl_success(
+    if output_cmd.process.status.success() {
+        let result = commit_jpeg_to_jxl_success(
             input,
             &temp_output,
             &output,
@@ -2799,9 +3159,17 @@ pub fn convert_jpeg_to_jxl(
             options,
             "JPEG lossless",
             JpegTranscodeProof::BitstreamReconstruction,
-        );
+        )?;
+        if result.success
+            && !result.skipped
+            && let Some(invocation) = invocation
+        {
+            *invocation = output_cmd.invocation;
+        }
+        return Ok(result);
     }
 
+    let output_cmd = output_cmd.process;
     let stderr = output_cmd.stderr.clone();
     let primary_failure = cjxl_failure_summary("primary JPEG lossless", &output_cmd);
     cleanup_temp_output(&temp_output, input);
@@ -3059,13 +3427,15 @@ pub struct AvifencMetadataRetryState {
 }
 
 impl AvifencMetadataRetryState {
-    /// Disable all source metadata for clean Meme Mode AVIF delivery.
+    /// Apply the resolved private Fast AVIF metadata policy to every encoder probe.
     #[must_use]
-    pub const fn strip_all() -> Self {
-        Self {
-            ignore_exif: true,
-            ignore_xmp: true,
-            ignore_icc: true,
+    pub const fn for_policy(policy: runtime_config::AvifMetadataPolicy) -> Self {
+        match policy {
+            runtime_config::AvifMetadataPolicy::Clear => Self {
+                ignore_exif: true,
+                ignore_xmp: true,
+                ignore_icc: true,
+            },
         }
     }
     const fn policy(self) -> AvifencMetadataPolicy {
@@ -3101,7 +3471,7 @@ fn detect_avif_input_color_model(input: &Path) -> AvifencInputColorModel {
     }
 }
 
-fn build_avifenc_command(
+fn avifenc_builder(
     input: &Path,
     output: &Path,
     quality: Option<u8>,
@@ -3109,7 +3479,7 @@ fn build_avifenc_command(
     metadata_policy: AvifencMetadataPolicy,
     speed: Option<u8>,
     progressive: bool,
-) -> std::process::Command {
+) -> foundation::AvifencBuilder {
     let mut builder = foundation::AvifencBuilder::new();
     let effective_speed = speed.unwrap_or(AVIFENC_PRODUCTION_SPEED);
     builder.speed(effective_speed).jobs("all");
@@ -3139,19 +3509,97 @@ fn build_avifenc_command(
     }
 
     builder.input(input).output(output);
-    builder.build()
+    builder
+}
+
+fn build_avifenc_command(
+    input: &Path,
+    output: &Path,
+    quality: Option<u8>,
+    lossless: bool,
+    metadata_policy: AvifencMetadataPolicy,
+    speed: Option<u8>,
+    progressive: bool,
+) -> std::process::Command {
+    avifenc_builder(
+        input,
+        output,
+        quality,
+        lossless,
+        metadata_policy,
+        speed,
+        progressive,
+    )
+    .build()
 }
 
 fn run_avifenc_command(
-    command: &mut std::process::Command,
+    command: &mut Command,
     timeout: Duration,
     operation: &str,
-) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
-    foundation::process_runner::ManagedProcess::spawn_captured(command)?.wait_liveness_timeout(
-        timeout,
-        foundation::process_runner::image_process_hard_timeout(),
-        operation,
-    )
+    invocation: Option<&mut Option<AvifEncoderInvocation>>,
+) -> anyhow::Result<ProcessOutput> {
+    use anyhow::Context;
+
+    let hard_timeout = foundation::process_runner::image_process_hard_timeout();
+    let evidence = invocation
+        .map(|invocation| {
+            *invocation = None;
+            let executable = command
+                .get_program()
+                .to_str()
+                .context("avifenc executable path is not UTF-8")?;
+            anyhow::ensure!(
+                Path::new(executable).is_absolute(),
+                "cannot identify the resolved avifenc executable"
+            );
+            let executable_blake3 =
+                foundation::common_utils::calculate_blake3_hash(Path::new(executable))?;
+            let argv = command
+                .get_args()
+                .map(|arg| {
+                    arg.to_str()
+                        .map(str::to_owned)
+                        .context("avifenc argument is not UTF-8")
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((invocation, executable.to_owned(), executable_blake3, argv))
+        })
+        .transpose()?;
+    let output = foundation::process_runner::ManagedProcess::spawn_captured(command)?
+        .wait_liveness_timeout(timeout, hard_timeout, operation)?;
+    if let Some((invocation, executable, executable_blake3, argv)) = evidence
+        && output.status.success()
+    {
+        anyhow::ensure!(
+            foundation::common_utils::calculate_blake3_hash(Path::new(&executable))?
+                == executable_blake3,
+            "avifenc executable changed during the recorded invocation"
+        );
+        *invocation = Some(AvifEncoderInvocation {
+            executable,
+            executable_blake3,
+            argv,
+            idle_timeout_seconds: timeout.as_secs(),
+            hard_timeout_seconds: hard_timeout.as_secs(),
+            exit_code: output
+                .status
+                .code()
+                .context("successful avifenc has no exit code")?,
+        });
+    }
+    Ok(output)
+}
+
+/// Record the actual successful invocation used to create an AVIF candidate.
+pub fn run_avifenc_command_observed(
+    command: &mut Command,
+    timeout: Duration,
+    operation: &str,
+) -> anyhow::Result<(ProcessOutput, Option<AvifEncoderInvocation>)> {
+    let mut invocation = None;
+    let output = run_avifenc_command(command, timeout, operation, Some(&mut invocation))?;
+    Ok((output, invocation))
 }
 
 fn try_normalize_icc_to_srgb_png(
@@ -3268,6 +3716,8 @@ fn run_avifenc_with_malformed_xmp_retry(
     operation: &str,
     metadata_retry: &mut AvifencMetadataRetryState,
     progressive: bool,
+    mut invocation: Option<&mut Option<AvifEncoderInvocation>>,
+    reuse: Option<(&jxl_probe_identity::JxlProbeIdentity, &mut Option<String>)>,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
     let mut command = build_avifenc_command(
         input,
@@ -3278,8 +3728,15 @@ fn run_avifenc_with_malformed_xmp_retry(
         speed,
         progressive,
     );
-    let output = run_avifenc_command(&mut command, timeout, operation)?;
+    let reuse = reuse.and_then(|(identity, decision)| {
+        let key = identity.prepare_and_key(&mut command, temp_output).ok()?;
+        Some((decision, key))
+    });
+    let output = run_avifenc_command(&mut command, timeout, operation, invocation.as_deref_mut())?;
     if output.status.success() {
+        if let Some((slot, key)) = reuse {
+            *slot = Some(key);
+        }
         return Ok(output);
     }
 
@@ -3312,7 +3769,12 @@ fn run_avifenc_with_malformed_xmp_retry(
                     speed,
                     progressive,
                 );
-                match run_avifenc_command(&mut srgb_retry, timeout, operation) {
+                match run_avifenc_command(
+                    &mut srgb_retry,
+                    timeout,
+                    operation,
+                    invocation.as_deref_mut(),
+                ) {
                     Ok(srgb_out) if srgb_out.status.success() => {
                         log_detail!(&format!(
                             "Successfully encoded sRGB-normalized image to AVIF for {} (color profile & visual gamma preserved in sRGB space)",
@@ -3373,7 +3835,7 @@ fn run_avifenc_with_malformed_xmp_retry(
         speed,
         progressive,
     );
-    run_avifenc_command(&mut retry, timeout, operation)
+    run_avifenc_command(&mut retry, timeout, operation, invocation)
 }
 
 /// Convert an image to AVIF format with specified quality.
@@ -3492,6 +3954,8 @@ pub fn convert_to_avif_from_encoder_input_with_speed_and_state(
         "official avifenc encode",
         metadata_retry,
         options.avif_progressive(),
+        None,
+        None,
     );
 
     match result {
@@ -3621,6 +4085,123 @@ pub fn convert_to_avif_probe_from_encoder_input_with_speed_and_state(
     metadata_retry: &mut AvifencMetadataRetryState,
     options: &ConvertOptions,
 ) -> Result<(PathBuf, u64)> {
+    avif_quality_probe(
+        source,
+        encoder_input,
+        quality,
+        speed,
+        metadata_retry,
+        options,
+        false,
+        None,
+        None,
+    )
+}
+
+struct AvifProbeReuse<'a> {
+    identity: &'a jxl_probe_identity::JxlProbeIdentity,
+    output: &'a Path,
+    decision: &'a mut Option<(String, String)>,
+    require_bound_inputs: bool,
+}
+
+/// Private candidate custody shared by the Speed 6 locator and final probe.
+pub struct AvifProbeReuseContext {
+    identity: jxl_probe_identity::JxlProbeIdentity,
+    scratch: tempfile::TempDir,
+}
+
+/// A verified direct encode, eligible for same-context reuse once.
+#[derive(Debug)]
+pub struct AvifProbeReuseProof {
+    key: String,
+    hash: String,
+}
+
+impl AvifProbeReuseContext {
+    /// Keep successful search output alive through publication.
+    #[must_use]
+    pub fn into_scratch(self) -> tempfile::TempDir {
+        self.scratch
+    }
+
+    pub fn new(
+        source: &Path,
+        encoder_input: &Path,
+        metadata_retry: &AvifencMetadataRetryState,
+        options: &ConvertOptions,
+    ) -> std::io::Result<Self> {
+        if !metadata_retry.ignore_xmp {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Fast AVIF probe reuse requires the Clear metadata policy",
+            ));
+        }
+        let scratch = foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
+            "Fast AVIF locator reuse",
+            "mfb-avif-locator-",
+        )?;
+        let command = build_avifenc_command(
+            encoder_input,
+            &scratch.path().join("selected.avif"),
+            None,
+            false,
+            metadata_retry.policy(),
+            None,
+            options.avif_progressive(),
+        );
+        let identity = jxl_probe_identity::JxlProbeIdentity::new_without_external_xmp(
+            source,
+            encoder_input,
+            &command,
+        )?;
+        Ok(Self { identity, scratch })
+    }
+
+    /// Revalidation may reuse the exact temporary candidate only while this
+    /// per-source context is live. The caller must still verify final delivery.
+    #[must_use]
+    pub fn matches(
+        &self,
+        proof: &AvifProbeReuseProof,
+        candidate: &Path,
+        encoder_input: &Path,
+        quality: u8,
+        speed: u8,
+        metadata_retry: &AvifencMetadataRetryState,
+        options: &ConvertOptions,
+    ) -> bool {
+        if !metadata_retry.ignore_xmp {
+            return false;
+        }
+        let mut command = build_avifenc_command(
+            encoder_input,
+            candidate,
+            Some(quality),
+            false,
+            metadata_retry.policy(),
+            Some(speed),
+            options.avif_progressive(),
+        );
+        self.identity
+            .prepare_and_key(&mut command, candidate)
+            .is_ok_and(|key| key == proof.key)
+            && jxl_probe_cache::fingerprint(candidate)
+                .is_ok_and(|observed| observed.is_some_and(|(_, hash)| hash == proof.hash))
+    }
+}
+
+fn avif_quality_probe(
+    source: &Path,
+    encoder_input: &Path,
+    quality: u8,
+    speed: Option<u8>,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+    retry_unprofiled_jfif: bool,
+    mut invocation: Option<&mut Option<AvifEncoderInvocation>>,
+    mut reuse: Option<AvifProbeReuse<'_>>,
+) -> Result<(PathBuf, u64)> {
     let input = source;
     // Validate input file
     if let Err(e) = foundation::conversion::validate_input_file(input) {
@@ -3632,16 +4213,26 @@ pub fn convert_to_avif_probe_from_encoder_input_with_speed_and_state(
         return Err(ImgQualityError::ConversionError(e));
     }
 
-    let output = get_output_path(input, EXT_AVIF, options)?;
-    let temp_output =
-        foundation::path_safety::isolated_temp_path_for_search(&output).map_err(|e| {
-            ImgQualityError::ConversionError(format!(
-                "isolated_temp_path_for_search failed for {}: {}",
-                input.display(),
-                e
-            ))
-        })?;
+    let temp_output = match &reuse {
+        Some(reuse) => reuse.output.to_path_buf(),
+        None => {
+            foundation::path_safety::isolated_temp_path_for_search(&input.with_extension(EXT_AVIF))
+                .map_err(|error| {
+                    ImgQualityError::ConversionError(format!(
+                        "isolated_temp_path_for_search failed for {}: {error}",
+                        input.display(),
+                    ))
+                })?
+        }
+    };
+    if let Some(reuse) = &reuse
+        && reuse.require_bound_inputs
+    {
+        reuse.identity.validate_inputs()?;
+        reuse.identity.validate_sidecar_association()?;
+    }
 
+    let mut direct_key = None;
     let result = run_avifenc_with_malformed_xmp_retry(
         encoder_input,
         &temp_output,
@@ -3652,6 +4243,10 @@ pub fn convert_to_avif_probe_from_encoder_input_with_speed_and_state(
         "official avifenc quality probe",
         metadata_retry,
         options.avif_progressive(),
+        invocation.as_deref_mut(),
+        reuse
+            .as_ref()
+            .map(|reuse| (reuse.identity, &mut direct_key)),
     );
 
     match result {
@@ -3669,19 +4264,61 @@ pub fn convert_to_avif_probe_from_encoder_input_with_speed_and_state(
                     "AVIF health check failed at q={quality}: {e}"
                 )));
             }
-            if let Err(e) = foundation::quality_verifier_enhanced::verify_avif_pixel_equivalence(
+            let proof = foundation::fast_img::verify_pixel_equivalence_integrity(
                 encoder_input,
                 &temp_output,
-            ) {
-                cleanup_temp_output(&temp_output, input);
-                log_detail!(&format!(
-                    "convert_to_avif_probe: AVIF pixel equivalence failed for {} at q={quality}: {}",
-                    input.display(),
-                    e
-                ));
-                return Err(ImgQualityError::ConversionError(format!(
-                    "AVIF pixel equivalence failed at q={quality}: {e}"
-                )));
+                foundation::format_detect::FormatKind::Avif,
+            );
+            let proof = match proof {
+                Ok(proof) => proof,
+                Err(error) => {
+                    let e = format!("AVIF pixel verification failed: {error}");
+                    cleanup_temp_output(&temp_output, input);
+                    if retry_unprofiled_jfif
+                        && quality == 100
+                        && options.avif_progressive()
+                        && source == encoder_input
+                        && e.starts_with(
+                            "AVIF pixel verification failed: Analysis error: pixel-equivalence: proof failed for ",
+                        )
+                        && let Some(candidate) = retry_avif_with_jfif_rgb_matrix(
+                            input,
+                            &temp_output,
+                            speed,
+                            metadata_retry.policy(),
+                            invocation,
+                        )
+                    {
+                        return Ok(candidate);
+                    }
+                    log_detail!(&format!(
+                        "convert_to_avif_probe: AVIF pixel equivalence failed for {} at q={quality}: {}",
+                        input.display(),
+                        e
+                    ));
+                    return Err(ImgQualityError::ConversionError(format!(
+                        "AVIF pixel equivalence failed at q={quality}: {e}"
+                    )));
+                }
+            };
+            if let Some(reuse) = reuse.as_mut()
+                && let Some(key) = direct_key
+                && let foundation::fast_img::IntegrityResult::JxlPixelEquivalent {
+                    output_hash, ..
+                } = proof
+            {
+                let command = build_avifenc_command(
+                    encoder_input,
+                    &temp_output,
+                    Some(quality),
+                    false,
+                    metadata_retry.policy(),
+                    speed,
+                    options.avif_progressive(),
+                );
+                if reuse.identity.validate_association(&command).is_ok() {
+                    *reuse.decision = Some((key, output_hash));
+                }
             }
             Ok((temp_output, output_size))
         }
@@ -3711,6 +4348,79 @@ pub fn convert_to_avif_probe_from_encoder_input_with_speed_and_state(
     }
 }
 
+fn retry_avif_with_jfif_rgb_matrix(
+    source: &Path,
+    temp_output: &Path,
+    speed: Option<u8>,
+    metadata_policy: AvifencMetadataPolicy,
+    invocation: Option<&mut Option<AvifEncoderInvocation>>,
+) -> Option<(PathBuf, u64)> {
+    // The whole JPEG is needed to rule out late APP segments. Limit this optional
+    // retry's extra allocation while parallel sources may be probing AVIF.
+    const MAX_JFIF_RETRY_BYTES: u64 = 16 * foundation::constants::MB;
+    let mut jpeg = Vec::new();
+    fs::File::open(source)
+        .ok()?
+        .take(MAX_JFIF_RETRY_BYTES + 1)
+        .read_to_end(&mut jpeg)
+        .ok()?;
+    if u64::try_from(jpeg.len()).ok()? > MAX_JFIF_RETRY_BYTES
+        || !foundation::image_jpeg_analysis::is_unprofiled_color_jfif(&jpeg)
+    {
+        return None;
+    }
+    let result = (|| -> anyhow::Result<u64> {
+        let mut validated_jpeg =
+            foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+                "avif_jfif_rgb_retry",
+                None,
+                Some(".jpg"),
+            )?;
+        validated_jpeg.write_all(&jpeg)?;
+        drop(jpeg);
+        // Keep the standard JPEG route's primaries, transfer and full range.
+        // The identity matrix avoids an additional RGB/YCbCr conversion.
+        let mut command = avifenc_builder(
+            validated_jpeg.path(),
+            temp_output,
+            Some(100),
+            false,
+            metadata_policy,
+            speed,
+            true,
+        )
+        .cicp("1/13/0")
+        .build();
+        let output = run_avifenc_command(
+            &mut command,
+            avifenc_probe_timeout()?,
+            "official avifenc JFIF RGB matrix retry",
+            invocation,
+        )?;
+        anyhow::ensure!(output.status.success(), "{}", output.stderr.trim());
+        foundation::quality_verifier_enhanced::verify_avif_health(temp_output)
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !foundation::fast_img::existing_avif_meme_needs_progressive(temp_output)?,
+            "AVIF RGB matrix retry did not produce progressive output"
+        );
+        foundation::quality_verifier_enhanced::verify_avif_pixel_equivalence(
+            validated_jpeg.path(),
+            temp_output,
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(fs::metadata(temp_output)?.len())
+    })();
+    match result {
+        Ok(output_size) => Some((temp_output.to_path_buf(), output_size)),
+        Err(error) => {
+            cleanup_temp_output(temp_output, source);
+            tracing::debug!(source = %source.display(), %error, "JFIF RGB matrix retry rejected");
+            None
+        }
+    }
+}
+
 /// Probe and fingerprint an AVIF candidate whose pixel proof must survive a
 /// later selection phase before commit.
 pub fn convert_to_avif_verified_probe_from_encoder_input_with_speed_and_state(
@@ -3721,13 +4431,134 @@ pub fn convert_to_avif_verified_probe_from_encoder_input_with_speed_and_state(
     metadata_retry: &mut AvifencMetadataRetryState,
     options: &ConvertOptions,
 ) -> Result<(PathBuf, u64, String)> {
-    let (temp_output, output_size) = convert_to_avif_probe_from_encoder_input_with_speed_and_state(
+    verified_avif_quality_probe(
         source,
         encoder_input,
         quality,
         speed,
         metadata_retry,
         options,
+        None,
+    )
+}
+
+/// Return the invocation of the verified candidate, including any successful retry.
+pub fn convert_to_avif_verified_probe_from_encoder_input_with_speed_and_state_observed(
+    source: &Path,
+    encoder_input: &Path,
+    quality: u8,
+    speed: Option<u8>,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+) -> Result<(PathBuf, u64, String, AvifEncoderInvocation)> {
+    let mut invocation = None;
+    let candidate = verified_avif_quality_probe(
+        source,
+        encoder_input,
+        quality,
+        speed,
+        metadata_retry,
+        options,
+        Some(&mut invocation),
+    )?;
+    with_avif_invocation(source, candidate, invocation)
+}
+
+/// Record same-search reuse evidence for the direct attempt only.
+pub fn probe_fast_avif_with_reuse(
+    source: &Path,
+    encoder_input: &Path,
+    quality: u8,
+    speed: u8,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+    context: &AvifProbeReuseContext,
+) -> Result<(
+    PathBuf,
+    u64,
+    String,
+    AvifEncoderInvocation,
+    Option<AvifProbeReuseProof>,
+)> {
+    let mut invocation = None;
+    let mut decision = None;
+    let path = foundation::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
+        "Fast IMG AVIF effort probe",
+        context.scratch.path(),
+        "probe-",
+        ".avif",
+    )?
+    .into_temp_path();
+    let (temp_output, output_size) = avif_quality_probe(
+        source,
+        encoder_input,
+        quality,
+        Some(speed),
+        metadata_retry,
+        options,
+        true,
+        Some(&mut invocation),
+        Some(AvifProbeReuse {
+            identity: &context.identity,
+            output: &path,
+            decision: &mut decision,
+            require_bound_inputs: false,
+        }),
+    )?;
+    let (hash, proof) = if let Some((key, hash)) = decision {
+        (hash.clone(), Some(AvifProbeReuseProof { key, hash }))
+    } else {
+        match foundation::common_utils::calculate_blake3_hash(&temp_output) {
+            Ok(hash) => (hash, None),
+            Err(error) => {
+                cleanup_temp_output(&temp_output, source);
+                return Err(ImgQualityError::ConversionError(format!(
+                    "AVIF verified candidate fingerprint failed at q={quality}: {error}"
+                )));
+            }
+        }
+    };
+    let (candidate, size, hash, invocation) =
+        with_avif_invocation(source, (temp_output, output_size, hash), invocation)?;
+    // The search owns cleanup after a verified candidate becomes selectable.
+    path.keep().map_err(|error| error.error)?;
+    Ok((candidate, size, hash, invocation, proof))
+}
+
+fn with_avif_invocation(
+    source: &Path,
+    (candidate, size, blake3): (PathBuf, u64, String),
+    invocation: Option<AvifEncoderInvocation>,
+) -> Result<(PathBuf, u64, String, AvifEncoderInvocation)> {
+    if let Some(invocation) = invocation {
+        Ok((candidate, size, blake3, invocation))
+    } else {
+        cleanup_temp_output(&candidate, source);
+        Err(ImgQualityError::ConversionError(
+            "verified AVIF candidate is missing its encoder observation".to_owned(),
+        ))
+    }
+}
+
+fn verified_avif_quality_probe(
+    source: &Path,
+    encoder_input: &Path,
+    quality: u8,
+    speed: Option<u8>,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+    invocation: Option<&mut Option<AvifEncoderInvocation>>,
+) -> Result<(PathBuf, u64, String)> {
+    let (temp_output, output_size) = avif_quality_probe(
+        source,
+        encoder_input,
+        quality,
+        speed,
+        metadata_retry,
+        options,
+        true,
+        invocation,
+        None,
     )?;
     let content_blake3 = match foundation::common_utils::calculate_blake3_hash(&temp_output) {
         Ok(hash) => hash,
@@ -3750,17 +4581,48 @@ pub fn convert_to_avif_verified_lossless_probe_from_encoder_input_with_speed_and
     metadata_retry: &mut AvifencMetadataRetryState,
     options: &ConvertOptions,
 ) -> Result<(PathBuf, u64, String)> {
+    verified_avif_lossless_probe(source, encoder_input, speed, metadata_retry, options, None)
+}
+
+/// Return the invocation of the lossless candidate after pixel and custody checks.
+pub fn convert_to_avif_verified_lossless_probe_from_encoder_input_with_speed_and_state_observed(
+    source: &Path,
+    encoder_input: &Path,
+    speed: u8,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+) -> Result<(PathBuf, u64, String, AvifEncoderInvocation)> {
+    let mut invocation = None;
+    let candidate = verified_avif_lossless_probe(
+        source,
+        encoder_input,
+        speed,
+        metadata_retry,
+        options,
+        Some(&mut invocation),
+    )?;
+    with_avif_invocation(source, candidate, invocation)
+}
+
+fn verified_avif_lossless_probe(
+    source: &Path,
+    encoder_input: &Path,
+    speed: u8,
+    metadata_retry: &mut AvifencMetadataRetryState,
+    options: &ConvertOptions,
+    invocation: Option<&mut Option<AvifEncoderInvocation>>,
+) -> Result<(PathBuf, u64, String)> {
     if let Err(error) = foundation::conversion::validate_input_file(source) {
         return Err(ImgQualityError::ConversionError(error));
     }
-    let output = get_output_path(source, EXT_AVIF, options)?;
     let temp_output =
-        foundation::path_safety::isolated_temp_path_for_search(&output).map_err(|error| {
-            ImgQualityError::ConversionError(format!(
-                "lossless AVIF probe temp path failed for {}: {error}",
-                source.display()
-            ))
-        })?;
+        foundation::path_safety::isolated_temp_path_for_search(&source.with_extension(EXT_AVIF))
+            .map_err(|error| {
+                ImgQualityError::ConversionError(format!(
+                    "lossless AVIF probe temp path failed for {}: {error}",
+                    source.display()
+                ))
+            })?;
     let result = run_avifenc_with_malformed_xmp_retry(
         encoder_input,
         &temp_output,
@@ -3771,6 +4633,8 @@ pub fn convert_to_avif_verified_lossless_probe_from_encoder_input_with_speed_and
         "official avifenc lossless Meme probe",
         metadata_retry,
         options.avif_progressive(),
+        invocation,
+        None,
     );
     match result {
         Ok(output) if output.status.success() => {
@@ -3853,9 +4717,36 @@ pub fn finalize_meme_avif_probe(
     temp_output: &Path,
     expected_content_blake3: &str,
     options: &ConvertOptions,
+    metadata_policy: runtime_config::AvifMetadataPolicy,
+) -> Result<TaskResult> {
+    finalize_meme_avif_probe_at(
+        source,
+        temp_output,
+        expected_content_blake3,
+        options,
+        metadata_policy,
+        None,
+    )
+}
+
+pub fn finalize_meme_avif_probe_at(
+    source: &Path,
+    temp_output: &Path,
+    expected_content_blake3: &str,
+    options: &ConvertOptions,
+    metadata_policy: runtime_config::AvifMetadataPolicy,
+    reserved_output: Option<&Path>,
 ) -> Result<TaskResult> {
     let input_size = fs::metadata(source)?.len();
-    let output = get_output_path(source, EXT_AVIF, options)?;
+    let output = match reserved_output {
+        Some(path) => {
+            foundation::ensure_parent_dir_exists(path)?;
+            foundation::conversion::validate_output_path(path, options.base_dir.as_deref())
+                .map_err(ImgQualityError::ConversionError)?;
+            path.to_path_buf()
+        }
+        None => get_output_path(source, EXT_AVIF, options)?,
+    };
 
     if let Err(error) =
         verify_avif_probe_custody(temp_output, expected_content_blake3, "before commit")
@@ -3878,7 +4769,7 @@ pub fn finalize_meme_avif_probe(
             foundation::metadata::verify_output_embedded_metadata(
                 source,
                 candidate,
-                foundation::metadata::MetadataOutputPolicy::Clear,
+                metadata_policy.output_policy(),
             )
             .map_err(|error| {
                 std::io::Error::other(format!(
@@ -3947,6 +4838,36 @@ fn try_jxl_to_avif_extreme_handoff(
         "Extreme handoff: JXL could not beat the source; finding the exact AVIF quality boundary",
     );
 
+    let jxl_guard = foundation::conversion::TempOutputGuard::new(jxl_temp_output.to_path_buf());
+    let mut metadata_retry = AvifencMetadataRetryState::default();
+    let reuse_context = (|| -> std::io::Result<_> {
+        let scratch = foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
+            "AVIF handoff candidate reuse",
+            "mfb-avif-handoff-",
+        )?;
+        let identity = jxl_probe_identity::JxlProbeIdentity::new(
+            input,
+            encoder_input,
+            None,
+            &build_avifenc_command(
+                encoder_input,
+                jxl_temp_output,
+                None,
+                false,
+                metadata_retry.policy(),
+                None,
+                options.avif_progressive(),
+            ),
+        )?;
+        Ok((scratch, identity))
+    })()
+    .inspect_err(|error| {
+        log_detail!(&format!(
+            "AVIF handoff candidate reuse unavailable: {error}"
+        ));
+    })
+    .ok();
+    let mut retained = jxl_probe_cache::JxlProbeCache::new(1, 64 * 1024 * 1024);
     let input_payload_size =
         foundation::image::static_payload::measure(input).map_err(|error| {
             ImgQualityError::ConversionError(format!(
@@ -3954,7 +4875,6 @@ fn try_jxl_to_avif_extreme_handoff(
             ))
         })?;
     let mut last_error = None;
-    let mut metadata_retry = AvifencMetadataRetryState::default();
     let active_policy = options.effective_size_policy();
     let (quality, probe_count) = search_highest_fitting_avif_quality_with(
         input_payload_size,
@@ -3964,18 +4884,47 @@ fn try_jxl_to_avif_extreme_handoff(
                 "JXL->AVIF exact quality probe: q={quality}, speed=0 for {}",
                 input.display()
             ));
-            match convert_to_avif_probe_from_encoder_input_with_speed_and_state(
+            let mut reuse_decision = None;
+            let probe_path = reuse_context
+                .as_ref()
+                .map(|(scratch, _)| scratch.path().join(format!("probe-{quality}.avif")));
+            match avif_quality_probe(
                 input,
                 encoder_input,
                 quality,
                 None,
                 &mut metadata_retry,
                 options,
+                false,
+                None,
+                reuse_context.as_ref().zip(probe_path.as_ref()).map(
+                    |((_, identity), probe_path)| AvifProbeReuse {
+                        identity,
+                        output: probe_path,
+                        decision: &mut reuse_decision,
+                        require_bound_inputs: true,
+                    },
+                ),
             ) {
                 Ok((temp_path, output_size)) => {
                     let payload_result =
                         measure_avif_probe_payload(&temp_path, quality, output_size);
-                    cleanup_temp_output(&temp_path, input);
+                    if let (Ok(payload_size), Some((key, hash))) = (&payload_result, reuse_decision)
+                        && (options.require_output_delivery()
+                            || active_policy.fits(*payload_size, input_payload_size))
+                    {
+                        match retained.retain_verified(key, temp_path, *payload_size, &hash) {
+                            Ok(true) => {}
+                            Ok(false) => log_detail!(
+                                "AVIF handoff candidate exceeded the temporary reuse budget"
+                            ),
+                            Err(error) => log_detail!(&format!(
+                                "AVIF handoff candidate could not be retained: {error}"
+                            )),
+                        }
+                    } else {
+                        cleanup_temp_output(&temp_path, input);
+                    }
                     match payload_result {
                         Ok(payload_size) => {
                             log_detail!(&format!(
@@ -4015,11 +4964,46 @@ fn try_jxl_to_avif_extreme_handoff(
                     .map_or_else(String::new, |reason| format!("; last error: {reason}"))
             ),
         );
-        cleanup_temp_output(jxl_temp_output, input);
         return jxl_avif_handoff_exhausted_result(input, input_size, options);
     };
 
-    let (avif_temp_output, avif_size) =
+    foundation::batch_control::checkpoint()?;
+    let reused = if let Some((scratch, identity)) = &reuse_context {
+        identity.validate_inputs()?;
+        identity.validate_sidecar_association()?;
+        let path = scratch.path().join("selected.avif");
+        let mut command = build_avifenc_command(
+            encoder_input,
+            &path,
+            Some(quality),
+            false,
+            metadata_retry.policy(),
+            None,
+            options.avif_progressive(),
+        );
+        identity
+            .prepare_and_key(&mut command, &path)
+            .and_then(|key| retained.take(&key, &path))
+            .inspect_err(|error| {
+                log_detail!(&format!(
+                    "AVIF handoff candidate reuse invalidated: {error}"
+                ));
+            })
+            .ok()
+            .flatten()
+            .map(|_| path)
+    } else {
+        None
+    };
+    drop(retained);
+
+    let (avif_temp_output, avif_size) = if let Some(path) = reused {
+        let size = fs::metadata(&path)?.len();
+        log_detail!(&format!(
+            "AVIF handoff q={quality} reused its verified candidate"
+        ));
+        (path, size)
+    } else {
         match convert_to_avif_probe_from_encoder_input_with_speed_and_state(
             input,
             encoder_input,
@@ -4035,13 +5019,18 @@ fn try_jxl_to_avif_extreme_handoff(
                     input,
                     format!("final AVIF q={quality} encode failed: {err}"),
                 );
-                cleanup_temp_output(jxl_temp_output, input);
                 return jxl_avif_handoff_exhausted_result(input, input_size, options);
             }
-        };
+        }
+    };
+    let avif_guard = foundation::conversion::TempOutputGuard::new(avif_temp_output.clone());
+    foundation::batch_control::checkpoint()?;
+    if let Some((_, identity)) = &reuse_context {
+        identity.validate_inputs()?;
+        identity.validate_sidecar_association()?;
+    }
     let avif_payload_size = foundation::image::static_payload::isobmff_mdat(&avif_temp_output)
         .map_err(|error| {
-            cleanup_temp_output(&avif_temp_output, input);
             ImgQualityError::ConversionError(format!(
                 "Final AVIF payload measurement failed without complete-file fallback: {error}"
             ))
@@ -4049,7 +5038,6 @@ fn try_jxl_to_avif_extreme_handoff(
     if !options.require_output_delivery()
         && !active_policy.fits(avif_payload_size, input_payload_size)
     {
-        cleanup_temp_output(&avif_temp_output, input);
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "jxl_to_avif_extreme_final_size_drift",
             input,
@@ -4057,12 +5045,11 @@ fn try_jxl_to_avif_extreme_handoff(
                 "final AVIF q={quality} pure payload was not smaller ({avif_payload_size}B vs {input_payload_size}B source)"
             ),
         );
-        cleanup_temp_output(jxl_temp_output, input);
         return jxl_avif_handoff_exhausted_result(input, input_size, options);
     }
 
     let output = get_output_path(input, EXT_AVIF, options)?;
-    cleanup_temp_output(jxl_temp_output, input);
+    drop(jxl_guard);
     let selection = avif_handoff_selection_label(quality);
     let extra_info =
         format!("(JXL exhausted; AVIF {selection} q={quality}, speed=0, probes={probe_count})");
@@ -4078,7 +5065,7 @@ fn try_jxl_to_avif_extreme_handoff(
     ) {
         Ok(result) => Ok(result),
         Err(error) => {
-            cleanup_temp_output(&avif_temp_output, input);
+            drop(avif_guard);
             foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
                 "jxl_to_avif_extreme_finalization_failed",
                 input,
@@ -4100,6 +5087,9 @@ fn try_jxl_pre_avif_fallback(
     icc_path: Option<&Path>,
     color_info: Option<&ColorInfo>,
 ) -> Result<Option<u64>> {
+    if jxl_pre_avif_distance() > jxl_lossy_distance_limit() {
+        return Ok(None);
+    }
     foundation::infra::static_logs::log_stage(
         foundation::modern_ui::symbols::SEARCH,
         "JXL",
@@ -4273,6 +5263,8 @@ pub fn convert_to_avif_lossless(input: &Path, options: &ConvertOptions) -> Resul
         "official avifenc lossless encode",
         &mut metadata_retry,
         options.avif_progressive(),
+        None,
+        None,
     );
 
     match result {
@@ -4433,25 +5425,17 @@ pub fn convert_to_jxl_matched(
         foundation::thread_manager::get_optimal_threads()
     };
 
-    let effort_plan = foundation::jxl_effort_policy::effort_plan_for_mode(
-        foundation::jxl_effort_policy::JxlEffortContext::DirectEncode,
-        options.ultimate(),
-        options.archive(),
-    );
+    let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
 
     log_detail!(&format!(
         "{} Encoding quality-matched JXL: {} (distance={}, effort_plan=[{}], threads={})",
         foundation::infra::static_logs::messages::LABEL_JXL,
         input.display(),
         actual_dist,
-        format_jxl_effort_plan(&effort_plan),
+        format_jxl_effort_plan(&efforts),
         max_threads
     ));
 
-    let efforts = foundation::jxl_effort_policy::effort_candidates(
-        foundation::jxl_effort_policy::JxlEffortContext::DirectEncode,
-        effort_plan[0].effort(),
-    );
     let result = foundation::jxl_effort_policy::run_effort_search(
         input,
         &temp_output,
@@ -4552,7 +5536,6 @@ fn build_direct_jxl_encode_command(
         .distance(distance)
         .effort(effort)
         .threads(max_threads)
-        .allow_expert_options(flags.contains(ConvertFlags::ALLOW_EXPERT_OPTIONS))
         .apple_compat(flags.contains(ConvertFlags::APPLE_COMPAT))
         .fixed_features(flags.contains(ConvertFlags::JXL_FIXED_FEATURES));
 
@@ -5085,10 +6068,11 @@ fn try_explore_jxl_distance_in_domain(
     // Active policy: must be consistent with d0 check and SizeToleranceCheck.
     // Resolves the same way as jxl_d0_misses_active_size_policy.
     let active_policy = options.effective_size_policy();
-    let screening = foundation::jxl_explorer::screen_jxl_candidates(
+    let screening = foundation::jxl_explorer::screen_jxl_candidates_with_limit(
         input_size,
         (0.0, initial_output_size),
         active_policy,
+        jxl_lossy_distance_limit(),
         |distance| {
             let candidate_output =
                 foundation::path_safety::isolated_temp_path_for_search(temp_output)
@@ -6226,6 +7210,13 @@ fn prepare_input_for_cjxl(
         literal_ext
     };
 
+    if ext == foundation::constants::EXT_GIF
+        && foundation::media_meta_utils::gif_has_displayed_motion(input)?
+    {
+        return Err(ImgQualityError::ConversionError(
+            "Animated GIF stays in VID scope; source retained".into(),
+        ));
+    }
     if ext == foundation::constants::EXT_AVIF {
         ensure_avif_jxl_metadata_preservable(input)?;
     }
@@ -6554,6 +7545,104 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--ignore-xmp"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn avif_invocation_evidence_is_from_the_successful_metadata_retry() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "MFB_TEST_AVIF_METADATA_INVOCATION";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir()?;
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "lossless_converter::tests::avif_invocation_evidence_is_from_the_successful_metadata_retry",
+                ])
+                .env(CHILD, "1")
+                .env("MFB_HOME_ROOT", root.path())
+                .env("MFB_LOG_DIR", root.path().join("logs"))
+                .output()?;
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        let executable = root.path().join("avifenc");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+case "${1-}" in
+    --version|-version) printf '%s\n' 'synthetic avifenc'; exit 0 ;;
+esac
+previous=
+ignore=
+for arg; do
+    [ "$arg" = --ignore-xmp ] && ignore=1
+    previous=$arg
+done
+if [ "$ignore" = 1 ]; then
+    printf '%s\n' synthetic > "$previous"
+    exit 0
+fi
+printf '%s\n' 'Pass --ignore-xmp' >&2
+exit 1
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let executable = executable.canonicalize()?;
+        let mut config = runtime_config::RuntimeConfig::default();
+        config
+            .tools
+            .paths
+            .insert("avifenc".to_owned(), executable.clone());
+        runtime_config::install(config)?;
+
+        let source = root.path().join("source.jpg");
+        let output = root.path().join("candidate.avif");
+        let timeout = Duration::from_secs(15);
+        let mut invocation = None;
+        let output_status = run_avifenc_with_malformed_xmp_retry(
+            &source,
+            &output,
+            Some(95),
+            false,
+            Some(6),
+            timeout,
+            "synthetic AVIF metadata retry",
+            &mut AvifencMetadataRetryState::default(),
+            true,
+            Some(&mut invocation),
+            None,
+        )?;
+        assert!(output_status.status.success(), "{}", output_status.stderr);
+        let receipt = invocation.expect("successful retry must be observed");
+        assert_eq!(Path::new(&receipt.executable), executable);
+        assert_eq!(
+            receipt.executable_blake3,
+            foundation::common_utils::calculate_blake3_hash(&executable)?
+        );
+        assert_eq!(receipt.exit_code, 0);
+        assert_eq!(receipt.idle_timeout_seconds, 15);
+        assert!(receipt.argv.contains(&"--ignore-xmp".to_owned()));
+        assert!(receipt.argv.contains(&"--progressive".to_owned()));
+        assert!(receipt.argv.windows(2).any(|pair| pair == ["--speed", "6"]));
+        assert_eq!(
+            receipt.argv[receipt.argv.len() - 2..],
+            [
+                source.to_str().expect("synthetic UTF-8 path"),
+                output.to_str().expect("synthetic UTF-8 path"),
+            ]
+        );
+        assert_eq!(fs::read(output)?, b"synthetic\n");
+        Ok(())
+    }
+
     #[test]
     fn incompatible_icc_retry_detects_gray_and_invalid_profiles() {
         assert!(avifenc_rejects_incompatible_icc(
@@ -6619,7 +7708,8 @@ mod tests {
             Path::new("test_out.avif"),
             Some(80),
             false,
-            AvifencMetadataRetryState::strip_all().policy(),
+            AvifencMetadataRetryState::for_policy(runtime_config::AvifMetadataPolicy::Clear)
+                .policy(),
             Some(0),
             true,
         );
@@ -6680,7 +7770,13 @@ mod tests {
         };
 
         let content_blake3 = foundation::common_utils::calculate_blake3_hash(&candidate)?;
-        let result = finalize_meme_avif_probe(&source, &candidate, &content_blake3, &options)?;
+        let result = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &content_blake3,
+            &options,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )?;
 
         assert!(result.success);
         assert!(
@@ -6708,8 +7804,14 @@ mod tests {
             "failed to add metadata to regression candidate"
         );
         let hash = foundation::common_utils::calculate_blake3_hash(&candidate)?;
-        let error = finalize_meme_avif_probe(&source, &candidate, &hash, &options)
-            .expect_err("residual metadata must reject publication");
+        let error = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &hash,
+            &options,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )
+        .expect_err("residual metadata must reject publication");
         assert!(error.to_string().contains("cleared-metadata"));
         assert_eq!(fs::read(output)?, previous);
         assert!(source.exists());
@@ -6740,8 +7842,14 @@ mod tests {
         };
         let output = get_output_path(&source, EXT_AVIF, &options)?;
 
-        let error = finalize_meme_avif_probe(&source, &candidate, &verified_blake3, &options)
-            .expect_err("changed candidate must not inherit prior pixel proof");
+        let error = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &verified_blake3,
+            &options,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )
+        .expect_err("changed candidate must not inherit prior pixel proof");
 
         assert!(
             error
@@ -6766,14 +7874,15 @@ mod tests {
         image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 255])).save(&png_input)?;
         let source_bytes = fs::read(&png_input)?;
 
+        let output_dir = temp_dir.path().join("uncreated-output");
         let options = ConvertOptions {
-            output_dir: Some(temp_dir.path().to_path_buf()),
+            output_dir: Some(output_dir.clone()),
             flags: ConvertFlags::FORCE,
             ..Default::default()
         };
 
-        let output = get_output_path(&png_input, EXT_AVIF, &options)?;
-        let mut metadata_retry = AvifencMetadataRetryState::strip_all();
+        let mut metadata_retry =
+            AvifencMetadataRetryState::for_policy(runtime_config::AvifMetadataPolicy::Clear);
         let (temp_avif, output_size, content_blake3) =
             convert_to_avif_verified_lossless_probe_from_encoder_input_with_speed_and_state(
                 &png_input,
@@ -6807,19 +7916,22 @@ mod tests {
             image::open(&png_input)?.to_rgba16(),
             "true-lossless AVIF must preserve every decoded source sample"
         );
-        assert!(!output.exists(), "a probe must not publish an output");
+        assert!(
+            !output_dir.exists(),
+            "a probe must not create the output directory"
+        );
         fs::remove_file(&temp_avif)?;
 
         let error = convert_to_avif_probe(&png_input, 85, &options)
             .expect_err("q85 sample drift must not inherit exact pixel proof");
         assert!(
+            !output_dir.exists(),
+            "a rejected probe must not create the output directory"
+        );
+        assert!(
             error
                 .to_string()
                 .contains("AVIF pixel equivalence failed at q=85")
-        );
-        assert!(
-            !output.exists(),
-            "a rejected probe must not publish an output"
         );
         assert_eq!(fs::read(&png_input)?, source_bytes, "source bytes changed");
         Ok(())
@@ -6873,7 +7985,74 @@ mod tests {
             .status()
             .unwrap_or_else(|err| panic!("spawn shell: {err:?}"));
 
-        assert_eq!(cjxl_exit_summary(status), "exit code 7");
+        let summary = cjxl_exit_summary(status);
+        assert!(summary.contains("exit_code(7)"), "{summary}");
+        assert!(summary.contains(&status.to_string()), "{summary}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cjxl_exit_summary_preserves_actual_signal_in_failure_context() {
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("kill -TERM $$")
+            .output()
+            .unwrap_or_else(|err| panic!("spawn self-terminating shell: {err:?}"));
+        let signal = output.status.signal().expect("shell ended by SIGTERM");
+        let native_status = output.status.to_string();
+        let observation = foundation::process_runner::ProcessOutput {
+            status: output.status,
+            stdout: String::from_utf8(output.stdout).expect("shell stdout"),
+            stderr: String::from_utf8(output.stderr).expect("shell stderr"),
+            command_line: "self-terminating test shell".to_string(),
+        };
+        let summary = cjxl_failure_summary("full effort candidate", &observation);
+
+        assert!(
+            summary.contains(&format!("full effort candidate: signal({signal})")),
+            "{summary}"
+        );
+        assert!(summary.contains(&native_status), "{summary}");
+        assert!(summary.contains("stderr: <empty stderr>"), "{summary}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cjxl_failure_summary_retains_decode_cause_before_generic_wrapper() {
+        let stderr = concat!(
+            "JPEG XL encoder test version\n",
+            "Encoding [JPEG, lossless transcode, effort: 9]\n",
+            "Error while decoding the JPEG image. It may be corrupt or unsupported.\n",
+            "EncodeImageJXL() failed.\n",
+        );
+        let mut observation = foundation::process_runner::ProcessOutput {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            command_line: "cjxl test fixture".to_string(),
+        };
+        let summary = cjxl_failure_summary("full effort candidate", &observation);
+        assert!(summary.contains("exit_code(1)"), "{summary}");
+        assert!(summary.contains(stderr.trim()), "{summary}");
+
+        observation.stderr = format!("{}{}", stderr, "界".repeat(512));
+        let summary = cjxl_failure_summary("full effort candidate", &observation);
+        let (_, diagnostic) = summary.split_once(" | stderr: ").expect("stderr detail");
+        assert!(diagnostic.starts_with(stderr), "{summary}");
+        assert!(diagnostic.len() <= 512, "diagnostic exceeded byte limit");
+        assert!(diagnostic.len() > 509, "diagnostic truncated too early");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cjxl_exit_summary_preserves_native_core_dump_status() {
+        // A synthetic wait status covers core-dump reporting without creating a core file.
+        let status = ExitStatus::from_raw(6 | 0x80);
+        assert!(status.core_dumped());
+        let summary = cjxl_exit_summary(status);
+
+        assert!(summary.contains("signal(6)"), "{summary}");
+        assert!(summary.contains(&status.to_string()), "{summary}");
     }
 
     #[test]
@@ -7022,6 +8201,8 @@ mod tests {
     #[test]
     fn jpeg_full_search_matches_all_final_metadata_candidates_and_shared_delivery()
     -> anyhow::Result<()> {
+        use anyhow::Context;
+
         const CHILD: &str = "MFB_TEST_JPEG_FULL_SEARCH";
         if std::env::var_os(CHILD).is_none() {
             for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
@@ -7081,8 +8262,16 @@ mod tests {
         let mut reference: Option<(u8, Vec<u8>)> = None;
         for effort in 1..=11 {
             let candidate = root.path().join("reference.jxl");
-            let encoded =
-                run_cjxl_jpeg_encode_with_effort(&input, &candidate, &options, 1, None, effort)?;
+            let encoded = run_cjxl_jpeg_encode_with_effort(
+                &input,
+                &candidate,
+                &options,
+                1,
+                None,
+                effort,
+                JpegInvocationObservation::Disabled,
+            )?
+            .process;
             anyhow::ensure!(
                 encoded.status.success(),
                 "reference E{effort}: {}",
@@ -7106,7 +8295,12 @@ mod tests {
             fs::create_dir_all(&directory)?;
             options.output_dir = Some(directory);
             options.flags.set(ConvertFlags::ULTIMATE, mode == "fast");
-            let result = convert_jpeg_to_jxl(&input, &options, None)?;
+            let mut observed = None;
+            let result = if mode == "fast" {
+                convert_jpeg_to_jxl_at_observed(&input, &options, None, Some(&mut observed))?
+            } else {
+                convert_jpeg_to_jxl(&input, &options, None)?
+            };
             anyhow::ensure!(
                 result.success && !result.skipped,
                 "{mode}: {}",
@@ -7119,6 +8313,31 @@ mod tests {
                 "{mode}: final metadata changed candidate ranking or the winner was re-encoded"
             );
             foundation::fast_img::verify_final_jxl_delivery_integrity(&input, &output)?;
+            if mode == "fast" {
+                let invocation = observed
+                    .expect("fast JPEG conversion must report the actual winning invocation");
+                assert_eq!(invocation.exit_code, 0);
+                assert_eq!(invocation.argv[0], input.to_str().unwrap());
+                assert!(
+                    invocation
+                        .argv
+                        .windows(2)
+                        .any(|pair| pair[0] == "-e" && pair[1] == expected_effort.to_string())
+                );
+                assert!(
+                    invocation
+                        .argv
+                        .windows(2)
+                        .any(|pair| pair == ["--num_threads", "1"])
+                );
+                assert!(invocation.argv.iter().any(|arg| arg == "--lossless_jpeg=1"));
+                assert_eq!(
+                    invocation.executable_blake3,
+                    foundation::common_utils::calculate_blake3_hash(Path::new(
+                        &invocation.executable
+                    ))?,
+                );
+            }
             delivered = Some(output);
         }
         let prepared = root.path().join("prepared-winner.jxl");
@@ -7163,6 +8382,67 @@ mod tests {
         eprintln!(
             "JPEG full-search synthetic reference: covered=11/11, selected=E{expected_effort}, complete_bytes={}",
             expected_bytes.len()
+        );
+
+        let hdr = root.path().join("synthetic-hdr.jpg");
+        let gain_map = root.path().join("gain-map.jpg");
+        image::GrayImage::from_fn(16, 16, |x, y| {
+            image::Luma([u8::try_from((x + y) * 8).expect("gain-map fixture fits u8")])
+        })
+        .save(&gain_map)?;
+        fs::write(
+            &hdr,
+            make_ultrahdr_jpeg(&fs::read(&input)?, &fs::read(&gain_map)?, true),
+        )?;
+        let candidate = root.path().join("hdr-reference.jxl");
+        let mut hdr_reference: Option<(u8, Vec<u8>)> = None;
+        let baseline_start = std::time::Instant::now();
+        for effort in 1..=11 {
+            let encoded = run_cjxl_jpeg_encode_with_effort(
+                &hdr,
+                &candidate,
+                &options,
+                1,
+                None,
+                effort,
+                JpegInvocationObservation::Disabled,
+            )?
+            .process;
+            anyhow::ensure!(
+                encoded.status.success(),
+                "UltraHDR reference E{effort}: {}",
+                encoded.stderr
+            );
+            foundation::conversion::enrich_reconstructible_jxl_candidate(&hdr, &candidate)?;
+            let bytes = fs::read(&candidate)?;
+            if hdr_reference
+                .as_ref()
+                .is_none_or(|(_, best)| bytes.len() < best.len())
+            {
+                hdr_reference = Some((effort, bytes));
+            }
+            fs::remove_file(&candidate)?;
+        }
+        let baseline_duration = baseline_start.elapsed();
+        let output = root.path().join("hdr-selected.jxl");
+        let search_start = std::time::Instant::now();
+        let (_, digests) = run_cjxl_jpeg_full_effort_search(&hdr, &output, &options, 1, false)?;
+        let search_duration = search_start.elapsed();
+        let (effort, expected) = hdr_reference.context("missing UltraHDR reference")?;
+        assert_eq!(fs::read(&output)?, expected);
+        assert_eq!(
+            foundation::common_utils::calculate_blake3_hash(&output)?,
+            digests.winner_blake3
+        );
+        foundation::fast_img::verify_final_jxl_delivery_integrity(&hdr, &output)?;
+        assert!(
+            foundation::conversion::JpegEffortMetadata::prepare(&hdr, &"0".repeat(64),).is_err()
+        );
+        eprintln!(
+            "JPEG full-search UltraHDR reference: covered=11/11, selected=E{effort}, complete_bytes={}, per_candidate_preparation_ms={}, shared_preparation_search_ms={} (only the latter includes in-search reconstruction checks)",
+            expected.len(),
+            baseline_duration.as_millis(),
+            search_duration.as_millis()
         );
         Ok(())
     }
@@ -7295,6 +8575,74 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_zero_orientation_preserves_exact_reconstruction() -> anyhow::Result<()> {
+        for tool in ["cjxl", "djxl", "jxlinfo", "exiftool"] {
+            if !test_tool_available(tool) {
+                eprintln!("JPEG orientation-zero regression requires {tool}");
+                return Ok(());
+            }
+        }
+        let root = tempdir()?;
+        let source = root.path().join("unset-orientation.jpeg");
+        image::RgbImage::from_pixel(19, 11, image::Rgb([23, 47, 89])).save(&source)?;
+        let exiftool = foundation::common_utils::resolve_tool_path("exiftool")
+            .ok_or_else(|| anyhow::anyhow!("exiftool unavailable"))?;
+        anyhow::ensure!(
+            Command::new(exiftool)
+                .args(["-overwrite_original", "-IFD0:Orientation#=0"])
+                .arg(&source)
+                .status()?
+                .success(),
+            "cannot write synthetic orientation 0"
+        );
+        let original = fs::read(&source)?;
+        let mut options = ConvertOptions {
+            output_dir: Some(root.path().to_path_buf()),
+            child_threads: 1,
+            ..ConvertOptions::default()
+        };
+        options.flags = ConvertFlags::FORCE
+            | ConvertFlags::REQUIRE_OUTPUT_DELIVERY
+            | ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION;
+        let result = convert_jpeg_to_jxl(&source, &options, None)?;
+        assert!(result.success, "{}", result.message);
+        let output = result.output_path.expect("verified JPEG conversion output");
+        foundation::fast_img::verify_final_jxl_delivery_integrity(&source, Path::new(&output))?;
+        foundation::fast_img::verify_jxl_roundtrip_integrity(&source, Path::new(&output))?;
+        assert_eq!(fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_jpeg_orientation_is_rejected_before_effort_search() -> anyhow::Result<()> {
+        foundation::tools::require(&["exiftool"]).map_err(anyhow::Error::msg)?;
+        let root = tempdir()?;
+        let source = root.path().join("invalid-orientation.jpeg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([23, 47, 89])).save(&source)?;
+        let exiftool = foundation::common_utils::resolve_tool_path("exiftool")
+            .ok_or_else(|| anyhow::anyhow!("exiftool unavailable"))?;
+        let status = Command::new(exiftool)
+            .args(["-overwrite_original", "-Orientation#=9"])
+            .arg(&source)
+            .status()?;
+        anyhow::ensure!(status.success(), "cannot write synthetic orientation 9");
+        let original = fs::read(&source)?;
+        // No encoder can write this candidate: its parent does not exist.
+        let candidate = root.path().join("not-created/candidate.jxl");
+        let options = ConvertOptions::default();
+        let error = run_cjxl_jpeg_encode_with_policy(&source, &candidate, &options, 1)
+            .err()
+            .expect("invalid source orientation must fail before candidate encoding");
+        let detail = format!("{error:#}");
+        assert!(detail.contains("encoding was not started"), "{detail}");
+        assert!(detail.contains("EXIF orientation out of range"), "{detail}");
+        assert!(detail.ends_with(": 9"), "{detail}");
+        assert_eq!(fs::read(&source)?, original);
+        assert!(!candidate.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[test]
     fn truncated_jpeg_in_fast_delivery_is_failed_and_source_is_retained() {
         let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e:?}"));
         let input = tmp.path().join("truncated.jpeg");
@@ -7423,16 +8771,18 @@ mod tests {
             config.img.quality_search = match mode.as_str() {
                 "fixed" => runtime_config::QualitySearch::Fixed,
                 "adaptive" => runtime_config::QualitySearch::Adaptive,
+                "exact_only" => {
+                    config.img.jxl_distance = Some(0.0);
+                    runtime_config::QualitySearch::Adaptive
+                }
                 "mode_default" => runtime_config::QualitySearch::ModeDefault,
                 _ => anyhow::bail!("unexpected distance mode: {mode}"),
             };
             runtime_config::install(config)?;
             for ultimate in [false, true] {
-                let expected = if mode == "adaptive" {
-                    foundation::constants::jxl_distance_for_mode(1.0, ultimate)
-                } else {
-                    0.25
-                };
+                let ceiling = if mode == "exact_only" { 0.0 } else { 0.25 };
+                let expected =
+                    foundation::constants::jxl_distance_for_mode(1.0, ultimate).min(ceiling);
                 assert_eq!(
                     resolved_jxl_distance_for_source(
                         1.0,
@@ -7454,12 +8804,12 @@ mod tests {
                 }
             }
             assert_eq!(
-                runtime_config::active().unwrap().img.jxl_distance,
-                Some(0.25)
+                runtime_config::active().unwrap().img.quality_search,
+                runtime_config::QualitySearch::Adaptive
             );
             return Ok(());
         }
-        for mode in ["fixed", "adaptive", "mode_default"] {
+        for mode in ["fixed", "adaptive", "mode_default", "exact_only"] {
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "lossless_converter::tests::saved_distance_applies_only_in_the_active_private_policy_mode"])
                 .env(CHILD, mode)
@@ -7827,6 +9177,29 @@ mod tests {
     #[test]
     fn test_is_not_high_quality_480p() {
         assert!(!is_high_quality_animated(854, 480));
+    }
+
+    #[test]
+    fn animated_gif_cannot_reach_static_jxl_preprocessing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("animation.jpg");
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&input)?);
+            encoder.encode_frame(image::Frame::new(image::RgbaImage::new(1, 1)))?;
+            encoder.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                1,
+                1,
+                image::Rgba([255, 0, 0, 255]),
+            )))?;
+        }
+        let error = prepare_input_for_cjxl(&input, &ConvertOptions::default(), None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Animated GIF stays in VID scope")
+        );
+        assert!(input.exists());
+        Ok(())
     }
 
     #[test]
@@ -8586,6 +9959,132 @@ mod tests {
         assert!(error.contains("ISOBMFF"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn standard_avif_handoff_reuses_verified_winner_or_reencodes_changed_candidate()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "MFB_TEST_STANDARD_AVIF_HANDOFF_REUSE";
+        let Some(case) = std::env::var_os(CHILD) else {
+            let root = tempdir()?;
+            for case in ["reused", "changed"] {
+                let state = root.path().join(case);
+                let output = Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "lossless_converter::tests::standard_avif_handoff_reuses_verified_winner_or_reencodes_changed_candidate",
+                    ])
+                    .env(CHILD, case)
+                    .env("MFB_HOME_ROOT", &state)
+                    .env("MFB_LOG_DIR", state.join("logs"))
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{case}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return Ok(());
+        };
+
+        let root = tempdir()?;
+        let root = root.path().canonicalize()?;
+        let source = root.join("source.png");
+        let pixels = image::RgbImage::from_pixel(256, 256, image::Rgb([0, 0, 0]));
+        let mut png = fs::File::create(&source)?;
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut png,
+                image::codecs::png::CompressionType::Uncompressed,
+                image::codecs::png::FilterType::NoFilter,
+            ),
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::Rgb8,
+        )?;
+        drop(png);
+
+        let encoder = foundation::common_utils::resolve_tool_path("avifenc")
+            .ok_or_else(|| anyhow::anyhow!("avifenc is required for this synthetic test"))?;
+        let wrapper = root.join("avifenc");
+        std::os::unix::fs::symlink(encoder, wrapper.with_extension("real"))?;
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case "$1" in
+    --version|-version) exec "$0.real" "$@" ;;
+esac
+quality=
+for arg; do
+    [ "$previous" = "-q" ] && quality="$arg"
+    previous="$arg"
+done
+printf '%s\n' "$quality" >> "$0.calls"
+case "$quality" in
+    75|85) ;;
+    *) exit 1 ;;
+esac
+if [ "$quality" = 85 ]; then
+    printf 'first' > "$0.q85"
+    if [ -e "$0.inject-change" ] && [ -f "${previous%/*}/probe-75.avif" ]; then
+        printf 'changed' >> "${previous%/*}/probe-75.avif"
+    fi
+    exit 1
+fi
+exec "$0.real" "$@"
+"#,
+        )?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+        let changed = case == "changed";
+        if changed {
+            fs::write(wrapper.with_extension("inject-change"), [])?;
+        }
+        let mut config = runtime_config::RuntimeConfig::default();
+        config.tools.paths.insert("avifenc".into(), wrapper.clone());
+        runtime_config::install(config)?;
+        let baseline = root.join("baseline.jxl");
+        fs::write(&baseline, b"synthetic exhausted JXL placeholder")?;
+        let output_dir = root.join("output");
+        fs::create_dir_all(&output_dir)?;
+        let options = ConvertOptions {
+            output_dir: Some(output_dir),
+            flags: ConvertFlags::COMPRESS,
+            ..Default::default()
+        };
+        let source_before = fs::read(&source)?;
+        let result = try_jxl_to_avif_extreme_handoff(
+            &source,
+            &source,
+            &baseline,
+            u64::try_from(source_before.len())?,
+            &options,
+        )?;
+        anyhow::ensure!(result.success && !result.skipped, "{result:?}");
+        let output = result
+            .output_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("AVIF handoff did not publish"))?;
+        foundation::quality_verifier_enhanced::verify_avif_pixel_equivalence(
+            &source,
+            Path::new(output),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let calls = fs::read_to_string(wrapper.with_extension("calls"))?;
+        let qualities: Vec<_> = calls.lines().collect();
+        assert_eq!(
+            qualities.iter().filter(|&&quality| quality == "75").count(),
+            if changed { 2 } else { 1 },
+            "{qualities:?}"
+        );
+        assert_eq!(fs::read(&source)?, source_before);
+        assert!(!baseline.exists());
+        Ok(())
+    }
+
     #[test]
     fn extreme_jxl_fallback_precedes_final_avif_handoff_contract() {
         let source = include_str!("lossless_converter.rs");
@@ -9067,6 +10566,8 @@ mod tests {
                 "synthetic_channel_regression",
                 &mut retry_state,
                 true,
+                None,
+                None,
             )
             .expect("run avifenc");
             assert!(

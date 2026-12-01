@@ -422,7 +422,11 @@ pub fn resolve_output_dir_for_delivery(
     if let (Some(user_out), Some(base)) = (user_out, base_dir) {
         let rel = strip_prefix_or_self(input, base, "strip_base_dir");
         let parent = path_parent_or_dot(rel);
-        return user_out.join(parent);
+        return if parent == Path::new(".") {
+            user_out.to_path_buf()
+        } else {
+            user_out.join(parent)
+        };
     }
     user_out.map_or_else(
         || {
@@ -803,6 +807,9 @@ pub fn delivery_tool_path_or_bare_name(name: &str) -> PathBuf {
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     if let Some(path) = crate::common_utils::resolve_tool_path(name) {
         mutex_guard_or_recover("tool_path_unresolved_clear", UNRESOLVED.lock()).remove(name);
+        return path;
+    }
+    if let Some(path) = crate::common_utils::bound_tool_unavailable_path(name) {
         return path;
     }
     if mutex_guard_or_recover("tool_path_unresolved_record", UNRESOLVED.lock())
@@ -1389,10 +1396,20 @@ pub fn probe_palette_color_diversity_ratio(palette_size: usize) -> f64 {
 #[must_use]
 pub fn delivery_directory_modified_time_optional(path: &Path) -> Option<(i64, u32)> {
     match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            let time = filetime::FileTime::from_last_modification_time(&metadata);
-            Some((time.unix_seconds(), time.nanoseconds()))
-        }
+        Ok(metadata) if metadata.is_dir() => match metadata.modified() {
+            Ok(time) => {
+                let time = filetime::FileTime::from_system_time(time);
+                Some((time.unix_seconds(), time.nanoseconds()))
+            }
+            Err(error) => {
+                delivery_pipeline_path_audit(
+                    "delivery_pipeline_batch",
+                    path,
+                    format!("directory modification time unavailable: {error}"),
+                );
+                None
+            }
+        },
         result => {
             let reason = match result {
                 Ok(_) => "path is no longer a directory".to_string(),
@@ -2304,8 +2321,7 @@ pub fn delivery_pipeline_pixel_count_u64_or_none(
 #[must_use]
 pub fn conversion_size_increase_diff_tag(diff_bytes: i128) -> String {
     if let Some(s) = crate::numeric_cast::i128_to_i64_strict(diff_bytes, "size_diff") {
-        crate::infra::static_logs::messages::MSG_CONVERSION_SIZE_TAG_POS
-            .replace("{size_diff}", &crate::modern_ui::format_size_diff(s))
+        crate::modern_ui::format_size_diff(s)
     } else {
         delivery_strict_batch_audit(
             "conversion_size_diff",
@@ -2584,12 +2600,12 @@ pub fn delivery_quality_model_python_command_or_default() -> String {
     "python3".to_string()
 }
 
-/// Resolved `ImageMagick` CLI path, or default tool name when discovery fails.
+/// Resolved `ImageMagick` CLI path, or the shared strict-gated unresolved path.
 #[must_use]
 pub fn delivery_imagemagick_cli_path_or_default() -> PathBuf {
     match crate::common_utils::resolve_imagemagick_cli() {
         Some((path, _)) => path,
-        None => PathBuf::from(crate::constants::TOOL_MAGICK),
+        None => delivery_tool_path_or_bare_name(crate::constants::TOOL_MAGICK),
     }
 }
 
@@ -4358,13 +4374,14 @@ pub fn path_stem_root_segment(stem: &str) -> &str {
     stem.split('.').next().unwrap_or(stem)
 }
 
-/// Parent directory for metadata/XMP sidecar resolution (audited `.` for a
-/// missing or empty parent, including a bare relative filename).
+/// Parent directory for metadata and delivery paths. A bare relative filename
+/// belongs to `.`; audit paths without a usable parent or filename.
 #[must_use]
 pub fn path_parent_or_dot(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) if path.file_name().is_some() => Path::new("."),
+        _ => {
             delivery_metadata_batch_audit(
                 "path_parent",
                 format!(
@@ -4373,7 +4390,8 @@ pub fn path_parent_or_dot(path: &Path) -> &Path {
                 ),
             );
             Path::new(".")
-        })
+        }
+    }
 }
 
 /// Gate-owned placeholder for audit calls that have no stable asset path.
@@ -7809,6 +7827,18 @@ pub fn reconcile_analysis_animation_flag(path: &Path, analysis: &mut ImageAnalys
         return;
     };
 
+    if matches!(detected_format, crate::image_detection::DetectedFormat::GIF) {
+        match crate::media_meta_utils::gif_has_displayed_motion(path) {
+            Ok(animated) => analysis.is_animated = animated,
+            Err(err) => probe_layer_audit(
+                "analysis_animation_detect",
+                path,
+                format!("GIF motion verification failed; preserving analyzer flag: {err}"),
+            ),
+        }
+        return;
+    }
+
     match crate::image_detection::detect_animation(path, &detected_format) {
         Ok((detected_animated, frame_count, _)) => {
             let confirmed_static =
@@ -7956,6 +7986,20 @@ pub fn animation_reject_outcome(
 
     let detected_format = detected_format_for_animation(&analysis.format)?;
 
+    if matches!(detected_format, crate::image_detection::DetectedFormat::GIF) {
+        return match crate::media_meta_utils::gif_has_displayed_motion(input) {
+            Ok(false) => None,
+            Ok(true) => Some(ImgIgnoreOutcome {
+                reason: format!("Animated GIF verified — {IMG_STATIC_ONLY}"),
+                class: IMG_ANIMATED_HANDOFF,
+            }),
+            Err(err) => Some(ImgIgnoreOutcome {
+                reason: format!("GIF animation verification failed ({err}) — {IMG_STATIC_ONLY}"),
+                class: IMG_ANIMATION_AMBIGUITY,
+            }),
+        };
+    }
+
     match crate::image_detection::detect_animation(input, &detected_format) {
         Ok((true, frame_count, _)) => Some(ImgIgnoreOutcome {
             reason: format!(
@@ -8028,6 +8072,43 @@ mod tests {
     use super::*;
     use crate::types::CheckResult;
     use serial_test::serial;
+
+    #[test]
+    fn root_level_delivery_path_does_not_report_a_missing_parent() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let input = root.path().join("root-image.jpg");
+        std::fs::write(&input, b"fixture")?;
+        let output_dir = root.path().join("output");
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::sync::Mutex::new(log.reopen()?))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
+            assert_eq!(
+                resolve_output_dir_for_delivery(&input, Some(root.path()), Some(&output_dir)),
+                output_dir
+            );
+            assert_eq!(
+                crate::convert::conversion::determine_output_path_with_base(
+                    &input,
+                    root.path(),
+                    "jxl",
+                    &Some(output_dir.clone()),
+                )
+                .map_err(anyhow::Error::msg)?,
+                output_dir.join("root-image.JXL")
+            );
+            assert_eq!(path_parent_or_dot(Path::new("")), Path::new("."));
+            Ok(())
+        })?;
+        let diagnostics = std::fs::read_to_string(log.path())?;
+        assert!(!diagnostics.contains("root-image.jpg: missing or empty parent"));
+        assert!(diagnostics.contains("missing or empty parent directory"));
+        Ok(())
+    }
 
     #[test]
     fn delivery_cwd_result_preserves_observed_directory() {

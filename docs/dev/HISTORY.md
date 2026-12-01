@@ -2,7 +2,26 @@
 
 [Project overview](../../README.md) · [简体中文](../README_ZH.md) · [Changelog](../CHANGELOG.md)
 
-## What Changed
+## Version-based consolidation (2026-11-14)
+
+`main` and `nightly` started from the same consolidated v0.12.0 development
+snapshot. The version chain through v0.11.2 and original release tags keep
+their previous targets. The v0.12.0 snapshot uses the latest nightly source and
+includes the documentation updates described in the changelog.
+
+- [Previous nightly history](https://github.com/nowaytouse/modern-format-boost/commits/archive/nightly-before-version-consolidation-20261114)
+  ends at `f7b040df29d13766e0448d746299047c354b3113`.
+- [Previous main history](https://github.com/nowaytouse/modern-format-boost/commits/archive/main-before-version-consolidation-20261114)
+  ends at `a7246f34f1f847e50c12a08d88dc9e512337fb35` and retains its legacy
+  workflow, fuzzing and release documentation changes.
+
+Use the archived snapshots when comparing historical results. The v0.12.0
+snapshot contains the current desktop workflows from nightly. The old main
+workflow and corpus remain available in its archive. There are two active
+branches. Future development belongs on `nightly`; update `main` after reviewing
+the intended snapshot.
+
+## October 2026 consolidation
 
 On 2026-10-18, the owner approved consolidating `nightly` into version and
 development-phase snapshots. Its 2,252 original commits remain available in the
@@ -13,13 +32,17 @@ documentation cleanup commit: 15 commits at this boundary. This is a one-time
 history change, not a release, algorithm rollback or deletion of development work.
 Later work adds normal commits; the number is not a permanent limit.
 
-The archive ends at `589b5921e343a55c26c9edab28d8e3b9cb40939b`.
-Its branch is `archive/nightly-before-phase-squash-20261018-589b5921`.
-Existing version tags and `main` were not rewritten. The historical
+The last original snapshot is `589b5921e343a55c26c9edab28d8e3b9cb40939b`.
+The archive is now held by the annotated Git tag `archive/nightly-before-phase-squash-20261018-589b5921`, at
+`5c2e1fe2da70121774969eaad27f9fdaca0cf8f3`. This tip also includes the later CI-only archive maintenance commit.
+The active branches are `main` and `nightly`.
+Existing version tags and `main` were unchanged during the October consolidation. The historical
 `v6.4.6-pre-refactor` label is retained as a historical phase name, not reinterpreted
 as part of the current version sequence.
 
-## Snapshot Map
+**中文摘要**：原始 nightly 历史仍可通过同名归档标签查看。标签保留原始快照及其后的 CI 维护提交，常用分支保留 `main` 与 `nightly`。
+
+## October Snapshot Map
 
 Each consolidated snapshot has exactly the same tracked file tree as its original
 source commit. Commit messages carry the full `Original-Snapshot`,
@@ -44,7 +67,7 @@ phase commits do not reproduce those signatures or claim new test results.
 | Native guide, diagnostics and cleanup receipts | `cf848853` | `85324cfc` |
 | Gate isolation, exhaustive JPEG search and result reporting | `589b5921` | `14e84b43` |
 
-The final documentation cleanup follows these snapshots as an ordinary commit.
+The original documentation cleanup followed these snapshots as an ordinary commit in the archived history.
 Omitted patch tags remain available at their original targets; selecting phase
 endpoints does not move tags or erase the intervening archived commits.
 

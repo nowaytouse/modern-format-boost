@@ -1098,7 +1098,7 @@ pub const JXL_DEFAULT_EFFORT: u8 = 7;
 pub const JXL_DEEP_EFFORT: u8 = 8;
 /// Lossless-only high-effort setting.
 pub const JXL_EXPERIMENTAL_LOSSLESS_EFFORT: u8 = 11;
-/// Not selected by automatic defaults; explicit user targets may still use e9.
+/// Historical E9 identifier; complete pixel and JPEG searches include this effort.
 pub const JXL_DISABLED_EFFORT: u8 = 9;
 /// Runtime JXL policy: default mode emits `e7`; ultimate mode emits production `e10`.
 #[must_use]
@@ -3582,7 +3582,8 @@ pub const PNG_CHUNK_PLTE: &[u8] = b"PLTE";
 pub const PNG_CHUNK_IDAT: &[u8] = b"IDAT";
 pub const PNG_CHUNK_IEND: &[u8] = b"IEND";
 pub const PNG_CHUNK_TRNS: &[u8] = b"tRNS";
-pub const AVIF_MEME_MIN_QUALITY: u8 = 0;
+/// Minimum color quality accepted by avifenc in progressive mode.
+pub const AVIF_MEME_MIN_QUALITY: u8 = 10;
 pub const MAX_AVIF_BOXES: u32 = 2048;
 
 #[cfg(test)]

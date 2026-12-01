@@ -237,7 +237,7 @@ fn photos_pipeline_debug_benchmark() -> anyhow::Result<()> {
         anyhow::ensure!(output.status.success(), "Photos asset count failed");
         Ok(String::from_utf8(output.stdout)?.trim().parse()?)
     };
-    let before = (count <= 1000).then(&count_assets).transpose()?;
+    let before = (count <= 1000).then(count_assets).transpose()?;
 
     // Keep synthetic inputs and the report after any failed or uncertain import.
     let scratch = crate::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
@@ -302,7 +302,7 @@ fn photos_pipeline_debug_benchmark() -> anyhow::Result<()> {
     validate_fast_img_marker_output_hashes(&marker)?;
     let started = std::time::Instant::now();
     let import = import_marker_outputs_with_photos_checkpoint_in_library(
-        &marker,
+        &mut marker,
         &output_paths,
         false,
         |uuids| query_osxphotos_asset_probes_from_library(uuids, &library),
@@ -340,10 +340,11 @@ fn photos_pipeline_debug_benchmark() -> anyhow::Result<()> {
         );
     }
 
-    // Resume from the original marker, before it held any imported UUID proof.
+    // Resume using the same caller-owned marker, including its submission and
+    // UUID checkpoints; a returned handle must not replace that authority.
     let resume_started = std::time::Instant::now();
     let resumed = import_marker_outputs_with_photos_checkpoint_in_library(
-        &marker,
+        &mut marker,
         &output_paths,
         true,
         |uuids| query_osxphotos_asset_probes_from_library(uuids, &library),
@@ -385,7 +386,8 @@ fn photos_pipeline_debug_benchmark() -> anyhow::Result<()> {
         "photos_count_after_resume": after_resume,
         "unique_uuids": imported_uuids.len(),
         "sources_and_outputs_retained": true,
-        "marker_path": crate::pipeline::verification::marker_path_for_working_copy(&working_copy),
+        "marker_database_path": crate::db::fast_img_store::database_path()?,
+        "marker_working_copy": working_copy,
     });
     let mut file = std::fs::File::create_new(scratch.join("report.json"))?;
     serde_json::to_writer_pretty(&mut file, &report)?;

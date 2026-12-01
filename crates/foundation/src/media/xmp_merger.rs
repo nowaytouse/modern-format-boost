@@ -209,36 +209,10 @@ fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
 }
 
 fn png_has_c2pa_chunk(path: &Path) -> Result<bool> {
-    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    let total_len = std::fs::metadata(path)?.len();
-    let mut file = std::fs::File::open(path)?;
-    let mut signature = [0_u8; 8];
-    file.read_exact(&mut signature)?;
-    if &signature != PNG_SIGNATURE {
-        bail!("invalid PNG signature while probing protected provenance");
-    }
-
-    loop {
-        let mut header = [0_u8; 8];
-        file.read_exact(&mut header)?;
-        let payload_len = u64::from(u32::from_be_bytes([
-            header[0], header[1], header[2], header[3],
-        ]));
-        let chunk_type = &header[4..8];
-        let end = file
-            .stream_position()?
-            .checked_add(payload_len)
-            .and_then(|value| value.checked_add(4))
-            .filter(|end| *end <= total_len)
-            .ok_or_else(|| anyhow::anyhow!("truncated PNG provenance chunk"))?;
-        if chunk_type == b"caBX" {
-            return Ok(true);
-        }
-        if chunk_type == b"IEND" {
-            return Ok(false);
-        }
-        file.seek(SeekFrom::Start(end))?;
-    }
+    Ok(crate::image::png_validation::has_matching_chunk(
+        path,
+        |kind| kind == b"caBX",
+    )?)
 }
 
 const C2PA_BMFF_UUID: [u8; 16] = [
@@ -1576,6 +1550,49 @@ impl XmpMerger {
         })
     }
 
+    pub(crate) fn combined_xmp_packet(
+        xmp_path: &Path,
+        media_path: &Path,
+        xmp_hash: &str,
+    ) -> Result<tempfile::TempPath> {
+        let packet = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+            "modern_xmp_packet",
+            Some(".mfb-modern-xmp-"),
+            Some(".xmp"),
+        )?
+        .into_temp_path();
+        std::fs::copy(xmp_path, &packet).context("failed to stage XMP sidecar")?;
+        anyhow::ensure!(
+            crate::common_utils::calculate_blake3_hash(&packet)? == xmp_hash,
+            "XMP sidecar changed while staging native merge"
+        );
+        // Create only missing tags; rewriting sidecar GPS rationals loses precision.
+        let mut command = ExiftoolBuilder::new()
+            .tags_from_file(media_path)
+            .arg("-XMP:all")
+            .arg("-n")
+            .arg("-wm")
+            .arg("cg")
+            .overwrite_original()
+            .input(&packet)
+            .build();
+        let output = crate::process_runner::run_command_with_liveness_timeout(
+            &mut command,
+            Duration::from_secs(120),
+            crate::process_runner::image_process_hard_timeout(),
+            "modern container XMP packet overlay",
+        )?;
+        anyhow::ensure!(
+            output.status.success(),
+            "failed to preserve existing XMP fields in staged sidecar: {}",
+            crate::infra::logging::combined_tool_output(
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr)
+            )
+        );
+        Ok(packet)
+    }
+
     /// Merge a sidecar into AVIF/HEIC/WebP/JP2 using the format-aware `ExifTool`
     /// writer, then commit only after a before/after proof succeeds. This keeps
     /// the positive native path for modern containers while retaining a strict
@@ -1599,42 +1616,7 @@ impl XmpMerger {
             .context("failed to hash XMP sidecar before modern merge")?;
         let before = Self::capture_modern_container_proof(media_path, format)?;
         let merged_packet = if before.has_xmp {
-            let packet = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-                "modern_xmp_packet",
-                Some(".mfb-modern-xmp-"),
-                Some(".xmp"),
-            )?
-            .into_temp_path();
-            std::fs::copy(xmp_path, &packet).context("failed to stage XMP sidecar")?;
-            anyhow::ensure!(
-                crate::common_utils::calculate_blake3_hash(&packet)? == xmp_hash,
-                "XMP sidecar changed while staging native merge"
-            );
-            // Create only missing tags; rewriting sidecar GPS rationals loses precision.
-            let mut command = ExiftoolBuilder::new()
-                .tags_from_file(media_path)
-                .arg("-XMP:all")
-                .arg("-n")
-                .arg("-wm")
-                .arg("cg")
-                .overwrite_original()
-                .input(&packet)
-                .build();
-            let output = crate::process_runner::run_command_with_liveness_timeout(
-                &mut command,
-                Duration::from_secs(120),
-                crate::process_runner::image_process_hard_timeout(),
-                "modern container XMP packet overlay",
-            )?;
-            anyhow::ensure!(
-                output.status.success(),
-                "failed to preserve existing XMP fields in staged sidecar: {}",
-                crate::infra::logging::combined_tool_output(
-                    &String::from_utf8_lossy(&output.stdout),
-                    &String::from_utf8_lossy(&output.stderr)
-                )
-            );
-            Some(packet)
+            Some(Self::combined_xmp_packet(xmp_path, media_path, &xmp_hash)?)
         } else {
             None
         };
@@ -2223,7 +2205,12 @@ impl XmpMerger {
         _xmp: Option<(filetime::FileTime, filetime::FileTime)>,
     ) {
         if let Some((atime, mtime)) = original
-            && let Err(e) = filetime::set_file_times(media_path, atime, mtime)
+            && let Err(e) = std::fs::set_times(
+                media_path,
+                std::fs::FileTimes::new()
+                    .set_accessed(atime.into())
+                    .set_modified(mtime.into()),
+            )
         {
             crate::media_conversion_gate::delivery_metadata_path_audit(
                 "delivery_metadata_xmp",
@@ -2983,7 +2970,11 @@ mod tests {
 
         let source_hash = crate::common_utils::calculate_blake3_hash(&media)?;
         let sanitized = temp.path().join("synthetic-hdr-sanitized.avif");
-        crate::image::fast_img::prepare_existing_avif_meme_candidate(&media, &sanitized)?;
+        crate::image::fast_img::prepare_existing_avif_meme_candidate(
+            &media,
+            &sanitized,
+            crate::infra::runtime_config::AvifMetadataPolicy::Clear,
+        )?;
         assert_eq!(
             crate::common_utils::calculate_blake3_hash(&media)?,
             source_hash,

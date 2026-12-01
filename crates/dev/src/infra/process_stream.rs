@@ -436,12 +436,7 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-fn push_line<F: FnMut(&str)>(
-    _buffer: &mut String,
-    line: &str,
-    stats: &mut ProcessorStats,
-    line_handler: &mut F,
-) {
+fn push_line<F: FnMut(&str)>(line: &str, stats: &mut ProcessorStats, line_handler: &mut F) {
     let mut line = line.trim_end_matches('\r').to_string();
     if let Some(pos) = line.rfind('\r') {
         line = line[pos + 1..].to_string();
@@ -455,17 +450,35 @@ fn push_line<F: FnMut(&str)>(
 }
 
 fn push_chunk_log_lines<F: FnMut(&str)>(
-    buffer: &mut String,
-    chunk: &str,
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
+    eof: bool,
     stats: &mut ProcessorStats,
     line_handler: &mut F,
-) {
-    buffer.push_str(chunk);
-    while let Some(pos) = buffer.find('\n') {
-        let line = buffer[..pos].to_string();
-        buffer.replace_range(..=pos, "");
-        push_line(buffer, &line, stats, line_handler);
+) -> io::Result<()> {
+    buffer.extend_from_slice(chunk);
+    let complete = if eof {
+        buffer.len()
+    } else if let Some(end) = buffer.iter().rposition(|&byte| byte == b'\n') {
+        end + 1
+    } else {
+        return Ok(());
+    };
+    let mut first_error = None;
+    for bytes in buffer[..complete].split(|&byte| byte == b'\n') {
+        match std::str::from_utf8(bytes) {
+            Ok(line) => push_line(line, stats, line_handler),
+            Err(error) if first_error.is_none() => {
+                first_error = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("child output contains invalid UTF-8: {error}"),
+                ));
+            }
+            Err(_) => {}
+        }
     }
+    drop(buffer.drain(..complete));
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(unix)]
@@ -508,7 +521,7 @@ where
     P: FnMut(ChildProcessObservation),
 {
     use std::io;
-    use std::os::unix::io::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
 
     let mut log_file = open_stream_log(log_path, "open PTY stream log")?;
     let mut master_fd: libc::c_int = 0;
@@ -525,6 +538,18 @@ where
     if ret != 0 {
         bail!("openpty failed");
     }
+    let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let slave_file = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    // A worker retaining its own PTY master can block forever after its launcher exits.
+    for descriptor in [master_file.as_raw_fd(), slave_file.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        if flags < 0
+            || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("restrict PTY descriptors to the launcher");
+        }
+    }
 
     let winsize = pty_winsize();
     let ioctl_ret = unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &winsize) };
@@ -532,15 +557,13 @@ where
         eprintln!("[PROCESS] PTY winsize sync failed");
     }
 
-    let stderr_fd = unsafe { libc::dup(slave_fd) };
-    if stderr_fd < 0 {
-        bail!("dup PTY slave failed");
-    }
-    let stdout = unsafe { Stdio::from_raw_fd(slave_fd) };
-    let stderr = unsafe { Stdio::from_raw_fd(stderr_fd) };
+    let stderr = Stdio::from(slave_file.try_clone().context("duplicate PTY slave")?);
+    let stdout = Stdio::from(slave_file);
 
     let mut command = Command::new(&cmd[0]);
     apply_env_overrides(&mut command, env_overrides);
+    foundation::infra::production_lock::inherit_active_lease(&mut command)
+        .context("attach active production task lease to PTY subprocess")?;
     let mut child = command
         .args(&cmd[1..])
         .stdout(stdout)
@@ -550,17 +573,16 @@ where
     let pid = child.id();
     observer(ChildProcessObservation::Spawned { pid });
 
-    let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
     let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
     if flags >= 0 {
         let _ = unsafe { libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     }
     let mut stats = ProcessorStats::default();
-    let mut output_tail = String::new();
-    let mut log_buffer = String::new();
+    let mut log_buffer = Vec::new();
     let mut last_heartbeat = Instant::now();
     let mut buf = [0u8; 16 * 1024];
     let mut log_write_error = None;
+    let mut decoding_error = None;
     let mut emit_line = |line: &str| {
         if let Some(file) = log_file.as_mut() {
             remember_log_write_error(writeln!(file, "{line}"), &mut log_write_error);
@@ -583,16 +605,10 @@ where
             }
             Ok(n) => {
                 let chunk = &buf[..n];
-                let text = String::from_utf8_lossy(chunk);
-                output_tail.push_str(&text);
-                if output_tail.len() > 50_000 {
-                    let mut start = output_tail.len() - 50_000;
-                    while !output_tail.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    output_tail = output_tail[start..].to_string();
-                }
-                push_chunk_log_lines(&mut log_buffer, &text, &mut stats, &mut emit_line);
+                remember_log_write_error(
+                    push_chunk_log_lines(&mut log_buffer, chunk, false, &mut stats, &mut emit_line),
+                    &mut decoding_error,
+                );
             }
             Err(err)
                 if matches!(
@@ -627,18 +643,18 @@ where
         }
     }
 
-    if !log_buffer.trim().is_empty() {
-        let final_line = log_buffer.clone();
-        push_line(&mut log_buffer, &final_line, &mut stats, &mut emit_line);
-    }
-    for line in output_tail.lines() {
-        ingest_stats_line(&mut stats, &strip_ansi_escapes(line));
-    }
+    remember_log_write_error(
+        push_chunk_log_lines(&mut log_buffer, &[], true, &mut stats, &mut emit_line),
+        &mut decoding_error,
+    );
 
     let status = child.wait().context("wait for pty child")?;
     observer(ChildProcessObservation::Exited { pid, status });
     stats.exit_code = delegated_exit_code(status, &cmd[0], "stream_process_with_pty");
-    finish_log_writes(log_write_error, "write PTY child output log")?;
+    if let Some(error) = decoding_error {
+        remember_log_write_error(Err(error), &mut log_write_error);
+    }
+    finish_log_writes(log_write_error, "capture PTY child output")?;
     Ok(stats)
 }
 
@@ -737,6 +753,8 @@ where
     let mut log_file = open_stream_log(log_path, "open process stream log")?;
     let mut command = Command::new(&cmd[0]);
     apply_env_overrides(&mut command, env_overrides);
+    foundation::infra::production_lock::inherit_active_lease(&mut command)
+        .context("attach active production task lease to streaming subprocess")?;
     let child = command
         .args(&cmd[1..])
         .stdout(Stdio::piped())
@@ -903,9 +921,7 @@ mod tests {
     #[test]
     fn test_push_line_strips_terminal_title_and_color_sequences_before_stats() {
         let mut stats = ProcessorStats::default();
-        let mut buffer = String::new();
         push_line(
-            &mut buffer,
             "\x1b]0;00s\x07\x1b[33mSkipped: 2\x1b[0m",
             &mut stats,
             &mut |_| {},
@@ -916,14 +932,94 @@ mod tests {
     #[test]
     fn test_push_line_keeps_pty_crlf_content() {
         let mut stats = ProcessorStats::default();
-        let mut buffer = String::new();
         let mut handled = Vec::new();
 
-        push_line(&mut buffer, "first\r", &mut stats, &mut |line| {
+        push_line("first\r", &mut stats, &mut |line| {
             handled.push(line.to_string());
         });
 
         assert_eq!(handled, vec!["first".to_string()]);
+    }
+
+    #[test]
+    fn utf8_chunk_boundaries_preserve_control_lines_and_eof_counts() {
+        let marker = "MFB_TOOL_SNAPSHOT={\"schema_version\":1,\"state\":\"ready\",\"manifest_path\":\"/tmp/归档/日本語.json\",\"message\":\"中文 日本語 📷\"}";
+        let input = format!(
+            "\x1b[33mSkipped: 2\x1b[0m\r\n{marker}\r\nFailed: 1\nIgnored: 0\nUnprocessed: 0\nSucceeded: 3"
+        );
+        for split in 0..=input.len() {
+            let mut buffer = Vec::new();
+            let mut stats = ProcessorStats::default();
+            let mut handled = Vec::new();
+            let mut capture = |line: &str| handled.push(line.to_owned());
+            push_chunk_log_lines(
+                &mut buffer,
+                &input.as_bytes()[..split],
+                false,
+                &mut stats,
+                &mut capture,
+            )
+            .unwrap();
+            push_chunk_log_lines(
+                &mut buffer,
+                &input.as_bytes()[split..],
+                false,
+                &mut stats,
+                &mut capture,
+            )
+            .unwrap();
+            push_chunk_log_lines(&mut buffer, &[], true, &mut stats, &mut capture).unwrap();
+            assert!(buffer.is_empty());
+            assert_eq!(
+                handled,
+                [
+                    "Skipped: 2",
+                    marker,
+                    "Failed: 1",
+                    "Ignored: 0",
+                    "Unprocessed: 0",
+                    "Succeeded: 3"
+                ]
+            );
+            assert_eq!(
+                (stats.succeeded, stats.skipped, stats.ignored, stats.failed),
+                (3, 2, 0, 1)
+            );
+            assert_eq!(stats.unprocessed, Some(0));
+            assert!(stats.counts_complete());
+        }
+    }
+
+    #[test]
+    fn malformed_utf8_is_reported_without_rewriting_control_fields() {
+        let mut buffer = Vec::new();
+        let mut stats = ProcessorStats::default();
+        let mut handled = Vec::new();
+        let mut capture = |line: &str| handled.push(line.to_owned());
+        let error = push_chunk_log_lines(
+            &mut buffer,
+            b"MFB_TOOL_SNAPSHOT={\"message\":\"\xff\"}\nFailed: 1\n",
+            false,
+            &mut stats,
+            &mut capture,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(stats.failed, 1);
+        push_chunk_log_lines(
+            &mut buffer,
+            b"MFB_TOOL_SNAPSHOT=\xf0\x9f",
+            false,
+            &mut stats,
+            &mut capture,
+        )
+        .unwrap();
+        let error =
+            push_chunk_log_lines(&mut buffer, &[], true, &mut stats, &mut capture).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(buffer.is_empty());
+        assert_eq!(handled, ["Failed: 1"]);
+        assert_eq!(stats.reported, [false, false, false, true]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -971,6 +1067,100 @@ mod tests {
         let log = std::fs::read_to_string(log_path)?;
         assert!(log.contains("first"));
         assert!(log.contains("second"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_disconnect_subprocess() -> Result<()> {
+        let Some(role) = std::env::var_os("MFB_TEST_PTY_DISCONNECT_ROLE") else {
+            return Ok(());
+        };
+        let directory =
+            std::path::PathBuf::from(std::env::var_os("MFB_TEST_PTY_DISCONNECT_DIR").unwrap());
+        if role == "launcher" {
+            let command = vec![
+                std::env::current_exe()?.to_string_lossy().into_owned(),
+                "--exact".to_owned(),
+                format!(
+                    "{}::pty_disconnect_subprocess",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--nocapture".to_owned(),
+            ];
+            stream_process_with_pty_with_env(
+                &command,
+                None,
+                &[("MFB_TEST_PTY_DISCONNECT_ROLE", Some("worker"))],
+                |_| {},
+                || {},
+            )?;
+            return Ok(());
+        }
+        assert_eq!(role, "worker");
+        assert_eq!(unsafe { libc::isatty(1) }, 1);
+        assert_eq!(unsafe { libc::isatty(2) }, 1);
+        let mut inherited_ttys = Vec::new();
+        for entry in std::fs::read_dir("/dev/fd")? {
+            let entry = entry?;
+            let fd = entry.file_name().to_string_lossy().parse::<i32>()?;
+            if fd > 2 && unsafe { libc::isatty(fd) } == 1 {
+                inherited_ttys.push(fd);
+            }
+        }
+        std::fs::write(directory.join("ready"), std::process::id().to_string())?;
+        unsafe { libc::alarm(5) };
+        while !directory.join("release").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let disconnected = io::stderr().write_all(&vec![b'x'; 1024 * 1024]).is_err();
+        std::fs::write(
+            directory.join("result"),
+            format!("{disconnected}:{inherited_ttys:?}"),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_worker_does_not_keep_terminal_alive_after_launcher_exit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut launcher = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                &format!(
+                    "{}::pty_disconnect_subprocess",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--nocapture",
+            ])
+            .env("MFB_TEST_PTY_DISCONNECT_ROLE", "launcher")
+            .env("MFB_TEST_PTY_DISCONNECT_DIR", temp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !temp.path().join("ready").exists() {
+            if Instant::now() >= deadline {
+                launcher.kill()?;
+                launcher.wait()?;
+                bail!("PTY worker did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        launcher.kill()?;
+        launcher.wait()?;
+        std::fs::write(temp.path().join("release"), b"go")?;
+        while !temp.path().join("result").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = std::fs::read_to_string(temp.path().join("result"))
+            .context("worker remained blocked on its disconnected PTY")?;
+        assert_eq!(
+            result, "true:[]",
+            "worker inherited terminal descriptors or could still write after launcher exit"
+        );
         Ok(())
     }
 

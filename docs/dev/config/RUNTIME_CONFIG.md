@@ -38,14 +38,14 @@ img config path
 img config init ./preferences.json
 img --config /path/to/preferences.json config show --effective
 img run /path/to/images --allow-database --quality-heuristic
-img fast-img /path/to/images --jpeg-effort 11 --fallback-policy strict
+img fast-img /path/to/images --jpeg-effort-search adaptive --jpeg-effort 8
 img run /path/to/images --jxl-effort 8
-img run /path/to/images --jxl-effort-search adaptive --jxl-effort 8 --quality-search fixed
+img run /path/to/images --jxl-effort 8 --jxl-distance 0.4
 img fast-img /path/to/images --jpeg-effort-search adaptive --jpeg-effort 11
 img run /path/to/images --jpeg-effort-search full
 img fast-img /path/to/images --jpeg-effort-search full
-img fast-img /path/to/images --strategy avif --quality-search fixed --avif-quality 80 --avif-speed 6
-img --avif-quality 10 --avif-speed 0 config show --effective
+img fast-img /path/to/images --strategy avif --avif-speed 6
+img --avif-speed 0 config show --effective
 img fast-img /path/to/images --fallback-policy same-semantics --tool-policy single
 img fast-img /path/to/images --shortest-path --photos-backend native \
   --photos-import-root Archive --photos-album-name Family \
@@ -92,113 +92,97 @@ the app. Its workflow context is the selected operation, not a promise that a
 particular file has already passed a Gate. Actual configuration and per-file
 evidence remain available through settings, run details and history.
 
-- **D: pixel distance.** `img.jxl_distance` is nullable: omission or `null` keeps
-  the existing source/mode decision. An explicit value must be finite in 0..25.
-  It can adjust an eligible legacy-lossy pixel encode, not relax a protected
-  source's fidelity contract. PNG and confirmed-lossless input keep D0; JPEG
-  uses reversible reconstruction. Existing modern-lossy/container retention
-  remains in force. These are private policy decisions, not broken-media errors.
-- **E: encoder effort.** `img.jxl_effort` is nullable: Normal uses E7,
-  Ultimate/archive E10, and PNG E10 unless explicitly overridden. JPEG uses its
-  independent manual `img.jpeg_effort`, initially E11. Explicit supported efforts do not
-  change D, media routing, metadata policy or verification.
-- **D exploration.** `quality_search=adaptive` is the default and requests search
-  only where source and size admission permit. Explicit `mode-default` retains the existing
-  Ultimate/explore/non-archive trigger. `fixed` disables D search; `adaptive`
-  requests it only where source and size admission permit. D0 is the baseline;
-  ladder screening, finalist verification and refinement use the same selected
-  E. The algorithm prefers the lowest fitting D, not the smallest file at any D.
-  Explicit `adaptive` leaves a saved manual D inactive without overwriting it.
-  `mode-default` retains the manual D where the historical route does not explore.
-- **E exploration.** `jxl_effort_search=adaptive` is the default. It
-  compares verified pure-media payloads at one quality within the bounded E
-  candidate range. Equal payloads prefer lower E. This is not low-E assistance
-  for high-E D search and is not a speed guarantee. With both searches enabled,
-  E is selected first, then D is explored in that single E domain. A Normal E7
-  policy ceiling may admit only E7; automatic does not invent a wider domain.
-  Select `fixed` explicitly to use one manual effort.
+- **Pixel JXL effort.** With no override, direct effort comparison and Fast
+  JXL lossless pixel encoding at D0 evaluate every effort from E1 through E10.
+  `img.jxl_effort` optionally limits the continuous range to E1 through the
+  selected ceiling (E2–E10). Saved E11 pixel ceilings migrate to E10; new CLI
+  requests for pixel E11 are rejected. Quality probes use their own single effort
+  domain. Equal candidate sizes prefer lower E. Old sparse pixel-search
+  checkpoints retain their original contract and cannot certify a new full
+  search.
+- **Pixel JXL distance.** `img.jxl_distance` is an optional fidelity bound.
+  Zero requires exact output and effort still adapts. Positive values from
+  0.001 through 25 cap the guarded lossy search for eligible inputs. PNG and
+  confirmed-lossless inputs keep D0, and JPEG uses reversible reconstruction.
+  Without a bound, the source policy determines the search domain.
 
-Fast JXL has JPEG E comparison, not pixel D controls.
-Ordinary IMG and Fast JXL share `jpeg_effort_search` with three choices:
+Fast JXL also performs reversible JPEG comparison. Ordinary IMG and Fast JXL share
+`jpeg_effort_search`:
 
-- `fixed`: manual opt-out; use `jpeg_effort`, initially E11.
-- `adaptive`: compare the selected E and the lower members of E1/E7/E8/E10/E11.
-  This bounded comparison does not promise the minimum across all levels.
-- `full` (default): independently encode E1 through E11, apply the same delivery metadata
-  policy, then compare complete JXL file bytes, not image payload alone. Ignore
-  the saved `jpeg_effort`; equal sizes retain the lower E. The first candidate and
-  every smaller contender need exact JPEG reconstruction proof. Larger/tied
-  candidates cannot beat that proven winner and do not need another decode for
-  selection. Reuse the winning file; final metadata and delivery Gates still run.
+- `adaptive`: continuous comparison from E1 through `jpeg_effort` (E2–E11).
+- `full` (default): compare every effort from E1 through E11 using complete
+  metadata-enriched JXL size. Equal sizes prefer lower E. An explicit CLI
+  effort ceiling requires adaptive comparison.
 
-Full comparison usually takes more work than a single E11 transcode. No
-Effort equivalence or monotonic size assumption is used. Failure, cancellation,
-unsupported E or changing source/sidecar/tool aborts the search without claiming
-an all-level minimum. Full mode disables parameter-changing compatibility and
-repair retries, even when permitted by `fallback_policy`; fixed/adaptive retain
-their existing recovery rules. A failed full search preserves the original.
-Explicit saved choices are preserved, not forcibly migrated. Resetting GUI
-overrides inherits the current typed configuration; old files that explicitly
-request `fixed` remain manual. Defaults are shared by CLI and direct engine calls.
+The winning file must reconstruct the exact JPEG before reuse. Full comparison
+stops if a required effort fails and keeps its independent delivery checks.
+Existing static JXL inputs with exact JPEG reconstruction enter the full
+E1–E11 comparison. Both the original and the selected JXL must reconstruct the
+same complete JPEG. A replacement must preserve displayed samples, embedded
+metadata and ancillary container boxes. If no candidate offers a size benefit,
+local delivery retains the valid input. Fast JXL Photos delivery stages that
+input unchanged and uses the normal delivery and source-deletion gates.
+Existing JXL delivery prepares its reserved output's nested parent directory
+before atomic publication. Reconstruction, candidate, or metadata failures
+retain the original.
+
 Fast AVIF keeps its own Q search and locator/final Speed domains; JXL D/E does
 not substitute for Q/Speed. Its metadata policy is separate from archival JXL.
 
-- **Fast AVIF fixed Q.** `img.avif_quality` accepts integers 10..100 (default 100).
-  The existing progressive-output policy requires Q at least 10; the encoder's
-  general non-progressive 0..100 range is not this route's supported range.
-  It is active only when `img.quality_search=fixed`; the selected Q is probed once
-  in the final speed domain, not silently lowered on failure or oversize. With
-  `mode-default` or `adaptive`, the stored Q is inactive and the existing bounded
-  search starts at Q100. A true-lossless candidate may still be accepted first
-  for a confirmed-lossless source; existing AVIF retains its no-reencode route.
+- **Fast AVIF Q search.** The bounded search starts at Q100. Confirmed-lossless
+  input can first qualify for true-lossless output. A verified progressive AVIF
+  may keep its existing encoded media. Non-progressive normalization must pass
+  exact full-sample and payload-budget checks. After a Q100 sample mismatch,
+  eligible complete 8-bit JFIF input can retry at the same quality and speed with
+  an RGB identity matrix, subject to the existing structure, sample, metadata
+  and delivery checks.
 - **Fast AVIF final Speed.** `img.avif_speed` accepts integers 0..10 (default 0,
   slowest; 10 is fastest). It applies to true-lossless probes, final-domain Q
-  probes and refinement. The existing fast locator remains Speed6; its temporary
-  candidate is discarded and its coordinate must be re-probed at the selected
-  final Speed. This is a speed selection, not Speed exploration or a JXL E value.
+  probes and refinement. The fast locator remains Speed6. A different final
+  Speed requires a fresh probe at the selected coordinate. At final Speed6,
+  repeated coordinates reuse same-run evidence only while the candidate bytes,
+  input, and effective encoder parameters still match. Final delivery checks
+  run independently. This selects encoding Speed.
   No runtime or compression benefit is guaranteed by changing it.
+- **Fast AVIF metadata intent.** `img.avif_metadata_policy` explicitly records the
+  existing private `clear` policy. It is the only supported value; `preserve`,
+  unknown values and null are rejected. `--avif-metadata-policy clear` is scoped
+  to Fast AVIF and configuration inspection. The resolved policy binds candidate
+  preparation, publication, existing-AVIF custody, local Gate 1 and policy version
+  4 in recovery evidence. Version 3 output requires fresh progressive proof
+  before reuse. An AVIF extension alone never authorizes clearing.
+  The native Fast AVIF settings show this effective intent read-only, with
+  separate loading, unavailable and unsupported states. Standard JXL retains its
+  preservation policy. Removable metadata clearing does not waive pixel, color,
+  HDR, filesystem-property or source/sidecar deletion proofs.
+  Fast AVIF retains inputs with embedded ICC profiles under Clear until color
+  equivalence after profile removal can be established. A previously recorded
+  output also needs a fresh source-profile check before reuse or import.
+  Final verification independently repeats the check before source cleanup.
 
-`--avif-quality` and `--avif-speed` are valid for `img fast-img --strategy avif`
-and `img config` inspection, not ordinary IMG, Fast JXL or unrelated commands.
-The launcher uses `--img-avif-quality` and `--img-avif-speed` in Fast AVIF mode.
-Explicit Speed0 survives all boundaries. Q100 is the encoder's highest quality
-setting, not a guarantee of RGB mathematical losslessness for arbitrary inputs.
-All existing health, pixel, payload-size, metadata and delivery checks remain
-mandatory; a fixed Q request can fail them and must preserve the source.
+Use `--avif-speed` with `img fast-img --strategy avif` or configuration inspection.
+The launcher exposes the corresponding `--img-avif-speed`. This setting sets the
+final comparison domain. Each Q candidate still needs its normal proof.
 
 CLI flags and GUI preferences enter the same typed resolver. Existing
 `--explore`, `--match-quality`, `--ultimate` and `--archive` interfaces are not
 retired by this work. Explicit typed search preferences control their own
 algorithm; they do not remove source admission, size or delivery checks.
 
+An older JSON file with fixed JPEG search resolves to full comparison. The
+retired pixel search choices resolve to adaptive comparison. The effective
+configuration omits the former AVIF quality override. A saved positive JXL
+distance below 0.001 resolves to D0 to preserve its stricter fidelity bound.
+Historical receipts keep their saved settings for inspection.
+
 ### Native GUI Overrides
 
-The gear button shows the current image workflow, a standard Video tab,
-Photos settings and Performance settings. Standard and Fast IMG retain
-independent JPEG transcoding effort (1 through 11), fallback,
-quality heuristic and database overrides. Standard IMG preferences are never
-copied into Fast IMG on read; each workflow uses its own saved overrides and the
-backend's effective configuration. Existing independent preferences stay intact.
-Fast AVIF adds **Manual quality** with a Q10..100 input and a Speed0..10 popup.
-Automatic or inherited AVIF-rule selection disables the Q input without deleting
-its saved value. Selecting manual quality reactivates it. Reset removes only the
-GUI overrides; effective source loading and validation still use the same worker
-resolver as execution. These controls are absent from standard IMG and Fast JXL.
-The ordinary Image tab keeps D and E values separate from their independent
-exploration checkboxes. E-only remains available without D exploration; D-only
-does not silently search E. Inactive fixed-D drafts remain saved, while D search
-uses the policy's D0 baseline. Fast JXL shows JPEG E, not pixel D; Fast AVIF shows
-its separate quality selection. Each workflow retains independent preferences.
-The ordinary labels use quality (D), compression level (E) and lossless JPEG
-transcoding rather than algorithm names. When E comparison is enabled, the
-numeric control is labelled "Compare up to level (E)" instead of implying a final
-effort. Turning it off restores the fixed-level label without changing the
-saved value or worker arguments. Unspecified D/E display "Follow archive rules"
-only after configuration is known; a failed lookup remains unknown.
-The D checkbox distinguishes the inherited conditional policy from an explicit
-automatic choice, and accessible labels follow the same visible state.
-An unchanged inherited control does not save an override;
-explicit selection retains one, and reset removes it without changing JSON.
+The gear button keeps separate settings for standard IMG, Fast JXL, Fast AVIF,
+Video, Photos and Performance. Standard IMG exposes pixel search ceilings.
+JPEG-reconstructible routes offer full or adaptive comparison, with an effort
+ceiling for adaptive comparison. Fast AVIF exposes the speed used for final
+quality comparison. Reset This Tab removes that tab's overrides.
+
 Search locates the original setting by localized label, section or choice. In
 Developer mode, runtime keys and flags are searchable too. Results include only
 the current workflow's applicable controls; selecting a Photos advanced parameter
@@ -206,7 +190,7 @@ reveals it without changing its value. Search and navigation preserve the draft.
 Photos exposes backend selection, expandable native/AppleScript/verification batch sizes,
 adaptive sizing with minimum/maximum/target duration, root folder, album name
 and subfolder preservation. Configuration-file overrides and standard IMG/VID failure
-policies appear in Developer mode, enabled in About. Fast IMG has its own failure
+policies appear in Developer mode, enabled under Settings → General. Fast IMG has its own failure
 handling control in Image settings, independent of the standard-mode preference. Image tool selection
 is an ordinary Image/Fast IMG processing preference.
 Video exposes HEVC/AV1 in Settings, plus an independent developer configuration
@@ -221,12 +205,33 @@ AV1 defaults to non-Apple delivery; an explicitly
 conflicting `--apple-compat` request is rejected. HEVC keeps Apple compatibility
 by default; `--no-apple-compat` still disables it. Video quality and preset are not exposed by the current
 CLI and therefore are not editable controls.
-Video settings apply only to standard `vid run` processing. Fast Video uses
-`vid fast-gif`, which does not use `vid.codec`, the standard error-mode override or
-long-video quality overrides; explicit launcher overrides and direct long-video
-quality flags there are rejected. Direct Fast VID
-configuration files can set its shared performance policy, not its GIF/AVIF
-strategy. The GUI disables the settings button for that operation.
+Video encoder settings apply to standard `vid run` processing.
+`vid fast-vid INPUT` checks GIF frames and retains the files in place.
+`vid fast-vid --shortest-path INPUT` selects Apple Photos delivery and
+uses the shared Photos checkpoint and original-resource verification. This
+is the GUI's **Import into Photos** checkbox. For a verified GIF, a new task
+replaces any misleading extension on the private import copy (video, image or
+unknown suffix) or adds a missing extension. File contents determine admission. PhotoKit receives a GIF photo resource;
+AppleScript imports the same corrected filename. Existing tasks keep their saved
+naming rules so interrupted submissions can be reconciled.
+Its receipt retains the selected source's relative path. For a marked GIF,
+Fast VID verifies the source mark and reads the complete managed Photos original
+at its saved resource ID. A receipt stores the digest of the inherited mark and,
+if Photos applied its own recognized mark during import, the digest of that value.
+For a unique valid UTF-8 XMP sidecar, Fast VID prepares a GIF with the complete
+packet embedded or merges it with existing XMP using the Tier 2 field policy.
+Sidecar fields take precedence, and embedded-only fields are preserved. Fast VID
+verifies the metadata and the source, sidecar and delivered GIF hashes. Frames,
+timing and trailing padding are preserved. Ambiguous XMP packets, a signed GIF
+requiring a rewrite, or an AAE edit without custody retain the original and its companion. Cleanup requires fresh verification of the Photos resource.
+Use `--dry-run` to preview, or `--shortest-path --retry` to continue a saved import.
+For a committed native import, continuing reads the saved Photos resource IDs and
+checks any outstanding receipts before submitting new files. If an original changes
+during the check, verification retries on the same open file and checks the full
+delivery hash. An unstable original stays pending while verified peers keep their
+receipts. Once all admitted GIFs have receipts, continuing can recheck their
+custody and finish cleanup. Additional GIFs recognized by
+the current decoder stay in place for a fresh import with `--shortest-path --no-resume`.
 Fast IMG accepts the same typed `execution.error_mode` through its own GUI override
 and launcher `--img-error-mode`. The default is `log-and-continue` (record failures,
 preserve sources and continue independent work). Fail-fast drains and checkpoints
@@ -289,14 +294,27 @@ configuration loading rather than silently choosing a policy. Files and explicit
 flags retain higher priority. `config show --effective` includes the policy's winning
 source and ordered source chain; new captured history snapshots include its winning
 source. This is not a failure-count threshold. Fast IMG encoding waves and local
-verification use this policy; Fast GIF retains its own encoding loop. Shared Photos
+verification use this policy. Shared Photos
 import error handling continues to use the resolved policy.
+
+Gate 1 treats ExifTool's exact `Bad IFD1 directory` diagnostic as a rejected
+file, after the response has been bound to the complete requested source/output
+set. In `log-and-continue`, other assets can complete the remaining checks and
+the existing isolation/reverification flow. The malformed EXIF is not repaired,
+discarded, or accepted because JPEG reconstruction succeeds. Missing or duplicate
+responses, unknown diagnostics, and tool/read failures still block shared
+verification; explicit `fail-fast` still stops at the first failed check.
+
 The launcher reads its local `local_env.json` or fallback `local_env.sh` once at
 startup, before temporary-root initialization, typed configuration installation
 and signal-handler threads. These values participate in the environment layer;
 configuration files and explicit flags still override them. Changes to local-env
 files require restarting the launcher, including interactive and watch sessions;
 active batches do not repeatedly mutate the process-wide environment.
+
+Launcher resource snapshots retain unavailable CPU, memory and disk measurements
+as unknown. System-monitor initialization errors keep their cause; dashboard
+probes report them without substituting zero or an estimated disk capacity.
 
 ### Captured Runtime Configuration
 
@@ -364,6 +382,189 @@ Neither receipt state changes independently established media counts or delivery
 proof. Storage or receipt-write failure remains an explicit launcher error after
 the child is drained, without discarding the child's reported counts or exit.
 
+Fast IMG keeps the worker's measured counts and exit code in the history summary
+when independent delivery verification or output cleanup fails afterward. The
+terminal run event carries the later failure. An unavailable verification leaves
+its integrity state and issue count unknown, and blocked cleanup remains an
+unmeasured cleanup receipt.
+
+An unavailable independent Fast IMG verifier can report a controlled cause in
+the terminal run event. The launcher preserves the verifier's cause and only
+publishes the live receipt after recording the same cause in History. The live
+result requires a matching worker run identity, normal nonzero completion,
+complete processing counts, and the corresponding unattempted cleanup receipt.
+Reopened History binds its terminal cause and cleanup receipt to the same run.
+The main window and History localize the known cause. Missing, conflicting,
+or unrecognized evidence leaves the generic result in place, and separate
+integrity failures retain priority. Raw verifier stderr is kept out of the
+terminal event. Once a verification
+result is measured, a later cleanup error does not rewrite its issue count
+or status. In checkpoint-owned output directories, cleanup can remove a
+recognized Finder `.DS_Store` when it is the only remaining entry. This
+requires the same fresh Photos custody checks as other output cleanup.
+
+If an attempted output cleanup leaves the folder, its receipt can record a
+bounded read-only inventory of the remaining regular files and their logical
+bytes, subdirectories, symbolic links, and other entries. The inventory
+ignores link targets. Unavailable or incomplete observations have unknown
+counts. A bounded relative-path sample is available in full History details
+and hidden under display privacy. The record describes what was observed
+during cleanup and carries no ownership or deletion authority.
+
+Fast IMG never sweeps the working copy by format or filename. A reserved name
+does not authorize overwriting or unlinking a file. Re-encoding an occupied
+path reserves another name. Rejected recorded media can be removed only after
+checking the exact saved path and complete digest without following links.
+The delivery gates verify the recorded media inventory. Independent verification
+reports unrelated entries, including unexpected files of the target format.
+
+If a source has an adjacent AAE adjustment file, primary media cleanup requires
+a current byte-identical AAE beside the converted output. Both AAE copies are
+retained. Photos custody covers the media and leaves the local media/AAE pair
+in place. Original-format Tier-2 delivery keeps AAE-bearing sources and their
+companions because that route has no verified companion delivery.
+
+During cleanup, the indexed Photos lookup can reuse its read-only database
+connection and prepared statements. Each removal still starts a fresh
+transaction for the exact UUID, checks the database identity and schema,
+and rereads the complete original and its quarantine attribute. Unsupported
+original layouts still use the existing verifier.
+
+Photos import resource diagnostics are sampled at most once per 30 seconds
+within an import profile. Only actual AppleScript media submissions pause
+between manifest chunks for Photos to flush its buffers. Native helper errors
+report the phase and a private diagnostic location. Raw replies and helper
+stderr are kept out of the session error.
+
+Fast IMG checks the macOS quarantine attribute on both the working copy
+and the current Photos original selected by UUID before deleting sources.
+On a byte-identical generated JXL or AVIF inside the checkpoint-bound library's
+managed originals, the exact local Photos sandbox record seen in live tests
+(`0082`, a timestamp, `Photos` or `photolibraryd`, and an empty download
+event field) is recorded on disk and does not block cleanup. The record remains
+on the original. Download, hard quarantine, unknown records and any mark on a
+working copy still block deletion. Existing import receipts remain available
+for fresh verification.
+macOS file metadata copying applies the existing xattr exclusion list even when
+native ACL and stat copying succeeds. Before Photos submission, Fast IMG clears
+quarantine only from pending, checkpoint-bound generated files and verifies
+the attribute is absent. Original-media candidates and already imported
+resources receive read-only quarantine checks. Fresh verification logs separate
+counts for working copies and Photos originals with blocking marks.
+For a Tier-2 JXL or AVIF submitted directly, the same local record is accepted
+only with a clean submitted file, an exact match of the complete managed
+original, and the saved library and UUID. The verifier reads the current
+original again before cleanup, and the worker checks the source attribute
+again before unlink. With an XMP sidecar, Fast IMG submits a verified private
+copy. A download mark on the source alone permits cleanup only with a clean
+submission receipt, fresh custody of the exact managed Photos original, and
+unchanged source and sidecar proofs. A marked direct submission, an active
+mark on the Photos original, or an unresolved historical receipt retains the
+source. The input and Photos attributes are read-only throughout cleanup.
+The final result receipt carries both location counts when quarantine is the
+sole blocker. One asset can count in both locations. Continue an existing
+Photos task to recheck its saved resource UUIDs. Starting a fresh task can
+submit new assets and does not repair attributes on existing Photos originals.
+If the working copy changed after a recorded import, resume preserves the
+existing import receipts and stops before automatic rebuild or re-import.
+
+On a mixed cleanup resume, final Gate 2 decodes outputs for remaining
+source pairs with per-pair input and tool verification. It checks the whole
+output inventory and decodes the outputs whose sources were already removed.
+All outputs receive a fresh decode in the same cache-disabled attempt.
+
+Include `fast_img_delete=info` in `RUST_LOG` to record aggregate timing for the
+final JPEG-to-JXL delete proof. The timing event carries no asset paths.
+Worker-time totals include hash reads, scratch allocation, decoder startup,
+decoder completion (including its JPEG write), and orientation/gain-map
+checks. These totals can overlap across workers. Exact JPEG reconstruction
+uses shorter initial process polling and the existing deadlines. The
+independent orientation check streams the full binary PAM raster
+from djxl. It verifies its byte count and displayed dimensions for every size.
+The intermediate raster does not serialize the source ICC as a PNG chunk. Final hashes must match the
+hashes observed during the exact roundtrip.
+
+History's file-failure details and their complete-detail copy include the
+associated worker launch and execution evidence. The recorded run, invocation
+and pipeline must match exactly, with one unique launch record; missing,
+conflicting or mismatched records remain explicitly unavailable. The details
+show the requested program, observed executable path, exact arguments and
+pre-launch binary identity, followed by independently recorded child PID and
+exit or termination signal when available. Missing process observations do not
+turn a launch request into an observed start or exit. Invalid process evidence
+does not hide a separately valid launch record. This identifies the processing
+worker. Fast IMG file failures separately record their known admission,
+encode or publication, local verification, metadata preparation, Photos
+import, or source cleanup phase. Original-format preparation reports AAE
+and XMP failures against the original path. Per-file primary and original
+source cleanup stops record the exact media path and reason
+without adding a conversion failure or claiming the source or its companion
+was retained. Older receipts leave the phase unknown. The observations do not
+identify the individual encoder or prove the current safety of the source.
+File failure details follow the actual SQLite output sequence. Repeated exact
+observations retain the first and last sequence and their occurrence count.
+Related invocations are shown only in the same run and pipeline, with the exact
+UTF-8 relative and absolute source paths present and equal. The link identifies a
+recorded location. It does not establish unchanged bytes or a common cause.
+Under display
+privacy, program names, paths and arguments stay hidden because the same worker
+can receive routine files alongside a failed file; the explicit failure details
+and recorded numeric process outcome remain available.
+
+A Fast IMG result can carry up to eight exact relative paths whose source
+bytes were re-read and matched their recorded BLAKE3 at the end of that attempt.
+History displays this fact for a file only when the output receipt and file
+diagnostic agree on the source path and worker invocation within the run.
+Paths outside this bounded observation, including older receipts, have no
+file-level proof. The recorded match does not describe the current filesystem.
+
+History actions use visible text alongside native symbols. Output viewing,
+cleanup inspection and diagnostic export are grouped separately from record
+location, copying and removal; progress and status have their own line. Viewing
+cleanup details does not delete files. Record removal retains its existing
+selection checks, preview and confirmation. Under display privacy, the copy
+button reads **Copy visible content**, including after a language change, and
+raw export remains unavailable.
+
+The legacy `cache_cleaner --purge-session-state` command refuses unscoped
+removal before opening application state, including when passed `--yes`.
+Select exact runs in Processing History or use the existing History cleanup
+preview and confirmed snapshot token. Temporary paths, progress and lock files
+are not removed by the legacy command.
+
+For a single recorded Fast IMG working copy, cleanup details can also read the
+current contents with `verify --fast-img-cleanup-inventory WORKING_COPY`.
+It reports file counts and logical bytes. Regenerable copies require the saved
+output hash, an independently re-read byte-identical source, and a complete
+history with no Photos submission or cleanup in progress. Other hash-matching
+recorded outputs remain protected for recovery. Changed or untracked contents
+remain unclassified. The scan observes up to 16,384 entries, 32 directory
+levels and 256 MiB of hash work, and reports failures without guessing. Path
+samples are bounded and hidden in display privacy. The result describes a
+read-only observation and grants no deletion authority.
+
+After verified Fast IMG Photos delivery, cleanup details also show observations
+from up to eight historical working copies with saved checkpoints for the same
+source and strategy. The history check is read-only. It reports absent, empty
+or nonempty directories and distinguishes records for recovery or local
+delivery. A saved path alone cannot establish that a directory still belongs
+to that run. Where the inventory can be read safely, it records regular file
+count and logical bytes. Display privacy hides historical paths.
+
+Current Fast IMG Photos output cleanup rechecks the admitted output directory
+identity around custody verification and before each deletion. A replacement
+at the same path cannot inherit the active cleanup. Cleanup checks for pause
+or cancellation between file transactions and before directory pruning.
+Directory pruning is limited to ancestors of recorded delivery paths.
+Unrecorded empty branches remain visible as residual directories.
+
+The native history list uses an unstriped background and a centered empty-state
+message. An empty history, a search with no matches, and records that could not
+be read have different guidance; a read error is never presented as a clean,
+empty history. The action area is separated from the records with a native
+divider and rounded system buttons. These presentation changes do not change
+stored results or the conditions for enabling actions.
+
 ### Optional Display Privacy
 
 The native **Hide routine file names and paths** preference is off by default.
@@ -399,17 +600,19 @@ remain subject to macOS behavior.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. Fast GIF keeps its own encoding loop. |
+| `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. |
 | `img.allow_database` | `false` | Permits the optional image-quality database stack. Quality inference must also be enabled. Does not suppress Photos custody verification or explicit database maintenance commands. |
 | `img.quality_heuristic` | `false` | Enables existing optional quality inference. A heuristic does not replace delivery proof. |
-| `img.jpeg_effort` | `11` | JPEG bitstream transcode effort, 1 through 11; used by fixed/adaptive, inactive in full comparison. Independent of direct pixel encoding. |
-| `img.jxl_distance` | `null` | Optional finite 0..25 pixel-distance override for policy-eligible sources; null retains the existing source/mode decision. Does not permit lossy archival of protected input. |
-| `img.jxl_effort` | `null` | Optional pixel E override; null keeps Normal E7, Ultimate/archive E10 or PNG E10. Fixed encoding uses the value; opt-in E comparison can select a different verified candidate in its bounded range. |
-| `img.jxl_effort_search` | `adaptive` | Verified E payload comparison at fixed quality, independent of D search. `fixed` is the manual opt-out. No cross-E auxiliary D screening. |
-| `img.jpeg_effort_search` | `full` | `fixed`: one selected E; `adaptive`: bounded comparison; `full`: independent E1..E11 comparison by complete metadata-enriched JXL size. Every potential winner needs exact reconstruction proof; no partial minimum on failure. |
-| `img.quality_search` | `adaptive` | Guarded standard D search or separate Fast AVIF Q search. `fixed` is the manual opt-out; explicit `mode-default` retains the historical trigger. Source/size admission remains mandatory. Not source-quality inference. |
+| `img.jpeg_effort` | `11` | Upper E2–E11 bound for adaptive reversible JPEG comparison. |
+| `img.jxl_distance` | `null` | Optional maximum D for policy-eligible pixel exploration. |
+| `img.jxl_effort` | `null` | Optional E2–E10 ceiling for pixel effort exploration; default E10. |
+| `img.jxl_effort_search` | `full` | Compare every effort at a common quality from E1 to the ceiling. Legacy `adaptive` settings migrate to `full`. |
+| `img.jpeg_effort_search` | `full` | `adaptive` compares E1 through the configured ceiling. `full` compares all E1–E11. |
+| `img.quality_search` | `adaptive` | Guarded standard D or Fast AVIF Q exploration. |
+| `img.avif_speed` | `0` | Speed 0–10 for Fast AVIF final comparison. |
+| `img.avif_metadata_policy` | `clear` | Explicit private Fast AVIF removable-metadata policy; currently the only supported value. Does not change standard JXL preservation or authorize source/sidecar deletion. |
 | `img.fallback_policy` | `strict` | `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
-| `vid.codec` | `hevc` | Standard video-run output codec, `hevc` or `av1`. VID `--codec` overrides the file and marks its source CLI. Does not select the Fast GIF strategy. |
+| `vid.codec` | `hevc` | Standard video-run output codec, `hevc` or `av1`. VID `--codec` overrides the file and marks its source CLI. |
 | `tools.policy` | `fallback` | `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
 | `tools.paths` | `{}` | Tool-name to absolute executable-path overrides, also accepted as repeated `--tool NAME=PATH` flags. Existing tool health checks still apply. |
 | `performance.mode` | `adaptive` | Shared IMG/VID memory-aware scheduling. `relaxed`, `balanced`, and `tight` request fixed tiers without removing memory safety caps. `--performance` overrides JSON; legacy `MFB_PERF_TIER` remains lower priority. |
@@ -580,7 +783,7 @@ requirements remain covered by regression tests.
 The legacy `--allow_expert_options` flag maps to `repair`; an explicit
 `--fallback-policy` takes precedence. The default remains strict. Full JPEG
 comparison never silently changes a requested effort, even if recovery is enabled;
-fixed/adaptive modes retain their explicitly permitted compatibility rules. No setting disables exact
+adaptive comparison retains their explicitly permitted compatibility rules. No setting disables exact
 JPEG reconstruction, metadata preservation, source retention on failure or
 pre-delete Photos custody verification.
 
@@ -602,14 +805,22 @@ UUID rather than filename; explicit Native failures never silently fall back.
 Fast IMG reports `MFB_FAST_IMG_RESULT` before propagating delivery/finalization
 errors. Known success/failure/skip/ignored counts survive a nonzero exit;
 unprocessed entries and unknown retention have explicit fields. Primary cleanup
-completion is persisted before the independent original import begins. Retained
-primary failures remain eligible for `--retry` even with pending original imports.
+completion is persisted before the independent original import begins. For a
+journaled task with pending originals, `--retry` can continue original delivery
+while retaining primary failures. Once the task settles, those failures are
+eligible for a separate `--retry-failed` attempt.
 
 ### Deferred Photos Delivery
 
+On macOS, Fast IMG identifies the active library from the database held open
+by Photos. With a saved library binding, that database must match the saved
+path. If Photos is closed, Fast IMG requests one launch and waits for its
+database to open. If Photos is already starting, Fast IMG waits for that
+selection. Native import still checks an asset witness before submission.
+
 `photos_delivery_deferred` is a typed target-preparation outcome, not a verdict
 inferred from an error message. It applies after primary verification when a
-temporary native witness/activation failure leaves pending delivery before
+temporary discovery, witness or activation failure leaves pending delivery before
 primary source cleanup. Permission errors, invalid target evidence,
 cancellation, unrelated finalization errors and
 unreconciled native journals do not qualify. The worker and launcher still exit
@@ -655,6 +866,17 @@ advance only after checkpoint persistence, including successful items preceding
 a later failure. Same-run recovered assets are already checkpointed before they
 advance progress.
 
+When an encoded working-copy file has an adjacent AAE, AppleScript submits a
+same-name, independently hashed copy from a private directory without the AAE.
+Its submission permit binds the actual temporary path. The local AAE stays with
+the working copy, and the original output path still supplies the delivery
+evidence. An empty AppleScript response triggers exact reconciliation before
+the current attempt ends. Without a verified original, the attempt stays
+pending and sends nothing further for that request. Explicit continuation
+rechecks held requests against current original bytes. This also covers
+interruption before a reply arrives, as described under Photos Submission
+References.
+
 Checkpointed original-media imports share the native original-media plan. Prior
 receipts must pass the existing live custody recheck and match the candidate's
 delivery hash before they are excluded from pending work. Each newly verified
@@ -686,22 +908,24 @@ IDs are presentation scope, not persistent file-task identities. The
 events travel through the existing captured worker-output path; they do not
 create a second state store, authorize deletion, prove later Gates or iCloud
 completion. Generic candidate imports without a checkpoint do not emit this
-durable progress. The remaining Gate progress is not covered. Synthetic
+durable progress. Local Gate 1 file-check activity is documented separately below. Synthetic
 regression and GUI fixtures do not replace authorized live-library delivery
 acceptance.
 
 ### Photos Original Custody Reverification Activity
 
 The existing `MFB_GATE_ACTIVITY` schema 1 also accepts `gate=photos_custody`.
-It reports the real tier-2 Photos-original custody recheck used before cleanup
-and while validating existing receipts for resume or library binding. This is
-not Gate 2's sampled receipt comparison or Gate 3's record consistency checks.
+It reports live Photos-original custody rechecks for converted outputs and
+tier-2 originals before cleanup or during library binding. These events come
+from the full resource verification path.
 
 `inventory` has no file denominator. Once nonempty relative paths and Photos
 UUIDs are present and unique, `original_bytes` uses that fixed receipt inventory.
 The existing query resolves those UUIDs; each current original is read in full
-and BLAKE3-compared with its recorded library-delivery hash, or source hash when
-no separate delivery hash exists. The numerator advances only after a match.
+and BLAKE3-compared with its recorded library-delivery hash, or the recorded
+output or source hash for an exact-copy receipt. The numerator advances only
+after the current file is checked and its bytes match. Quarantine can still
+block final Gate 2 after all bytes match.
 Intermediate updates are coalesced at 250 ms; terminal events retain the exact
 matched count, including the matches preceding a later failure.
 
@@ -714,17 +938,114 @@ round up to 100 percent, and later activity cannot erase a recorded safety risk.
 
 This progress is a current local byte-custody observation, not a persisted
 checkpoint, whole-batch completion, deletion authorization, iCloud proof or a
-replacement for source, metadata and sidecar deletion gates. It reuses the
-captured worker-output channel and adds no state store or extra media query.
+replacement for source, metadata and sidecar deletion gates. It adds no state
+store or extra media query.
+
+The launcher also streams this local custody activity from the independent
+verifier while it is still running, including a cleanup-only recovery. It
+relays only the verification phase and bounded custody events that match the
+spawned verifier's process ID. The final integrity result is handled separately
+after exit. Cleanup's own follow-up recheck adds no second progress sequence.
+
+### Local Gate 1 File-check Activity
+
+The existing `MFB_GATE_ACTIVITY` schema 1 reports file-check attempts within the
+local verification gate. Hash and metadata checks count the current recorded
+source/output mapping pairs. Orientation and decode checks count the actual
+output files being checked. These are stage-local inventories, not the batch's
+discovered, successfully processed or Photos-verified media counts.
+
+Hash and metadata progress requires a nonempty mapping inventory matching the
+expected count. Orientation progress starts after its existing shared metadata
+probe succeeds. An unavailable or inconsistent inventory has no invented file
+denominator. Each completed attempt advances the numerator, including attempts
+that fail; the existing check result, affected files and failure scope still
+decide whether the gate passes or further work is blocked. A complete attempt
+count does not prove a successful check.
+
+Updates reuse the existing 250 ms coalescing and captured worker-output channel.
+There is no additional media scan, hash, metadata query or separate state store.
+Within a check, counts cannot decrease or change denominator. Starting another
+check releases the preceding check's file-count scope. Malformed or conflicting
+events make progress unavailable without changing verification results.
+
+The native GUI and History retain the stage name and real counts. A complete
+file count or a completed local gate does not establish whole-batch completion,
+Photos custody, deletion authorization, a persistent checkpoint or iCloud sync.
+Photos original-custody progress above has a different numerator: it counts
+successful byte matches rather than completed check attempts.
+
+### Final Photos Gate Relationship Activity
+
+The final uncached Photos gate emits five existing check steps on the same
+channel: import receipts, inventory and counts, local custody, quarantine, and
+hash relationships. It reports the first blocking check after collecting the
+available diagnostic results. During hash relationship checks, the native app
+can show completed comparisons when the inventory counts agree and each output
+has an explicit, distinct recorded path. A comparison can still fail. Missing
+or ambiguous inventory keeps progress at the stage level. This activity leaves
+the authoritative final gate outcome, later input rechecks, and source cleanup
+authorization with their existing receipts. It adds no media scan, hash or
+library query.
+
+The uncached final sidecar check reports source and companion preparation
+as a phase. It reports a file count only after resolving a nonempty set of
+exact, unique working-copy AAE observations from the saved admission.
+A completed comparison may confirm either the recorded AAE or its recorded
+absence. The native display shows completion only after the final
+stability check. The count describes that sidecar check.
+
+### Durable Fast IMG Admission
+
+Core SQLite schema 12 introduced exact relative source keys, complete BLAKE3
+digests, and observed routes for new Fast IMG full-discovery tasks. Schema 13
+adds the adjacent XMP observation, and schema 14 adds the adjacent AAE
+observation. The initial ScanComplete checkpoint binds the plan before encoding
+or Photos submission. A resume checks the saved plan against current inspected
+items. Only durable cleanup evidence can account for admitted files that have
+since disappeared.
+
+Each companion observation distinguishes explicit absence, an exact relative path
+with complete BLAKE3, and unresolved evidence. Older tasks omit fields they
+never recorded. Failed-only retries use their own saved admission records.
+The worker rechecks companion evidence before delivery and cleanup. Independent
+verification of a recorded AAE requires the selected source and delivery copy
+to match the admitted bytes. Primary cleanup keeps the source AAE and verifies
+its custody before unlinking the media. The original-format Photos path requires
+confirmed AAE absence when the plan records AAE evidence, and checks its selected
+XMP before submission. Metadata, Photos custody and Live Photo relationships
+still require their own proofs.
+
+`verify --fast-img-admission WORKING_COPY --source-relative SOURCE_KEY`
+reads one exact key after verifying the entire saved plan digest. It reports
+`recorded` with its historical source hash and route, `not_admitted` for a
+missing key in a verified plan, or `unknown` when the task predates this
+evidence. An original-format route records eligibility for an actual Photos
+run. Admission does not prove a successful encode, current media integrity,
+Photos delivery, or permission to clean up a source.
 
 ## Launcher Preflight Content Identity
 
-The read-only routing report uses schema 3. Every visible inventory entry,
-including sidecars and retained non-media files, carries `content_blake3`: the
-lowercase BLAKE3 digest of the complete bytes observed during that scan.
-The native preflight inspector validates the field and displays it in file
-details. Older or incomplete reports are rejected rather than assigned a guessed
-identity.
+The read-only routing report uses schema 6. Every visible inventory entry
+carries `content_blake3`, the lowercase BLAKE3 digest of the complete bytes
+observed during that scan. The native inspector validates and displays it.
+Schema 3 through 5 reports remain readable with their original evidence.
+
+Schema 6 reports the launcher's minimum free-space threshold for selected
+standard media. It uses the total selected media bytes plus 2 GiB, including
+all inputs in a multi-input plan. For each checked filesystem, the report
+identifies whether the check will use the output or input location. The
+configured scratch volume is observed read-only. The threshold describes the
+launch check; the plan reserves no storage or encoder scratch budget.
+
+Schema 5 groups Live Photo filename candidates within a directory by
+ASCII-case-insensitive stem. The launcher checks up to eight unambiguous
+pairs per input with a total metadata process budget of two seconds.
+A stable JPEG or HEIF and a QuickTime MOV can have matching, mismatching
+or unavailable Apple Content Identifier evidence. Ambiguous and unchecked
+candidates keep their filename-only status. The report omits raw identifiers.
+These observations describe the preflight scan and do not authorize Photos
+delivery or cleanup.
 
 Discovery checks the opened file's metadata before and after the read, the byte
 count, and the logical path's resolved target. Routing/publication reuse that
@@ -732,13 +1053,31 @@ observation with inexpensive metadata freshness checks. Standard routed IMG/VID
 worker launches re-read their selected sources and compare the complete digest
 before spawning; a changed, missing or unreadable source refuses that invocation.
 Inspection does not write source media or create output directories.
+The same launcher check rejects an explicitly selected single-file output
+directory that is occupied by a file or cannot be resolved through its existing
+parents. Existing directories and new directories under a valid parent are allowed.
+A path containing `..` through a missing directory is rejected before launch,
+so simplifying the path cannot conceal a link or create an unintended directory.
 
 This adds one full input read during discovery and one before each selected
-source is launched. It is not a file lock, an immutable snapshot or a cross-process
-execution manifest: a later change still requires worker-side admission and
-final-artifact checks. Fast IMG's internal scan/resume and verified sidecar
-relationships remain separate contracts. A matching source digest never
-authorizes conversion, import or deletion on its own.
+source is launched. A later change still requires worker-side admission and
+final-artifact checks.
+
+Standard runs can independently verify and record completed input groups when
+another group reports accounted per-file failures. A cancelled run or an
+unaccounted worker failure stops verification and finalization. Equal
+source/output counts require resolved path coverage before reporting MATCH.
+When duplicate output paths need comparison, the verifier reads their
+complete contents without reusing a digest cache. Fast IMG's internal scan also records regular-file
+identity before format probes. It reads each primary source once for its
+complete hash and refuses a changed inventory before publishing the scan
+result. Resume and verified companion relationships remain separate
+contracts. A matching source digest cannot authorize conversion, import or
+deletion on its own.
+For Live Photos, Fast IMG also records the regular-file identities of
+same-stem candidates before reading their formats and identifiers. It rechecks
+them before publishing the inventory, including companions outside the
+selected inputs. These observations apply to that scan.
 
 ## Validation Status (2026-09-28)
 
@@ -810,6 +1149,20 @@ names or paths, and a retired identity cannot be reused by a writer. The databas
 file remains available to other runs; removal is not a secure-erasure operation
 or an instruction to delete its live WAL/SHM files.
 
+Every history writer, including selected-record removal, retains the WAL/SHM
+access files when it closes. The native history window keeps its actual queries
+read-only. If system SQLite specifically cannot open a closed history database,
+the window first asks the backend to prepare read access, then verifies the
+returned database identity and supported schema before retrying the read.
+Other errors are reported without rebuilding or clearing history.
+
+For an existing affected database, `cache_cleaner --history-prepare-readonly
+--history-directory <existing-log-directory> --json` performs that same bounded
+preparation. It opens only an existing, privately owned regular database, sets
+query-only mode, validates its supported schema, retains SQLite's access files
+and proves a cold read. It does not create a database, migrate the schema, delete
+rows, or treat unreadable history as an empty history.
+
 Controlled errors attempt no-clobber log restoration and report any recovery
 path. A hard crash between renaming logs to `.pending` files and committing the
 database can leave those logs in place without an automatic recovery journal.
@@ -821,13 +1174,594 @@ Automation uses `--history-directory`, `--history-cleanup-preview` and
 `run_id` pairs. Execution additionally requires the exact preview
 `snapshot_token` and `--yes`; `--json` returns the verified preview or receipt.
 
+## Shared Application Session
+
+`dev::app::session::AppSession` owns the session history lease, diagnostic scope,
+artifact registration, per-attempt run identity, tool bindings, result/summary
+recording and archive lifecycle. The launcher adapts CLI inputs to a typed `RunContext`
+and delegates history execution to this shared layer; worker startup, capture,
+drain and process-exit handling remain in `dev::app::worker`.
+
+Context persistence and the attempt output cursor are established before work.
+Context failure prevents worker execution. A terminal history-write failure is
+reported without replacing an existing processing error or inventing counts.
+Input scopes share the same lease and run identity; distinct attempts and
+independent sessions retain their own identities. This is session-level
+orchestration, not a complete persistent per-file task or delivery manifest.
+
+## Fast IMG Processing Identity
+
+New Fast IMG JXL checkpoints bind a schema-2 typed `processing_contract` before
+the first write, recording the continuous effort domain. AVIF retains schema 1.
+It contains route-specific effective JPEG E/search/archive/expert
+or AVIF Q/Speed/search/metadata/expert settings, plus tool and recovery
+permissions. Inactive manual E during full JPEG comparison and inactive Q during
+automatic AVIF search are normalized to their actual execution semantics;
+unrelated standard IMG, video, cache and interface settings are excluded.
+
+Saved and requested contracts must agree before tool preparation, and again
+under the output lock before the recovery choice, recursive inventory or output
+preparation. `MFB_RESUME_CONFIG_CHANGED` reports a mismatch;
+`MFB_RESUME_CONFIG_UNKNOWN` reports missing historical intent. Neither assigns
+today's settings to old results or overwrites their recovery evidence. Restore
+the recorded settings to continue, or explicitly start an isolated new task.
+Legacy inspection without this intent does not migrate the marker as a side
+effect. Unknown contract schemas, fields, strategies and invalid values fail
+closed on read and write.
+
+Startup admission is separate from tool health. A missing or changed saved
+processing contract emits `MFB_IMG_ADMISSION_BLOCKED`, not a damaged-tool
+snapshot receipt. The native interface explains that processing did not start
+and preserves the old task; it offers an explicit independent new attempt or
+cancellation, rather than offering an unsupported continuation. A new attempt
+processes only sources that still exist, without crediting or reusing old
+outputs. Missing historical Photos evidence remains unknown and may imply
+duplicate-import risk if Photos delivery is selected. Migration, state-read and
+other admission errors do not authorize automatic fresh execution.
+
+This contract complements the existing source, tool-runtime, metadata-version
+and Photos-target checks. It does not establish complete sidecar/filesystem
+identity or a complete persistent per-file plan. Failed-only child attempts add
+their own admission evidence, as described below.
+
+## Fast IMG JPEG Encoder History
+
+On macOS and Linux an identified Fast IMG worker's full JPEG effort search
+syncs a reservation to its private scratch directory before its first encoder
+call. It binds the directory's filesystem identity, the attempt identity, and
+the source content hash. Normal temporary cleanup removes it with the search
+directory. If interrupted, `verify --fast-img-jpeg-scratch SCRATCH_DIRECTORY`
+checks the exact private directory and observes the number and logical bytes of
+candidate files. Candidate content stays unverified, and the observation
+grants no deletion authority.
+
+Use `verify --fast-img-jpeg-scratch-list` to find reservations without
+supplying their paths. It checks up to 4,096 direct names under the formal
+temporary directory and validates up to 128 matching names with the same
+ownership check as the exact query. The two limit flags identify partial
+observations. Counts cover examined entries, and observed logical bytes cover
+only validated reservations. Unknown entries are counted without printing their
+names. This inventory does not verify candidates, decide whether a task is
+active, or authorize deletion.
+
+New Fast IMG JPEG-to-JXL encodes record the winning `cjxl` command when the
+published output is committed to the task checkpoint. The receipt records the
+winning effort, including its actual arguments, executable BLAKE3 and process
+exit status. The receipt
+binds the source and published output paths and full hashes, processing
+contract, and the available launcher attempt identifiers. It records neither
+the full environment nor the invocation of any unobserved encoder.
+
+Core SQLite v10 adds the receipt table without assigning provenance to older
+outputs. Receipts stay available across retries as protected task history.
+When an existing reconstructible JXL is replaced by a smaller winner, its
+receipt uses schema 2. It stores the admitted JXL hash, the hash of the exact
+reconstructed JPEG consumed by the recorded encoder invocation, and the
+verified candidate hash, which must equal the published output hash.
+An unchanged existing JXL has no new winning encoder receipt.
+If the receipt cannot commit, the matching outcome is not reported as
+committed and the source and published file are retained. A retry must not
+overwrite an unowned file.
+
+`verify --fast-img-jpeg-execution WORKING_COPY --source-relative SOURCE_KEY`
+reads historical receipts for one exact relative path. A result of `unknown`
+means there is no matching encoder receipt. The query is limited to 64
+receipts and returns an error rather than a partial history if the limit is
+exceeded. Add `--after-receipt start` for the first bounded page. To continue,
+pass its `next_cursor` as the value of `--after-receipt` with the same working
+copy and source key. The version 2 report uses a null cursor at the end of
+the history. Each page reads a new SQLite snapshot. A receipt committed
+concurrently at or before the current cursor can be absent from that pass.
+The query without this option continues to return version 1. This explicit
+diagnostic can print filesystem paths and command arguments. Its receipts do
+not provide current media integrity, Photos custody or deletion authorization.
+
+## Fast IMG AVIF Encoder History
+
+Core SQLite v11 stores a receipt for a published AVIF candidate actually
+created by `avifenc`. The record uses the winning process arguments after
+any allowed retry, the executable BLAKE3 observed before and after the
+successful invocation, and its exit status and timeouts. It also binds the
+processing contract, source, candidate and published output BLAKE3 hashes.
+The published bytes must match the verified candidate. The checkpoint and
+receipt commit together. If that write fails, the source and the published
+file are retained, without treating the output as a committed conversion.
+
+`verify --fast-img-avif-execution WORKING_COPY --source-relative SOURCE_KEY`
+reads the recorded history for the exact path, at most 64 entries per page.
+Use the returned `next_cursor` as `--after-receipt` to continue with the
+same working copy and source key. Pass-through AVIF and older checkpoints
+without a receipt have unknown encoder history. This read-only diagnostic can
+include local paths, including scratch arguments. Its receipts do not establish
+current integrity, Photos custody or deletion authority.
+
+## Historical Fast IMG Source Evidence
+
+`verify --fast-img-source-evidence WORKING_COPY --source-relative SOURCE_KEY`
+reads one exact, case-sensitive source key in one committed Core SQLite
+snapshot. It returns the task key and revision, admission or retry source
+hashes, source disposition, exact Photos receipt when recorded, and primary or
+original-format cleanup journal entries. `planned` means the unlink outcome is
+unknown. `removed` means Core recorded a successful unlink. Both describe
+historical evidence.
+
+Core SQLite schema 15 also binds observed primary encode, publish and
+Gate 1 isolation outcomes to their committed task revision. The observation
+records the actual run and invocation identity when supplied, plus the
+observed stage and failure reason code when available. It shares the
+transaction with the outcome and any winning encoder receipt. A change
+made without new processing evidence clears the current attribution.
+Older rows and unobserved transitions return unknown.
+
+Starting with Core SQLite schema 16, Fast IMG records a verified candidate,
+its native file identity and intended output path before publishing it. On
+resume it checks the task contract, source, candidate and destination before
+planning new encodes. This covers an interruption on either side of publication.
+A pending record grants no Photos or source-cleanup authority. Outputs from
+older runs without ownership evidence still use normal collision handling.
+
+The JSON also reports source-bound submission references with a request
+identity digest and backend. AppleScript uncertainty is reported when its
+separate evidence exists. An absent coverage flag or receipt leaves the
+corresponding evidence unknown. An exact source excluded by a saved admission
+plan reports `not_admitted`. The query may expose local paths and identifiers,
+and does not run an encoder, read source media, query Photos, or authorize
+cleanup. Use the existing encoder history queries for the actual command.
+
+## Photos Submission References
+
+Checkpointed Fast IMG imports persist schema-1 `photos_submission_history`
+before sending media. Each entry binds the source and output relative paths and
+full BLAKE3 identities, encoded/original route, album and selected library. Native
+entries also reference the exact journal path and complete request BLAKE3;
+AppleScript entries retain a task-scoped request identity. XMP-enriched original
+imports distinguish the original source bytes from the enriched delivery bytes.
+
+Both native import and prefetch, plus checkpointed AppleScript encoded/original
+submission, persist before their actual send. AppleScript reserves requests in
+the existing bounded groups, then consumes one matching in-memory permit per
+initial send. An unused reservation may remain when a query fails, a prior asset
+is recovered or the run stops. A retry needs a new persisted request reference.
+A reservation write failure prevents the group's sends in either error mode and
+does not advance the caller's in-memory checkpoint. The reference describes a
+possible side effect, not a verified asset, a successful send or a commit.
+Native journals and fresh UUID/original-resource verification
+remain authoritative. Submission records never grant deletion permission or
+increment media success counts.
+
+Each checkpointed AppleScript media request records a durable hold for its
+exact committed submission intent after preparation and before launching the
+import process. A hold-write failure prevents launch. A crash after the hold
+commits, a missing reply or an uncommitted verified receipt leaves the request
+pending. A typed Automation denial that establishes the media was never sent
+can release the hold. Otherwise continuation requires fresh verification of
+one matching Photos original before the request can advance. An unresolved
+request blocks another send from either backend. Reserved siblings whose
+launch was never armed continue through ordinary recovery. Older persisted
+empty-reply holds retain the same recovery behavior.
+
+New checkpoints record complete coverage of their own checkpointed media
+submissions from creation; this is not a global Photos deduplication claim.
+Missing historical coverage remains unknown; appending new requests to an old checkpoint does not
+turn earlier unknown activity into an empty complete history. Invalid schemas,
+paths, hashes, duplicate entries and conflicting request scopes are rejected.
+Failure isolation and outcome resets retain these references after local outputs
+are removed. They share the Core SQLite task transaction; no second status
+database or per-file request sidecars are introduced. Grouping reserves bounded
+initial AppleScript requests, and existing verified receipt persistence is
+retained. SQL persists appended references and changed receipt rows rather than
+rewriting the full collection as a JSON checkpoint. Complete DTO validation and
+snapshot hashing still scan the logical state; this is not a measured throughput
+claim.
+
+Album preparation, AppleScript import and reconciliation resolve each component
+within its parent. Intermediate components select folders and the last component
+selects an album. This lets an album hold media from one level while a
+same-named folder holds the descendants. Matches of the requested type must be
+unique. If two siblings of that type share a name, rename the conflicting item
+in Photos and continue the saved task. The AppleScript import resolves the
+destinations in its request before submitting assets and imports using the
+resolved Photos album references. The PhotoKit helper independently checks
+the returned IDs against writable albums.
+
+AppleScript reconciliation reports `MFB_NOT_FOUND` only after a successful query
+returns no match. Query failures and ambiguous single-asset matches stop
+reconciliation. Discovery is followed by original-resource identity
+verification. Failed-only children consume saved references before any new
+submission. A complete source/sidecar execution manifest and general recovery
+of every interrupted stage remain separate work.
+
+## Failed-source Child Attempts
+
+Fast IMG distinguishes continuing an unfinished task (`--retry`), starting a new
+isolated task (`--no-resume`), and retrying retained failures (`--retry-failed`).
+Fresh runs select an available `_optimized` or numbered `_optimized_N` output.
+Existing files, directories, symbolic links and saved reservations occupy their
+paths. Continuing a saved task uses its recorded working copy, including a
+numbered one.
+The latter applies to a completed checkpoint with recorded failures and complete
+source dispositions. It creates a child attempt without resetting the completed
+parent's outcomes, gates or receipts. Successful parent media are outside the
+child's work set, including when their sources and local outputs have already
+been safely removed.
+
+The immutable Core relation binds the exact parent snapshot, processing
+contract, requested local/Photos delivery and admitted failed sources. Each
+admission retains the parent's source hash separately from the newly observed
+source hash and native identity, with explicit XMP/AAE presence or absence.
+Changed source bytes are a new admission, not an assertion that old evidence
+still matches. Unreadable, ambiguous or linked resources cannot be admitted by
+guessing. Admission reports the affected files and reasons when a source or
+companion cannot be read or uniquely associated. The selected set remains
+unprocessed if admission is blocked. A new child is reserved only after the
+entire selected failure set passes admission.
+With an exact saved parent, an absent source directory and no existing child
+can be diagnosed read-only. The diagnostic cannot start a child if the source
+directory reappears during the check.
+
+One parent snapshot reserves one stable child location. Before creating that
+reservation, the processing entry holds the prospective output lease and refuses
+any existing filesystem object at that location, including an empty directory.
+Source input must name the recorded source directory or its sole failed file;
+selecting one file from a multi-failure parent cannot silently widen the request.
+New children use the current verified tool authority; resumed children retain
+their own authority. Changed processing or delivery intent blocks reuse.
+The default Photos library can bind to its actual selected identity once; it
+cannot subsequently change or be cleared.
+
+The child processes only its persisted admission list. Independent verification
+uses that same source scope and still checks the entire child output directory;
+unknown output files do not disappear from verification. Parent and sibling
+outputs are not swept by the child's post-processing cleanup.
+
+A manifest-bound unfinished child can use finish-only recovery when its entire
+recorded source root is explicitly observed as absent. Both `--retry-failed` and
+`--retry` with the exact selected child take this path before source scanning,
+source-directory locks and ordinary tool preparation. Without an explicit output,
+ordinary continue accepts only one verified child for the exact saved source
+root; multiple children require explicit selection. A missing single file needs
+an explicit saved locator and is never assigned to a task by guessing its parent
+directory. Recovery does not recreate the
+source, encode candidates, submit media or delete media. A primary
+`CleanupComplete` stage with original-format delivery still pending is not a
+terminal task and cannot return a completed-child reference.
+
+Finish-only recovery requires complete successful admission coverage and the
+applicable historical Gate boundary. It rechecks the complete current artifact
+bytes, exact recorded output inventory, companion custody and, for Photos, the
+bound library's unique UUID mapping and full original-resource bytes. Missing
+local output can be accounted for only by those same exact Photos artifact bytes;
+pixel similarity is not a substitute. Missing AAE custody, unknown output items,
+links, failed queries, changed identities and missing Gate evidence block finish.
+Historical Gate records remain historical: missing sources do not authorize
+inventing a new source comparison or a source-deletion receipt.
+
+Core finalization accepts only the verifier's sealed result, compares the exact
+pre-verification snapshot and revision in one transaction, and validates complete
+readback before committing. Ordinary writers cannot fabricate, change or clear
+the finish receipt. The stored receipt binds the original snapshot, manifest,
+request and actual reverified artifact/Photos counts. It records source absence
+as an observation, not proof of who removed the source or restoration of
+pre-interruption directory metadata.
+
+Before importing, reconciliation examines all ancestor submission histories and
+the resumed child's own history. Missing historical coverage, uncertain native
+commits, conflicting targets, missing identifiers, ambiguous candidates and
+query/export errors prevent another send. Native recovery validates the full
+original journal request and unique identifier mapping before projecting only
+the child's selected sources. Fresh original-resource hashes and source/output/
+companion checks are still required before recording a child receipt. A
+successful filename lookup with no result cannot dismiss a possible prior send.
+Diagnostic wording never determines whether a query error is safe to ignore.
+
+The failed-retry store checks Photos receipts against the immutable child work
+set on writes and cold reads. Converted receipts require the recorded output
+hash and a Photos UUID. Original-format receipts must match the admitted source
+hash and cannot coexist with a converted outcome for the same source. A
+historical receipt carried during invalidation of an old output does not
+establish current custody for its replacement.
+
+Requesting the same completed child returns a historical reference through
+`MFB_FAST_IMG_RETRY_REUSED`, confirmed by the launcher against this invocation
+and durable Core relation. It performs no new media scan, encoding, Photos query,
+import or media cleanup; newly processed, delivered and saved-byte counts are
+zero. Missing old media directories are not recreated. This reference is not a
+fresh gate or Photos custody proof. To retry a completed child's remaining
+failures, the user must explicitly select that child as a new parent through
+History or `--retry-failed-parent`; the ordinary action never automatically
+creates grandchildren.
+
+Fresh finish-only recovery instead emits `MFB_FAST_IMG_RETRY_FINALIZED`. Before
+starting the worker, the launcher records the exact selected input, parent/child
+relation and nonterminal child snapshot. It confirms the returned evidence
+against that snapshot and the durable Core receipt before emitting
+`MFB_FAST_IMG_RETRY_FINALIZED_CONFIRMED` and the corresponding History event.
+Duplicate, mixed, stale or mismatched outcomes are rejected. GUI and History
+distinguish this current reverification from historical reuse: newly processed,
+delivered and saved-byte totals are zero, while actual reverified converted
+artifacts and Photos originals are reported separately. An absent or unconfirmed
+receipt cannot be promoted from log wording into success. Live confirmation also
+requires the unique IMG worker's complete normal exit, not only a launch record
+or the outer launcher's exit code. History requires both start and end output
+boundaries for a confirmed recovery outcome.
+
+The native recovery dialog offers only actions supported by the backend's
+validated availability record. History links the current request with its parent
+and child without presenting historical successes as new work. Debug windows
+retain their read-only restrictions. These contracts do not establish real
+Photos or iCloud acceptance, a complete execution manifest, or cross-filesystem/
+SQLite crash atomicity.
+
+New failed-only children bind every source to the primary conversion or
+original-format Photos route during content-based admission. The complete work
+set supplies the overall count, while the primary share alone supplies the
+converted-output gates. Original-format delivery requires a Photos target.
+Resume validates each saved route and the admitted source and companion bytes.
+Older checkpoints without original-format route evidence cannot submit more
+originals. Finish-only recovery still requires immutable source admissions
+and exact verified delivery and cleanup evidence.
+
+The original-format phase records individually confirmed pre-submission
+preparation failures. It retains those inputs and their companions for an
+explicit failed-only child. Uncertain or previously sent outcomes remain
+pending until the existing Photos reconciliation establishes their status.
+Verified originals still require fresh custody and journaled cleanup. A routed
+child can settle only when every admitted source has an exact outcome.
+
+## Canonical Fast IMG State
+
+Fast IMG task headers, source outcomes, Photos request/entry references and
+verified receipt records use the Core SQLite store. The current schema is 15. Large
+per-file collections are normalized rows, not a second authoritative JSON blob.
+One IMMEDIATE transaction publishes a logical snapshot; failed writes and commits
+preserve the last committed snapshot. The writer validates the saved state first,
+updates only changed rows, and verifies exact readback before commit. Identical
+logical snapshots make no row changes. Submission history is append-only, and
+missing historical coverage cannot be promoted to complete coverage.
+
+SQLite opens the canonical directory of the selected database so macOS root
+aliases such as `/var` work with `NOFOLLOW`. The configured root remains
+identity-bound. Replacing the bound directory or database stops state access.
+
+Canonical source/output paths bind the header, indexed task locator and complete
+snapshot digest. The same output cannot silently become a different task or
+strategy. Its reservation survives local directory cleanup, so a new task cannot
+overwrite older recovery evidence merely because the output no longer exists.
+Ordinary reads, discovery and dry-run do not create a database or migrate state.
+Unknown schema, missing previously bound storage, identity changes, malformed
+rows and hash drift are errors, not an empty history or permission to reset it.
+
+Legacy JSON is handled only by the named `migrate_legacy_for_source` operation at
+actual processing admission, before output discovery and tool preparation.
+Read-only discovery can inspect bounded old-format locators solely to report
+`MFB_STATE_MIGRATION_REQUIRED`; it does not consume JSON as recovery proof. A
+known-format migration validates ownership and all marker fields, then commits
+normalized state together with the original bytes, BLAKE3 and migration receipt.
+Only verified committed state permits retirement of the unchanged legacy file.
+Unknown, conflicting or changed legacy files remain protected. Interrupted
+retirement is resumable from its receipt; old configuration or submission gaps
+are never filled with current defaults.
+
+Legacy discovery matches the selected source or output without requiring every
+unrelated historical media tree to remain present. A normalized, unselected
+locator with an ordinary absent ancestor remains untouched and supplies no
+recovery evidence for this task. Existing aliases still undergo canonical
+comparison; dangling links, changed ancestors, access errors and invalid records
+remain errors. A matching legacy task still requires explicit migration.
+
+Before retiring each legacy marker, a separate transaction saves the original
+directory observations and their BLAKE3, then verifies committed readback before
+creating a holding directory or moving/removing the marker. Recovery reuses
+those original observations; it does not recapture post-interruption dates as
+the baseline. Native directory/entry identity and unrelated entry changes remain
+checked before restoring access/modification times. The restored directory is
+synced before confirming retirement. Multiple markers in one parent retire
+sequentially, with pending recorded recovery completed before a fresh baseline.
+This retains the existing cleanup comparison: known removals can change directory
+times. The snapshot cannot distinguish an unrelated timestamp-only directory edit
+from those changes and does not establish exclusive access against other programs.
+
+An older interrupted retirement with a missing origin or an existing holding
+path, but no original directory snapshot, remains explicitly unresolved. An intact
+origin without a holding path can acquire a baseline before this retirement;
+that cannot establish directory dates before earlier versions' actions.
+Historical completed rows keep their missing coverage; schema migration does
+not invent past observations.
+A reappeared retired origin is a conflict, not permission to apply old dates to
+a new directory generation. These snapshots authorize neither media deletion
+nor Photos delivery, and do not establish complete crash atomicity across the
+rest of the processing pipeline.
+
+Core schema migrations from CRC32 v1 and BLAKE3 v2 through v5 to v6 are transactional.
+Known v2 through v5 databases remain inspectable read-only without pretending they already
+have the newer tables, directory evidence or retry relations. Integrity inspection
+verifies the versioned Fast IMG tables and migration backups in a consistent SQL snapshot. Durable
+directory evidence is parsed, hashed and scope-checked without revisiting media
+paths. It does not open media files or
+confer Photos custody or deletion permission. Cache management counts these as
+protected State and includes them in verified backups; cache pruning never
+deletes them. Reported payload bytes cover actual stored headers, legacy marker
+bytes, directory snapshots, retry admission/request payloads and cleanup evidence, not database pages, indexes or estimated
+disk recovery.
+
+The formal Rust Core root is fixed for the process; invalid or unavailable
+configuration cannot redirect durable state to temporary storage. The store
+selection follows startup environment loading: the bootstrap configuration
+location is read before the resolved state root is bound, and cannot be used
+to rebind an already active state session. Fresh roots select
+`state/mfb_store.sqlite`. An existing root with a legacy Core database uses
+`cache/mfb_store.sqlite` until its explicit location migration completes.
+Core includes protected legacy checkpoint and processed-source records.
+Failed-only child attempts provide the recovery contract above.
+
+## Fast IMG Photos Working-Copy Recovery
+
+For an ordinary completed Fast IMG Photos task whose source root was already
+removed, explicitly continue or retry with the exact saved absolute source and
+working-copy paths, the original strategy, and Photos delivery enabled. The
+launcher uses the saved checkpoint and does not spawn an encoder or send a
+Photos import. Independent verification freshly checks the complete Photos
+custody proof and any surviving working-copy file. Previously missing copies
+remain an absence observation. Files surviving the cleanup must match the
+recorded path and bytes, and unowned entries are retained. The launcher
+records independent verification before resuming cleanup and refuses if the
+source reappears or the checkpoint changes.
+
+In Processing History, open the eligible task's cleanup details and choose
+Continue Working Copy Cleanup. Confirmation names the saved output and starts
+the same verifier through a cleanup-only command. The command refuses an
+ineligible saved task, including when the source reappears after confirmation.
+Its result is separately bound to the run, source, output and checkpoint.
+The main window and History require the matching cleanup receipt; completion
+adds no processing or import counts.
+
+## Fast IMG Primary Cleanup Journal
+
+New ordinary Fast IMG tasks persist primary media and eligible XMP unlink
+intents in the same SQLite store as their delivery checkpoint. The entries
+bind exact relative paths, the observed filesystem identity and content of
+each entry, and the verified source and output hashes. An intent for a media
+file and its selected XMP commits as a pair before the media unlink. After each
+successful unlink, the worker flushes the containing directory on Unix and
+records that unlink separately. A write failure stops additional removals.
+
+If a run stops between unlink and recording its outcome, a later run can
+observe that the exact intended entry is absent, while its previous unlink
+outcome stays unknown. A remaining XMP must match its own original intent
+and the current delivered output. A new XMP, a replaced entry, or an output
+that has changed since cleanup began cannot inherit the prior proof. Photos
+delivery still runs fresh final Gate 2 verification. Pending cleanup takes
+precedence over retrying unrelated retained failures in the same task.
+
+The migration creates an empty journal. New failed-only attempts created
+from a journaled parent also use the journal. The media and any XMP claims
+must match the child's immutable admission exactly. When the entire source
+root is absent, finish-only recovery requires the journal to cover every
+converted source. The fresh finish proof and its compare-and-finalize
+transaction bind the exact journal digest. Earlier tasks keep their recorded
+recovery contract.
+
+New Fast IMG tasks use a separate schema 7 cleanup journal for Tier-2 original
+delivery. Before unlink the worker commits the exact source and optional XMP
+claims against the bound Photos library, asset UUID, and complete resource
+hashes. It records each successful unlink separately. A planned entry that
+is absent after interruption retains an unknown unlink outcome. The worker
+can finish a remaining XMP only if its original native identity, complete
+bytes, and fresh Photos custody still match. Failed-only recovery checks the
+original admission and binds the Tier-2 journal digest to any missing-root
+finalization receipt.
+
+Independent delivery verification checks the exact saved journal and confirms
+the originals and their recorded XMP companions are still absent after fresh
+Photos custody verification. The launcher repeats this check before output
+cleanup. A reappearing entry or an incomplete journal blocks that cleanup.
+
+Older tasks retain XMP when the media is already absent. An XMP selected for
+more than one source blocks cleanup before any unlink. The worker commits
+Tier-2 completion before pruning the selected source directory. Eligible
+subdirectories can be pruned earlier. A completed journaled local delivery
+can explicitly retry pruning its source directory after rechecking its outputs.
+An ordinary original-only task may resume with an empty primary inventory
+when its saved and current primary counts and records agree. A checkpoint
+that expects primary files still needs their BLAKE3 records.
+
+## Temporary Files and Delivery Working Copies
+
+Ghost Mode directs general temporary files to the MFB temporary directory.
+New Fast IMG Photos tasks and new Photos failure retries place their working
+copies in `fast-img-photos` under the selected persistent MFB state root.
+The outer directory is owner-only on Unix. It stays outside the input tree
+and keeps recovery data available across restarts. Preview selects the same
+path without creating it. The launcher checks space on the selected output
+filesystem. Existing tasks and reserved retries keep the exact checkpoint
+location, which can be adjacent to the input.
+Fast IMG Photos admission refuses runtime directories that would write inside
+the source or directly into its parent, including state subdirectories,
+configured log storage and the pause acknowledgment directory.
+The guard rejects links in the runtime toolchain and its source index.
+Fast IMG legacy state migration applies the same guard before creating state
+or acquiring the production lease, including when a bootstrap configuration
+selects the state root.
+
+A delivery can stage a short-lived `.mfb-delivery-*` file beside its final
+output for atomic publication, so new Photos tasks stage it inside the private
+working copy. Local Fast IMG still uses the adjacent output directory and
+mirrors the source tree. Creating or removing that output changes the shared
+parent's directory metadata. Photos delivery copies
+directory metadata only onto existing ancestors of recorded deliveries in
+its working copy. Verified cleanup can remove original entries and restore
+timestamps on surviving source directories when observed changes match that
+cleanup. Read-only inspection creates neither output nor media recovery state.
+AVIF probes and pre-publication normalization use private scratch and leave
+unneeded output subdirectories uncreated. Standard adjacent output timestamp
+sync writes to the destination tree and skips symbolic-link files. On Unix,
+directory and file updates use descriptors opened relative to the output root
+without following links inside that tree. The file pass refuses a hard-linked
+destination and checks the entry still refers to the file that was updated.
+On macOS the same open file binds creation, Finder-added, and access/modified
+timestamps.
+
 ## Standard Worker Preflight Admission
+
+Standard read-only preflight reports whether XMP sidecars passed its bounded
+XML syntax check, were rejected, or could not be checked. The preview checks
+attribute syntax, predefined entity references, comments and text placement
+in addition to the shared structure check. Archive admission keeps its
+existing structure checks. The added XML reads are limited to 128 attempts and
+8 MiB per selected input. Filename matches remain candidates for association.
+The XML result does not attest to RDF semantics or ownership by a media file.
 
 Standard launcher runs submit one selected media file per IMG/VID invocation in
 both record-and-continue and fail-fast modes. They do not send the source
 directory to a worker for a second recursive media scan. Files added after the
 inventory are therefore outside those invocations. An empty selected inventory
 does not fall back to an unplanned directory run.
+
+The standard launcher checks pause and cancellation before starting adjacent
+post-processing and after the final verification. Handoff copying, non-media
+sync and timestamp restoration acknowledge pause at transaction boundaries.
+The timestamp subprocess inherits the active launcher's production lease so it
+can restore the selected output within the same authorized task.
+If the run stops after media workers have finished, their counts and any
+completed verification remain recorded with the cancelled outcome. A failed-only
+Fast IMG recovery that runs before the normal media scan also persists usable
+worker counts on cancellation or a missing durable retry receipt. Delivery
+confirmation still requires the independent retry receipt.
+
+The independent verifier observes the same pause and cancellation request as the
+launcher. It checks between media items, between fresh Photos custody checks,
+during diagnostic log scans, and before publishing the report. An in-flight
+external query or single file read can finish before the next check. A stopped
+check does not emit a successful verification receipt or authorize working-copy
+cleanup. Standard verification requires both real directories to remain
+available. A missing directory makes the check unavailable even when there are
+zero observed files. The Fast IMG delivery verifier retains its separate rules
+for checkpointed cleanup, including legitimately removed source directories.
+
+Standard verification and the adjacent handoff review read the same route
+records. Audit records preserve exact paths with spaces, line breaks, quotes or
+Unicode. Non-route messages and absolute or parent-traversal paths do not
+contribute a routed file.
 
 The launcher passes the original source observation as a bounded, versioned
 internal `--planned-source` claim. Before configuration, ghost-mode, logging or
@@ -839,11 +1773,390 @@ persistent preference or an authorization to convert, import or delete media.
 
 This adds a full source read at worker admission, in addition to discovery and
 the launcher's pre-spawn check. No intermediate media or manifest file is written
-for transport. Fail-fast still stops subsequent invocations after failure, but
+for transport. Standard IMG also carries an adjacent XMP observation. Directory
+runs derive it from the same preflight inventory. Single-file runs observe the
+actual adjacent dependency. The launcher checks the selected path before spawn.
+The IMG worker then rechecks the selection and, when present, its complete
+content. Absence and ambiguity are explicitly represented. Standard VID keeps
+the media observation for the standard encoding path. Fail-fast still stops
+subsequent invocations after failure, but
 uses the same per-file launch boundary as record mode; it no longer obtains
 directory-worker batching throughput. No general throughput improvement is claimed.
 
-The check is not a file lock or immutable snapshot. Inputs can still change after
-admission, so actual conversion, associated metadata, final-artifact and deletion
-checks remain required. This does not implement the Fast IMG inventory handoff,
-verified sidecar relationships, a persistent execution plan, or failed-only retry.
+Inputs can still change after admission. Conversion, associated metadata,
+final-artifact and deletion checks remain required.
+
+### Fast IMG Launcher Input Scope
+
+For a new Fast IMG run, the launcher and worker use the same regular-file
+enumerator. A fixed-size claim binds the canonical selection, recursive scope,
+relative path bytes, file metadata and the identity of the source root and
+each traversed directory. On Unix, directory identity is its device and inode.
+Other platforms use the available directory modification timestamp. After
+walking, the enumerator rechecks directory observations from descendants to
+the root. The worker compares its observation under the source lock before
+probing formats or creating output. A late file or changed file or directory
+identity at that boundary refuses the run and preserves sources. The worker
+also rechecks the observed directories after its format and admission scan and
+before output preparation. This uses one metadata check per observed directory,
+without enumerating files again. The claim is ephemeral and both components use
+the same version. Full discovery on resume uses the same directory recheck.
+Failed-only retry continues through saved-state admission.
+
+`drag_and_drop_processor --plan-json --mode fast-img -- INPUT` previews
+the saved Fast IMG task, occupied output locations and the output for a fresh
+attempt. Add `--strategy avif`, `--shortest-path`, `--retry`, `--no-resume` or
+`--retry-failed` as appropriate. A failed-only preview can be bound to an
+explicit `--retry-failed-parent`. The preview reads checkpoint and path state
+without a media worker, Photos query or execution session. SQLite can update its
+shared-memory reader coordination file during this read. Saved failure counts
+describe the previous attempt. Verified completion, reusable items and possible
+Photos duplicates stay unknown until their respective evidence is checked.
+When there is a proposed output, the version 2 plan can include a storage
+snapshot for that exact path. It uses the same filesystem location as the
+launch capacity check and reports unknown when it cannot read the available
+bytes. The snapshot neither reserves space nor estimates this task's demand.
+If only the private Photos working folder is unavailable, the version 2 plan
+can still propose a saved output with `fresh_output` set to null and a
+`fresh_unavailable_reason`. The App can offer the saved action while showing
+why it cannot start fresh. An explicit fresh request and an unreserved retry
+still require the private folder to be usable.
+The preview and launcher check saved failed-only attempts against the same
+effective Photos settings, including the configured library, album naming and
+folder structure. If the previous attempt is incompatible, the automatic plan
+can offer only a fresh start when its destination is available. The version 2
+plan marks that attempt with `previous.delivery_conflict`. An explicit request
+to continue that attempt is refused.
+The native confirmation passes the chosen output back to the launcher as an
+assertion. A changed destination requires a new preview, and the worker still
+checks current input, tool, configuration and delivery evidence before reuse.
+If old checkpoint records require migration, the preview reports this without
+reading them as current execution proof. The native run flow can ask to update
+those records, then repeats the preview. The state-only launcher command
+`--migrate-fast-img-state --mode fast-img -- INPUT` updates the saved records
+under the normal locks without starting a media worker.
+
+On macOS, the Spotlight content creation date uses the source Spotlight date
+when available. The EXIF fallback uses `DateTimeOriginal` with the explicit
+`OffsetTimeOriginal` from the same source file. If the EXIF offset is absent,
+the filesystem creation time supplies the fallback. Debug diagnostics identify
+which source supplied the value. The copied date alone does not establish a
+capture time or a date in the Photos library.
+
+The extra launcher traversal reads filesystem metadata only. The worker still
+performs its full content checks and independent delivery gates. The scope claim
+records the attempted handoff in invocation history. It carries no per-file
+media hash, execution policy, or cleanup receipt.
+
+## Background Native Validation
+
+### Main and debug windows
+
+Ordinary macOS launches expose one main window. A repeated ordinary launch
+returns to that window; there is no debug-window menu item or normal shortcut.
+If macOS delivers an ordinary reopen to a debug instance, it routes the request
+back to the normal window role instead of presenting the debug window.
+Development tools may explicitly start a separate native debug instance with
+`open -n "/path/to/Modern Format Boost.app" --args --debug-window`.
+There can be one normal main window and one debug main window;
+Settings, History and other child panels do not consume another main-window
+slot. Starting the same role again brings its existing window forward. Role
+leases are kernel locks in the real user's state directory, independent of
+`MFB_HOME_ROOT`; exiting or crashing releases them without deleting lock files.
+
+The debug window is labelled explicitly and uses separate MFB preferences and
+a private temporary state/log directory. It supports interface inspection,
+log viewing and read-only standard and Fast IMG preflights. Its process
+and terminal entrypoints reject media processing and Photos import, and it
+cannot remove history or run cache cleanup/backups. Configuration can still be
+inspected from existing sources; debug preferences do not rewrite those files.
+History browsing may read the existing production records; debug will not run
+the writable access-file repair path. Explicit log export may save a new local
+diagnostic artifact without changing the source records.
+The normal app's bundle identifier is unchanged.
+
+On Unix, real launcher/IMG/VID processing and the packaged verification,
+collection, XMP merge and Photos import tools acquire one per-user production
+task lease. Internal workers and managed tool subprocesses inherit the same
+lease, so a GUI or parent exit does not release it while those children are
+still working. An independent task is rejected before processing; read-only
+preflight and configuration queries remain available. Existing per-directory
+locks continue to protect their narrower operations. The LaunchServices
+PhotoKit helper holds its own shared native-writer lock; new production tasks
+check this lock as well, including after the parent exits during an import.
+Non-Unix CLI
+behavior is unchanged by this native-window feature.
+
+`--self-test`, including the check invoked during GUI compilation, runs with
+application activation prohibited and never brings its windows forward. Build
+validation uses a temporary `LSBackgroundOnly` bundle with a separate identity,
+the freshly compiled host and links to the real resources, so LaunchServices
+does not first register it as a regular application. The production bundle's
+metadata and final signing flow stay unchanged. It
+still creates the real AppKit controls and exercises localized content, layout,
+decision handling and close/reopen state. Alerts are laid out without modal or
+sheet presentation; lifecycle notifications detect presentation during the run,
+in addition to the final visible-window and active-application checks.
+Foreground visibility, focus and actual user interaction remain explicit native
+UI fixture/manual checks, not claims made by this background validation.
+
+An optional external developer observer lives at
+`crates/dev/native-qa/BackgroundBuildObserver.swift`. It is not part of normal
+build or app startup. Compile it with the installed macOS Swift compiler and
+run its deterministic lifecycle regressions before observing a build:
+
+```sh
+qa_root="$(mktemp -d)"
+xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  crates/dev/native-qa/BackgroundBuildObserver.swift -o "$qa_root/observer"
+"$qa_root/observer" --self-test
+"$qa_root/observer" "$qa_root/report" /usr/bin/env \
+  cargo run --locked --release -p dev --bin smart_build -- --gui
+```
+
+The command must actually run the private native self-test; a skipped GUI build
+does not establish observation coverage. Reports must use a new directory.
+Application equality binds samples to one lifecycle rather than treating a lost
+PID as a new process. A previously observed application's confirmed termination
+retains its valid identity and adds a terminal sample. The observer accepts
+AppKit termination notifications and stops reading that lifecycle's process
+properties or attributing later windows to its old PID after confirmed exit.
+Polling also checks termination before reading those properties. Never-observed children,
+unavailable window capture, conflicting identity and a child still running at
+command completion cannot pass. Activation, visible windows and non-prohibited
+policy observations remain failures after termination. The original native
+presentation guard remains authoritative for activity between external samples.
+
+Smart Build's `--gui` asks Cargo to check all bundled Rust tools in one
+incremental build, including the cache tool and launcher. Cargo can reuse
+current outputs. An output timestamp can be newer than a source edit that
+occurred during linking, so timestamps alone cannot select the Rust targets
+for App publication. Before signing and publishing, Smart Build also checks
+for further source changes. On macOS it also compares the built and signed
+Rust tools' Mach-O UUIDs. A Rust-only update reuses the native host and
+refreshes the signed App resources.
+
+## IMG Tool Runtime Lifetime
+
+External tool pinning is off by default. Standard IMG, Fast IMG and Restore
+JPEG use the configured or installed executables with their normal tool
+availability and media checks. This mode does not create or verify private tool
+copies, and a Homebrew or system update can change the tools available to a run.
+
+Enable **Settings → Performance → Pin and verify external tools**, set
+`execution.external_tool_snapshot` to `true`, or pass
+`--external-tool-snapshot=true` to IMG or the launcher to opt in.
+`--external-tool-snapshot=false` overrides a saved opt-in. On macOS, pinning
+captures the required executable and dependency files before media inventory or
+output preparation. Standard IMG includes FFmpeg, and Fast IMG AVIF captures
+its AVIF tools instead of JXL tools. Private snapshots are recovery state.
+A fresh task can select newly installed tools.
+
+`MFB_TOOL_SNAPSHOT=` is a flushed schema-1 control event with `pipeline: "img"`,
+`state` (`preparing`, `ready`, `blocked`), `boundary`, exact `tool_names`, optional
+`identity` and `manifest_path`, and a bounded cause/message. Only the listed
+snapshot tools are independent of their original installation. Ancillary media
+executables are bound to selected absolute paths and observed when used;
+ImageMagick delegates/plugins, external configuration and operating-system
+libraries are not claimed to be frozen. Non-macOS currently reports
+`live-observed`; it does not claim an independent dependency snapshot.
+
+The launcher keeps the first verified snapshot authority for each pipeline in
+the current batch and supplies it to later workers through their individual
+environments. Starting another batch resets that in-memory binding. It does not
+change the parent process environment or let one pipeline replace another's
+tool selection. Matching tool selections and content reuse the verified runtime directory;
+tools and dependency files are not copied for every media file. Source and
+private-member hashes, original selection paths and the protected OS boundary
+are retained in the manifest. Explicit `DYLD_*` loader overrides are rejected
+rather than silently discarded or presented as a closed runtime.
+
+The IMG binding scope is the shared media-tool name list. Operating-system
+resource/control helpers such as `sysctl` keep their existing resolution policy
+and cannot poison the media runtime merely because they are outside that list.
+Asking whether an optional media tool exists does not count as executing it;
+missing optional capabilities return unavailable without a shared-failure latch.
+Actual execution still cannot substitute an unbound PATH encoder or verifier.
+
+Fast IMG markers and standard IMG checkpoints record whether the task used
+unpinned tools or a private manifest and identity. Resume uses the saved mode.
+If the setting changed, restore the original setting to resume, or start a new
+task to use the current setting. Pinned resume checks the original private
+material and refuses a conflicting manifest or explicit tool override. A complete
+private snapshot survives upgrades or removal of the original installation.
+Historical completed-file proofs without recorded tool authority require fresh
+verification. Non-macOS has no persisted snapshot authority for pinned resume.
+
+With pinning enabled, IMG checks private snapshot hashes before each encoding
+wave and critical delivery or deletion boundary. Executable filesystem identity is an additional
+early change detector, not content proof. After a failed operation, full private
+snapshot hashes and bounded executable probes distinguish shared tool failure
+from media failure. Shared failure stops
+further admission; independently verified results from the current wave are
+persisted, while its unresolved items and later inputs remain pending rather
+than becoming fabricated media failures. The control event does not increment
+media failure counts. A missing bound selection cannot fall through to a newer
+bare PATH tool. These checks preserve the existing E1–E11 comparisons and all
+final verification/deletion requirements; no speed improvement is claimed.
+
+A slow or unconfirmed version/help probe is not evidence of a damaged tool or
+media file. The shared probe uses the existing tool readiness budget with a
+diagnostic soft deadline. An unresolved response retains pending work for retry
+and reports `tool_probe_unconfirmed`; it does not poison the stored tool
+identity. Actual missing/changed materials and explicit failed probes remain
+distinct, recorded errors. Probe output is bounded and child processes remain
+managed for cancellation and cleanup.
+
+The GUI shows a compact, localized tool status independently from media counts.
+Shared faults retain their stated cause even if a later worker emits another
+ready event. The in-app tools guide explains fixed copies, upgrades, resume and
+the external configuration/platform boundaries; detailed diagnostics remain in
+the worker output and history. `--tool-runtime-ui-fixture` renders synthetic
+tool status without launching processors or querying a real Photos library.
+
+## Metadata Diagnostics and History Overview
+
+A successful metadata audit emits one structured INFO event, rendered once by
+each diagnostic sink. Its source, destination, policy or XMP context, category
+and audit call site remain available; the terminal uses the same event for its
+human-readable message. This does not reduce metadata checks or remove captured
+external-tool evidence. Existing logs and history records are not rewritten.
+
+JPEG encoder failures retain the operating system's actual termination status,
+including a signal number and native core-dump indication where available.
+A signal alone does not identify its cause; it must not be labelled as an OOM,
+signature failure or corrupt input without further evidence.
+
+The ordinary History storage overview does not scan captured-output rows or
+their content-byte totals. Schema-2 `output_rows` and `output_bytes` are null
+when these details were not scanned, rather than fabricated as zero. The GUI
+labels this as an overview choice, independently from missing-schema support or
+a failed read. `--history-stats --check-integrity` still scans the records and
+returns exact output totals alongside its read-only structural checks. Those
+checks do not establish media, event-JSON or Photos correctness.
+
+## Large-batch Local Verification and Recovery
+
+Fast IMG saves successful per-file Gate 1 checks in the dedicated rebuildable
+SQLite cache.
+Recovery rehashes the complete source, output and adjacent XMP contents before
+reusing embedded-metadata, orientation/reconstruction or decode evidence.
+The proof also binds the exact task, explicit output mapping, processing
+contract, metadata policy, fixed tool snapshot, check schema and actual worker
+executable hash. A different worker build, changed content or changed authority
+requires fresh verification. Tasks without complete authority run all checks
+again; historical progress is never guessed into a new proof.
+
+Count, nonzero size, current source/output BLAKE3 and filesystem metadata remain
+fresh checks. Failures, cancelled probes, changed inputs and failed commits do
+not create successful receipts. A receipt is committed after its individual
+check, so interruption leaves earlier completed work reusable. Logs distinguish
+reused, fresh and invalidated checks. Gate 2/3 Photos custody, current library
+state and final source-deletion requirements still need their existing evidence.
+
+Local Photos custody queries, including the final source-deletion recheck, use
+`photos.verification_batch_size` instead of placing all pending UUIDs into one
+captured JSON response. Each response must parse completely and contain only
+its requested UUIDs without duplicates. A failed or oversized response remains
+an error; truncated output is never treated as delivery evidence.
+
+Fast IMG's final and resumed primary Photos checks bind each saved relative
+output, UUID, and output BLAKE3 before querying the library. The current
+original must still match the full BLAKE3 recorded for the Photos copy, or the
+output hash for an exact-copy receipt. A later pixel-equivalence check cannot
+replace that receipt. A mismatch blocks final cleanup and preserves the source.
+
+`gate1_verified_file` and `path_tree` are stored in `cache/mfb_cache.sqlite`
+under the selected MFB root. Its role and schema allow only these two
+rebuildable namespaces. The first use starts with empty cache data. Previous
+cache rows in the Core database stay there for compatibility and are reported
+separately once the dedicated cache exists or the Core database is relocated.
+Core backups use the current resolved database path. A backup of the split
+layout excludes inactive legacy cache rows from the staged copy, so stale
+cache hashes cannot block recovery of formal records.
+
+A standalone Core backup created with `cache_cleaner --local-backup PATH
+--json` includes the published snapshot's `snapshot_blake3`. Keep that value
+with the backup. To check it later, run `cache_cleaner --check-core-backup
+PATH --expected-backup-blake3 DIGEST --json`. The command checks the exact
+bytes against the receipt and verifies the versioned Core tables on a private
+copy. It refuses cache databases, links and adjacent SQLite sidecars. The
+original snapshot stays untouched. This check neither activates the snapshot
+nor establishes its provenance without an independently retained receipt.
+
+On macOS and Linux, run `cache_cleaner --migrate-core-state --yes --json` to relocate
+an existing Core database under the selected root. The operation requires the
+production lease. It retains a verified full rollback snapshot under
+`state/relocation-backups/` and fences the old SQLite database before activating
+the new location. The receipt reports the paths and store schema. An interrupted
+activation stops Core opens until the same explicit command verifies the
+recovery evidence and finishes. The verified backup contains the committed
+SQLite snapshot, including SQLite row identifiers and unknown tables. Keep the
+retained database and backup in place. Older binaries should use an isolated
+root if needed after the location change. Cache inspection, pruning previews,
+and routine launches never run migration.
+
+If the activated database is missing, `cache_cleaner --preview-core-recovery
+--json` verifies the historical rollback snapshot and reports its BLAKE3. After
+reviewing the result, pass that digest to `cache_cleaner --export-core-recovery
+NEW_DIRECTORY --expected-snapshot-blake3 DIGEST --yes --json`. Choose a new
+directory under a canonical, user-writable parent outside the selected MFB root
+and Git worktrees. The operation creates a read-only SQLite file and its
+provenance receipt. The app refuses to use this directory as an MFB state root.
+The snapshot captures state before relocation. Later Photos transactions and
+source cleanup still require their own evidence, and the original root remains
+blocked. Existing active databases and orphaned SQLite sidecars are preserved
+for separate recovery. Core and History backups both exclude the managed
+`cache/` and `state/` directories.
+
+Cache Settings and `cache_cleaner` show a combined storage size and separate
+Core and rebuildable database metadata. Directory pruning and global or exact
+source cache cleanup target the dedicated database when present. A relocated
+Core database is never a cache maintenance target. An existing legacy-only
+layout retains its legacy maintenance behavior. A cache file that
+disappears after maintenance selected it causes that operation to stop.
+Read-only inspection and preview do not initialize the dedicated database.
+Clearing or evicting cache data requires rechecking the affected files. The existing
+`cache.path_tree_max_bytes` value applies independently to directory snapshots
+and Gate 1 proof payloads; it is not a combined database or disk-size limit.
+`cache.path_tree_ttl_seconds` is the idle lifetime for directory snapshots and
+the age since successful verification for Gate proofs. Gate proof maintenance
+runs at session boundaries and every 256 new receipts; it can transiently
+exceed its payload budget by that bounded write interval. SQLite free pages
+remain reusable after deletion.
+
+On Unix, cache maintenance refuses multiply linked managed SQLite files
+before inspecting, backing up or pruning the managed store. This covers
+database sidecars and obsolete managed cache files. Rejected aliases remain
+at their existing paths.
+
+The optional PostgreSQL analysis cache initializes and upgrades its known
+schema in one transaction. Concurrent IMG and VID initializers serialize in
+that database. An unknown version or unversioned analysis tables block startup
+of the cache. A failed upgrade preserves the previous schema and rows.
+Replacing the analysis tables refuses dependent objects instead of cascading
+into them. The SQLite task store is outside this operation. Connection failure
+messages omit the configured PostgreSQL connection string.
+
+Gate metadata audits capture each parent directory's XMP namespace once and
+recheck the complete namespace before accepting the phase. Directory timestamps
+only trigger an earlier rescan; they never prove XMP bytes. Ambiguous candidates,
+links and namespace changes remain explicit errors. Photos proof-to-output
+binding uses an output index instead of repeatedly scanning the full manifest;
+hash and library identity checks remain mandatory.
+
+On macOS, scheduling combines available RAM with the kernel's native memory
+pressure signal. RAM and pressure samples use native APIs with a shared short
+cache rather than repeatedly launching `sysctl` and `vm_stat`. The RAM formula
+preserves the existing free-minus-speculative-plus-inactive definition and
+uses the kernel page size. Warning/critical pressure tightens every requested tier,
+including explicit Balanced. Unknown pressure remains unknown. Each Gate
+decoder uses the existing conservative thread budget at launch, leaving room
+for the desktop; pressure does not weaken checks or forcibly kill in-flight work.
+
+PTY master and spare slave descriptors are close-on-exec. A worker cannot keep
+its own disconnected terminal alive after the launcher exits. The production
+lease still belongs to live workers: closing a window alone never authorizes
+a second media task. App artifact refresh also requires this lease and refuses
+to replace active workers. This is not a promise of automatic GUI reconnection or
+months-long production acceptance.

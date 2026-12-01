@@ -9,12 +9,15 @@ use std::time::Duration;
 mod cleanup;
 pub use cleanup::{
     HistoryArtifactDecision, HistoryCleanupPreview, HistoryCleanupReceipt, HistoryCleanupRequest,
-    HistoryRunSelection, HistorySessionLease, acquire_history_session_lease,
-    execute_history_cleanup, preview_history_cleanup, register_history_artifacts,
+    HistoryForceCleanupPreview, HistoryForceCleanupReceipt, HistoryForceCleanupRequest,
+    HistoryReadOnlyAccessReceipt, HistoryRunSelection, HistorySessionLease,
+    acquire_history_session_lease, execute_history_cleanup, execute_history_force_cleanup,
+    prepare_history_read_only_access, preview_history_cleanup, preview_history_force_cleanup,
+    register_history_artifacts,
 };
 
 pub const HISTORY_DATABASE: &str = "history.sqlite3";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const OUTPUT_BATCH_LINES: usize = 128;
 const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const OUTPUT_READ_LIMIT: usize = 64 * 1024 * 1024;
@@ -92,6 +95,7 @@ pub struct HistoryStorageInspection {
 
 /// Inspect one committed snapshot without migration, repair, or payload decoding.
 /// Counts and byte lengths describe storage, not media outcomes or completed runs.
+/// Captured-output row and byte totals are scanned only with the full integrity check.
 pub fn inspect_history_store(
     log_dir: &Path,
     check_integrity: bool,
@@ -172,7 +176,7 @@ pub fn inspect_history_store(
             && overview.free_pages <= overview.page_count,
         "invalid history storage overview"
     );
-    if version == 2 {
+    if version >= 2 && check_integrity {
         overview.output_rows = Some(backup_row_count(
             &snapshot,
             "SELECT COUNT(*) FROM history_output",
@@ -220,7 +224,7 @@ pub fn inspect_history_store(
         for query in [
             "SELECT COUNT(*) FROM history_sessions WHERE typeof(session_id) != 'text' OR session_id = '' OR typeof(updated_at) != 'text' OR updated_at = ''",
             "SELECT COUNT(*) FROM history_events WHERE typeof(sequence) != 'integer' OR sequence <= 0 OR typeof(session_id) != 'text' OR session_id = '' OR typeof(ts) != 'text' OR ts = '' OR typeof(event) != 'text'",
-        ].into_iter().chain((version == 2).then_some(
+        ].into_iter().chain((version >= 2).then_some(
             "SELECT COUNT(*) FROM history_output WHERE typeof(sequence) != 'integer' OR sequence <= 0 OR typeof(session_id) != 'text' OR session_id = '' OR typeof(ts) != 'text' OR ts = '' OR typeof(pipeline) != 'text' OR pipeline = '' OR typeof(line) != 'text'")) {
             let invalid = backup_row_count(&snapshot, query)?;
             if invalid > 0 {
@@ -286,15 +290,12 @@ pub fn backup_history_store(log_dir: &Path, destination: &Path) -> Result<Histor
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    // READ_ONLY protects the main database; query_only would also prohibit the new output database.
-    connection
-        .execute(
-            "VACUUM main INTO ?1",
-            [backup
-                .to_str()
-                .context("history backup staging path is not UTF-8")?],
-        )
+    connection.pragma_update(None, "query_only", true)?;
+    let mut staged_db = Connection::open(&backup)?;
+    staged_db.pragma_update(None, "synchronous", "FULL")?;
+    foundation::mfb_sqlite_store::copy_sqlite_snapshot(&connection, &mut staged_db)
         .context("copy committed history SQLite snapshot; source retained")?;
+    drop(staged_db);
     drop(connection);
 
     let mut verified = Connection::open_with_flags(
@@ -357,7 +358,7 @@ fn backup_row_count(snapshot: &Transaction<'_>, query: &str) -> Result<u64> {
 fn validate_backup_schema(snapshot: &Transaction<'_>, version: i64) -> Result<()> {
     for table in ["history_sessions", "history_events"]
         .into_iter()
-        .chain((version == 2).then_some("history_output"))
+        .chain((version >= 2).then_some("history_output"))
     {
         let kind: String = snapshot.query_row(
             "SELECT type FROM sqlite_schema WHERE name=?1",
@@ -559,6 +560,7 @@ pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Re
             name,
             "MFB_HISTORY_CONTEXT"
                 | "MFB_HISTORY_INPUT_PLAN"
+                | foundation::batch::history_source_set::HISTORY_SOURCE_SET_EVENT
                 | "MFB_HISTORY_CONFIG"
                 | "MFB_HISTORY_INVOCATION"
                 | "MFB_HISTORY_WORKER_EXECUTION"
@@ -566,7 +568,13 @@ pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Re
                 | "MFB_HISTORY_SUMMARY"
                 | "MFB_HISTORY_VERIFICATION"
                 | "MFB_HISTORY_OUTPUT_CLEANUP"
+                | "MFB_HISTORY_PHOTOS_CLEANUP_RECOVERY"
+                | "MFB_HISTORY_HISTORICAL_OUTPUT_CLEANUP"
                 | "MFB_HISTORY_FAST_IMG_RESULT"
+                | "MFB_HISTORY_FAST_IMG_FAILED_RETRY_REQUEST"
+                | "MFB_HISTORY_FAST_IMG_RETRY_REUSED"
+                | "MFB_HISTORY_FAST_IMG_RETRY_FINALIZED"
+                | "MFB_HISTORY_FAST_IMG_STATE_MIGRATION"
                 | "MFB_HISTORY_FINISHED"
         ),
         "unsupported history event: {name}"
@@ -654,6 +662,8 @@ fn read_selected_session_output(
     let mut statement = transaction.prepare(
         "SELECT line FROM history_output WHERE session_id=?1 AND sequence>?2
          AND (?3=0 OR instr(line,'MFB_FAST_IMG_RESULT=')>0
+             OR instr(line,'MFB_FAST_IMG_RETRY_REUSED=')>0
+             OR instr(line,'MFB_FAST_IMG_RETRY_FINALIZED=')>0
               OR instr(line,'MFB_CONVERTED_BYTES=')>0
               OR substr(ltrim(line),1,10)='[SIZE    ]'
               OR substr(ltrim(line),1,13)='[FAIL    ]   '
@@ -698,7 +708,13 @@ fn open_history_write(log_dir: &Path) -> Result<Connection> {
     )
     .with_context(|| format!("open processing history {}", path.display()))?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+    )?;
+    ensure!(
+        connection.pragma_query_value(None, "secure_delete", |row| row.get::<_, i64>(0))? == 1,
+        "History secure writes are unavailable"
+    );
     ensure_schema(&mut connection)?;
     foundation::mfb_sqlite_store::enable_wal(&connection)
         .context("processing history schema retained; failed to enable WAL")?;
@@ -768,7 +784,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
     {
         let snapshot = connection.transaction()?;
         let version: i64 = snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == SCHEMA_VERSION {
+        if (2..=SCHEMA_VERSION).contains(&version) {
             return validate_schema(&snapshot, version);
         }
     }
@@ -801,9 +817,10 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
                 PRAGMA user_version=1;",
             )?;
             migrate_history_v1(&transaction)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         1 => migrate_history_v1(&transaction)?,
-        SCHEMA_VERSION => validate_schema(&transaction, SCHEMA_VERSION)?,
+        2..=SCHEMA_VERSION => validate_schema(&transaction, version)?,
         _ => bail!("unsupported history database version {version}; original retained"),
     }
     transaction
@@ -843,6 +860,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
     fn storage_inspection_counts_committed_utf8_rows_without_creating_or_migrating() -> Result<()> {
         let root = tempfile::tempdir()?;
         let missing = root.path().join("missing");
@@ -863,6 +881,11 @@ mod tests {
             "INSERT INTO history_sessions VALUES ('not-committed', 'later')",
             [],
         )?;
+        let quick = inspect_history_store(root.path(), false)?;
+        let quick_overview = quick.overview.context("missing quick overview")?;
+        assert_eq!((quick_overview.sessions, quick_overview.events), (1, 1));
+        assert!(quick_overview.output_rows.is_none() && quick_overview.output_bytes.is_none());
+        assert!(quick.integrity.is_none());
         let inspected = inspect_history_store(root.path(), true)?;
         let overview = inspected.overview.context("missing overview")?;
         assert_eq!(
@@ -895,6 +918,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn storage_integrity_reports_relationship_and_type_issues_without_payload_claims() -> Result<()>
     {
         let root = tempfile::tempdir()?;
@@ -937,6 +961,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn storage_inspection_refuses_unknown_corrupt_and_linked_sources() -> Result<()> {
         let root = tempfile::tempdir()?;
         assert!(inspect_history_store(Path::new("relative"), false).is_err());
@@ -966,6 +991,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn storage_inspection_rejects_duplicate_sequence_schema_without_repair() -> Result<()> {
         let root = tempfile::tempdir()?;
         append_history_event(root.path(), "one", EVENT)?;
@@ -992,6 +1018,7 @@ mod tests {
     const EVENT: &str = "MFB_HISTORY_FINISHED={\"schema_version\":1,\"outcome\":\"failed\",\"error\":\"synthetic\\nerror\"}";
 
     #[test]
+    #[serial_test::serial]
     fn closed_history_retains_wal_sidecars_for_read_only_readers() {
         let directory = tempfile::tempdir().unwrap();
         append_history_event(directory.path(), "cold-history", EVENT).unwrap();
@@ -1027,7 +1054,7 @@ mod tests {
              INSERT INTO history_sessions VALUES ('original', 'synthetic timestamp');
              INSERT INTO history_events(session_id, ts, event) VALUES ('original', 'synthetic timestamp', 'UNRECOGNIZED_RAW_EVENT=not rewritten');
              CREATE TABLE extra_raw_evidence(payload BLOB);
-             INSERT INTO extra_raw_evidence VALUES (x'000102ff');
+             INSERT INTO extra_raw_evidence(rowid, payload) VALUES (101, x'000102ff');
              PRAGMA user_version=1;",
         ).unwrap();
         if version == 2 {
@@ -1087,6 +1114,13 @@ mod tests {
             .query_row("SELECT event FROM history_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(raw, "UNRECOGNIZED_RAW_EVENT=not rewritten");
+        assert_eq!(
+            backup
+                .query_row("SELECT rowid FROM extra_raw_evidence", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            101
+        );
         assert_eq!(
             backup
                 .query_row("SELECT payload FROM extra_raw_evidence", [], |row| row
@@ -1279,6 +1313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn config_history_marker_is_allowed_without_changing_schema() {
         let directory = tempfile::tempdir().unwrap();
         let event = "MFB_HISTORY_CONFIG={\"schema_version\":1,\"pipeline\":\"img\"}";
@@ -1298,6 +1333,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved, input_plan);
+        let migration = "MFB_HISTORY_FAST_IMG_STATE_MIGRATION={\"schema_version\":1,\"migrated\":1,\"retired\":1}";
+        append_history_event(directory.path(), "session", migration).unwrap();
+        let saved: String = connection
+            .query_row(
+                "SELECT event FROM history_events ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, migration);
         assert!(
             append_history_event(
                 directory.path(),
@@ -1309,6 +1354,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_storage_history_marker_uses_current_schema() {
         let directory = tempfile::tempdir().unwrap();
         let event = "MFB_HISTORY_OUTPUT_STORAGE={\"schema_version\":1,\"pipeline\":\"img\"}";
@@ -1339,6 +1385,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn history_is_ordered_transactional_and_rejects_unknown_databases() {
         let directory = tempfile::tempdir().unwrap();
         for session in ["first", "second", "first"] {
@@ -1395,6 +1442,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn schema_one_migrates_without_changing_existing_history() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(HISTORY_DATABASE);
@@ -1443,6 +1491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn failed_schema_migration_retains_original_database() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(HISTORY_DATABASE);
@@ -1479,6 +1528,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn fast_img_evidence_is_independent_of_verbose_log_size() {
         let directory = tempfile::tempdir().unwrap();
         let mut writer = HistoryOutputWriter::open(directory.path(), "batch").unwrap();
@@ -1492,7 +1542,7 @@ mod tests {
             "INSERT INTO history_output(session_id, ts, pipeline, line) VALUES ('batch','now','img',CAST(zeroblob(?1) AS TEXT))",
             [OUTPUT_READ_LIMIT as i64],
         ).unwrap();
-        let evidence = "MFB_FAST_IMG_RESULT=current-attempt\n[FAIL    ]   bad.jpeg: retained\n[SIZE    ] files_converted: 2\nMFB_CONVERTED_BYTES={\"schema_version\":1,\"scope\":\"converted_this_run\",\"input_bytes\":null,\"output_bytes\":null}";
+        let evidence = "MFB_FAST_IMG_RESULT=current-attempt\nMFB_FAST_IMG_RETRY_REUSED=current-request\nMFB_FAST_IMG_RETRY_FINALIZED=current-finish\n[FAIL    ]   bad.jpeg: retained\n[SIZE    ] files_converted: 2\nMFB_CONVERTED_BYTES={\"schema_version\":1,\"scope\":\"converted_this_run\",\"input_bytes\":null,\"output_bytes\":null}";
         for line in evidence.lines() {
             writer.push_line("img", line).unwrap();
         }
@@ -1533,6 +1583,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_writer_batches_orders_and_scopes_lines() {
         let directory = tempfile::tempdir().unwrap();
         let mut first = HistoryOutputWriter::open(directory.path(), "first").unwrap();
@@ -1577,6 +1628,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_writer_counts_only_its_committed_records_and_utf8_line_bytes() {
         let directory = tempfile::tempdir().unwrap();
         let mut writer = HistoryOutputWriter::open(directory.path(), "session").unwrap();
@@ -1613,6 +1665,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_writer_rejects_counter_overflow_before_committing_rows() {
         for totals in [(u64::MAX, 0), (0, u64::MAX)] {
             let directory = tempfile::tempdir().unwrap();
@@ -1637,6 +1690,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_flush_rolls_back_and_keeps_buffer_on_failure() {
         let directory = tempfile::tempdir().unwrap();
         let mut writer = HistoryOutputWriter::open(directory.path(), "session").unwrap();
@@ -1674,6 +1728,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn history_read_snapshot_does_not_block_events_or_captured_output() {
         let directory = tempfile::tempdir().unwrap();
         append_history_event(directory.path(), "original", EVENT).unwrap();
@@ -1721,6 +1776,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn concurrent_history_openers_preserve_all_sessions_and_output() {
         let directory = tempfile::tempdir().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
@@ -1779,6 +1835,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn output_reads_support_schema_one_and_reject_malformed_current_schema() {
         let directory = tempfile::tempdir().unwrap();
         assert_eq!(

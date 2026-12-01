@@ -18,9 +18,11 @@ Apple 照片图库集成仅限 macOS。当前开发版本为 **0.12.0**，开发
 | 处理方式 | 主要行为 | 适合什么情况 |
 | --- | --- | --- |
 | **普通图片** / `img run` | 按完整静图策略处理，通常输出 JXL；不适合再次编码的现代有损格式保留原格式。 | 一般图片归档。 |
-| **Fast IMG · JXL** / `img fast-img --strategy jxl` | 将真实 JPEG 可逆转码为 JXL；符合条件的现代有损静图另走经过核验的照片图库交付路径。 | 集中归档 JPEG，或交付到 Apple 照片图库。 |
+| **Fast IMG · JXL** / `img fast-img --strategy jxl` | JPEG 可逐字节恢复。静态 PNG 和已确认无损的 WebP、AVIF 以 d=0 探索多个努力值。核验通过且完整文件小于或等于原件时采用 JXL，更大时保留原件。符合条件的有损静图沿用原格式图库交付。 | 归档 JPEG 和无损静图，或交付到 Apple 照片图库。 |
 | **Fast IMG · AVIF** / `img fast-img --strategy avif` | 使用独立的 AVIF 体积与质量策略；已有 AVIF 不再重新编码。 | 允许清理元数据的表情包等图片集合。 |
 | **视频** / `vid run` | 处理视频和动图，默认 HEVC，也可选择 AV1。 | 有动态语义的媒体，而不是静图转换。 |
+| **快速视频 · GIF 原件** / `vid fast-vid` | 按内容识别有画面变化的动态 GIF，原件就地保留。加上 `--shortest-path` 可将原件导入 Apple 照片，图库核验通过后才可清理对应源文件。 | 本地检查 GIF 收藏，或在 macOS 上导入图库。可用 `--dry-run` 预览。 |
+| **快速视频 · HEVC MOV 原件** / `vid fast-vid --strategy hevc-mov` | 按内容核对独立的 HEVC 编码 QuickTime 影片。勾选导入后原样交付，保留音轨和内嵌元数据，核验图库原件后才清理源文件。 | 本地检查已有 MOV，或在 macOS 导入照片。 |
 
 MFB 根据实际内容识别格式，不只看扩展名。图片和视频各有职责：`img` 不会把不适合的
 文件悄悄交给 `vid`。Fast IMG 表示处理范围更集中，不保证每个文件都比普通模式更快。
@@ -52,8 +54,8 @@ MFB 根据实际内容识别格式，不只看扩展名。图片和视频各有�
 1. 打开 `Modern Format Boost.app`，选择或拖入文件、文件夹。
 2. 选择对应的图片或视频处理方式，在**设置**中检查该模式自己的质量、搜索、工具和
    照片图库选项。
-3. 第一次运行前先用**预览**确认范围。只有确实要交付到当前选中图库时，才勾选
-   **导入到照片**。
+3. 用**预览**确认将处理哪些文件。快速视频和快速图像都有**导入到照片**复选框。
+   快速视频取消勾选时会就地检查并保留所选类型的原件，勾选时会导入原件并在核验后清理对应源文件。
 4. 完成后先看摘要；通过**处理历史**查看当次的数量、路径、验证、清理和诊断记录，
    无需手动翻找日志文件夹。
 
@@ -98,6 +100,9 @@ cargo run --locked -p dev --bin smart_build -- --all
 并替换仓库根目录的 `Modern Format Boost.app`。
 **该应用正在处理文件时，不要执行此构建命令。** 原生构建还需要 Apple 命令行开发工具。
 
+界面文案维护在[原生界面 JSON 字典](../crates/gui/src-macos/Locales)中，包含英语、简体中文
+和日语。Smart Build 会核对三种语言的键是否一致，再编译为应用包内的 Apple 字符串资源。
+
 Linux、Windows 的依赖配置可参考[媒体依赖安装器](../crates/dev/src/bin/install_media_dependencies.rs)
 和[构建工作流](../.github/workflows)。设置中的**检查处理工具**可查看实际使用的路径
 和版本输出，但版本命令成功不等于编解码能力或交付验证通过。
@@ -127,7 +132,7 @@ vid config show --effective
 通过 `img --help`、`img run --help`、`img fast-img --help` 或 `vid run --help`
 查看对应模式的当前参数，不要直接把某种模式的参数套到另一种模式。
 普通 `vid run` 要求能连接到 PostgreSQL；数据库分析、训练还使用 pgvector。
-`vid config`、`vid fast-gif`、普通 IMG 的本地识别和 Fast IMG **不需要 PostgreSQL**。
+`vid config`、`vid fast-vid`、普通 IMG 的本地识别和 Fast IMG **不需要 PostgreSQL**。
 
 ## 设置、失败与恢复
 
@@ -153,6 +158,8 @@ Fast IMG 会先查找匹配的保存状态，再决定是否需要建立新输�
 
 ## 文档导航
 
+[目录结构与文档索引](README.md)
+
 | 想了解什么 | 对应文档 |
 | --- | --- |
 | 版本改动和开发记录 | [更新日志](CHANGELOG.md) |
@@ -169,7 +176,7 @@ Fast IMG 会先查找匹配的保存状态，再决定是否需要建立新输�
 
 主要模块是 `crates/img`、`crates/vid`、共享的 `crates/foundation`、Rust 开发工具
 `crates/dev`，以及原生 GUI `crates/gui/src-macos`。改动应保留相关行为约定，并补充
-有针对性的回归检查。[CI](../.github/workflows/ci-quality.yml)覆盖的是某个代码版本，
+有针对性的回归检查。[CI](../.github/workflows/desktop-quality.yml)覆盖的是某个代码版本，
 不是任意真实媒体批次或实时照片图库行为的完成证明。
 
 训练、分析开发使用 Rust 入口 `cargo run --locked -p dev --bin run_training --`；
@@ -180,6 +187,6 @@ Fast IMG 会先查找匹配的保存状态，再决定是否需要建立新输�
 正式命令和保留的 Python 用途见 [Python/Rust 迁移说明](PYTHON_RUST_MIGRATION.md#canonical-commands)。
 贡献时不要提交私人媒体、图库、本机路径、数据库或凭据。
 
-MFB 采用 [MIT 许可证](../LICENSE)。外部编码器和依赖仍遵守各自的许可证，
-详见[依赖声明](LICENSES.json)。本项目仍是持续开发中的私人工具，不能替代备份，
+MFB 源代码采用 [MIT 许可证](../LICENSE)。依赖和外部工具仍遵守各自的许可证，
+详见[许可证与分发](LICENSING.md)。本项目仍是持续开发中的私人工具，不能替代备份，
 也不承诺所有格式和环境都能处理。

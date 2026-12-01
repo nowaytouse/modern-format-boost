@@ -257,13 +257,8 @@ pub fn determine_strategy(detection: &DetectionResult) -> Result<ConversionStrat
                     "cjxl '{}' '{}' -d {}",
                     input_path,
                     output_path.display(),
-                    foundation::runtime_config::active()
-                        .filter(|config| {
-                            config.img.quality_search
-                                != foundation::runtime_config::QualitySearch::Adaptive
-                        })
-                        .and_then(|config| config.img.jxl_distance)
-                        .unwrap_or(foundation::constants::JXL_ULTIMATE_DISTANCE)
+                    foundation::constants::JXL_ULTIMATE_DISTANCE
+                        .min(crate::lossless_converter::jxl_lossy_distance_limit())
                 ),
                 expected_reduction: foundation::constants::EXPECTED_REDUCTION_JXL_LOSSY_STATIC,
             })
@@ -535,6 +530,7 @@ fn finalize_conversion_output(
 
     if config.delete_original() {
         if let Some(integrity) = jpeg_integrity.as_ref() {
+            foundation::metadata::handle_aae_sidecar(input_path, output_path)?;
             foundation::fast_img::safe_delete_jpeg_source(input_path, output_path, integrity)?;
         } else {
             foundation::conversion::safe_delete_original(
@@ -641,12 +637,8 @@ fn convert_to_jxl(
                 | DetectedFormat::WEBM
                 | DetectedFormat::Unknown(_)
         ) {
-        foundation::runtime_config::active()
-            .filter(|config| {
-                config.img.quality_search != foundation::runtime_config::QualitySearch::Adaptive
-            })
-            .and_then(|config| config.img.jxl_distance)
-            .unwrap_or(foundation::constants::JXL_ULTIMATE_DISTANCE)
+        foundation::constants::JXL_ULTIMATE_DISTANCE
+            .min(crate::lossless_converter::jxl_lossy_distance_limit())
     } else {
         0.0
     };
@@ -705,24 +697,13 @@ fn convert_to_jxl(
             builder.apple_compat(true);
         }
 
-        let effort = foundation::jxl_effort_policy::encoder_effort_for_mode(
-            config.ultimate_mode(),
-            config.archive_mode(),
-        );
-        let efforts = foundation::jxl_effort_policy::effort_candidates(
-            foundation::jxl_effort_policy::JxlEffortContext::DirectEncode,
-            effort,
-        );
+        let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
         let (status, _) = foundation::jxl_effort_policy::run_effort_search(
             &input_abs,
             &output_abs,
             &efforts,
             |selected, candidate| {
-                let mut command = builder
-                    .output(candidate)
-                    .effort(selected)
-                    .allow_expert_options(config.allow_expert_options())
-                    .build();
+                let mut command = builder.output(candidate).effort(selected).build();
                 foundation::process_runner::run_command_with_liveness_timeout(
                     &mut command,
                     std::time::Duration::from_secs(120),

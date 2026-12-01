@@ -349,36 +349,48 @@ pub mod webp {
     /// carries no decodable VP8/VP8L bitstream.
     pub fn is_lossless_from_bytes(data: &[u8]) -> Result<bool> {
         let end = validated_webp_end(data)?;
-        if let Some(features) = ::webp::BitstreamFeatures::new(data) {
-            if features.has_animation() {
-                return detect_webp_animation_is_lossless(data);
-            }
-            if let Some(format) = features.format() {
-                match format {
-                    ::webp::BitstreamFormat::Lossless => return Ok(true),
-                    ::webp::BitstreamFormat::Lossy => return Ok(false),
-                    ::webp::BitstreamFormat::Undefined => {}
-                }
-            }
-        }
         let mut pos = 12;
+        let mut codec = None;
+        let mut animated = false;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
-            if chunk.id == *b"VP8L" {
-                return Ok(true);
-            }
-            if chunk.id == *b"VP8 " {
-                return Ok(false);
-            }
-            if chunk.id == *b"ANMF" {
-                return detect_webp_animation_is_lossless(data);
-            }
             pos = next;
+            let frame_codec = match &chunk.id {
+                b"VP8L" if chunk.payload.len() > 5 => FrameCodec::Lossless,
+                b"VP8 " if chunk.payload.len() > 10 => FrameCodec::Lossy,
+                b"VP8L" | b"VP8 " => {
+                    return Err(ImgQualityError::AnalysisError(
+                        "WebP: bitstream chunk ends in its codec header".to_string(),
+                    ));
+                }
+                b"ANIM" | b"ANMF" => {
+                    animated = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if codec.replace(frame_codec).is_some() {
+                return Err(ImgQualityError::AnalysisError(
+                    "WebP: multiple top-level VP8/VP8L bitstream chunks".to_string(),
+                ));
+            }
         }
-        Err(ImgQualityError::AnalysisError(format!(
-            "WebP: no VP8/VP8L bitstream chunk found in {} bytes; cannot determine losslessness",
-            data.len()
-        )))
+        let features = ::webp::BitstreamFeatures::new(data);
+        if animated
+            || features
+                .as_ref()
+                .is_some_and(::webp::BitstreamFeatures::has_animation)
+        {
+            return detect_webp_animation_is_lossless(data);
+        }
+        let native = features.and_then(|features| features.format());
+        match (codec, native) {
+            (Some(FrameCodec::Lossless), Some(::webp::BitstreamFormat::Lossless)) => Ok(true),
+            (Some(FrameCodec::Lossy), Some(::webp::BitstreamFormat::Lossy)) => Ok(false),
+            _ => Err(ImgQualityError::AnalysisError(
+                "WebP: no VP8/VP8L chunk with matching native codec evidence".to_string(),
+            )),
+        }
     }
 
     #[must_use]
@@ -828,29 +840,227 @@ pub mod gif {
     }
 }
 
+pub(super) mod heif_items {
+    use std::collections::{HashMap, HashSet};
+
+    fn child_boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+        std::iter::from_fn(move || {
+            let (kind, payload, next) = crate::common_utils::parse_isobmff_box(data, 0)?;
+            data = &data[next..];
+            Some((kind, payload))
+        })
+    }
+
+    fn unique_child(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        let mut matching =
+            child_boxes(data).filter_map(|(tag, payload)| (tag == kind).then_some(payload));
+        let payload = matching.next()?;
+        matching.next().is_none().then_some(payload)
+    }
+
+    fn read_item_id(data: &mut &[u8], wide: bool) -> Option<u32> {
+        if wide {
+            Some(u32::from_be_bytes(data.split_off(..4)?.try_into().ok()?))
+        } else {
+            Some(u32::from(u16::from_be_bytes(
+                data.split_off(..2)?.try_into().ok()?,
+            )))
+        }
+    }
+
+    fn primary_id(meta: &[u8]) -> Option<u32> {
+        let mut pitm = unique_child(meta, *b"pitm")?;
+        let [version @ (0 | 1), 0, 0, 0] = *pitm.split_off(..4)? else {
+            return None;
+        };
+        let id = read_item_id(&mut pitm, version == 1)?;
+        (id != 0 && pitm.is_empty()).then_some(id)
+    }
+
+    // Item payloads after the type include the name and optional MIME type.
+    type ItemTable<'a> = HashMap<u32, ([u8; 4], &'a [u8])>;
+
+    fn item_table(meta: &[u8]) -> Option<ItemTable<'_>> {
+        let mut table = unique_child(meta, *b"iinf")?;
+        let [version @ (0 | 1), 0, 0, 0] = *table.split_off(..4)? else {
+            return None;
+        };
+        let count = read_item_id(&mut table, version == 1)?;
+        if count > 4096 {
+            return None;
+        }
+        let mut items = HashMap::new();
+        for _ in 0..count {
+            let (tag, mut item, next) = crate::common_utils::parse_isobmff_box(table, 0)?;
+            table = table.get(next..)?;
+            if tag != *b"infe" {
+                return None;
+            }
+            let [version @ (2 | 3), 0, 0, 0 | 1] = *item.split_off(..4)? else {
+                return None;
+            };
+            let id = read_item_id(&mut item, version == 3)?;
+            if id == 0 || item.split_off(..2)? != [0; 2] {
+                return None;
+            }
+            let kind = item.split_off(..4)?.try_into().ok()?;
+            if items.insert(id, (kind, item)).is_some() {
+                return None;
+            }
+        }
+        table.is_empty().then_some(items)
+    }
+
+    fn hevc_image_items(meta: &[u8], primary: u32) -> Option<HashSet<u32>> {
+        let types = item_table(meta)?;
+        match &types.get(&primary)?.0 {
+            b"hvc1" => return Some(HashSet::from([primary])),
+            b"grid" => {}
+            _ => return None,
+        }
+        let mut iref = unique_child(meta, *b"iref")?;
+        let [version @ (0 | 1), 0, 0, 0] = *iref.split_off(..4)? else {
+            return None;
+        };
+        let mut tiles = None;
+        while !iref.is_empty() {
+            let (kind, mut reference, next) = crate::common_utils::parse_isobmff_box(iref, 0)?;
+            iref = iref.get(next..)?;
+            if kind != *b"dimg" {
+                continue;
+            }
+            let from = read_item_id(&mut reference, version == 1)?;
+            let count = usize::from(u16::from_be_bytes(
+                reference.split_off(..2)?.try_into().ok()?,
+            ));
+            if count == 0 || count > 4096 {
+                return None;
+            }
+            let mut ids = HashSet::new();
+            for _ in 0..count {
+                if !ids.insert(read_item_id(&mut reference, version == 1)?) {
+                    return None;
+                }
+            }
+            if !reference.is_empty() {
+                return None;
+            }
+            if from == primary && tiles.replace(ids).is_some() {
+                return None;
+            }
+        }
+        let tiles = tiles?;
+        if tiles
+            .iter()
+            .any(|id| types.get(id).map(|(kind, _)| *kind) != Some(*b"hvc1"))
+        {
+            return None;
+        }
+        Some(tiles)
+    }
+
+    // Require exactly one matching association for each contributing item.
+    // Extra configurations belonging to thumbnails do not affect the verdict.
+    pub(in crate::image) fn primary_codec_property(data: &[u8], codec: [u8; 4]) -> Option<&[u8]> {
+        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
+        let primary = primary_id(meta)?;
+        let mut wanted = if codec == *b"hvcC" {
+            hevc_image_items(meta, primary)?
+        } else {
+            HashSet::from([primary])
+        };
+        let properties = unique_child(meta, *b"iprp")?;
+        let mut ipco = unique_child(properties, *b"ipco")?;
+        let mut records = Vec::new();
+        while !ipco.is_empty() {
+            let (tag, data, next) = crate::common_utils::parse_isobmff_box(ipco, 0)?;
+            ipco = ipco.get(next..)?;
+            if records.len() == 0x7fff {
+                return None;
+            }
+            records.push((tag == codec).then_some(data));
+        }
+        let mut ipma = unique_child(properties, *b"ipma")?;
+        let [version @ (0 | 1), 0, 0, flags @ (0 | 1)] = *ipma.split_off(..4)? else {
+            return None;
+        };
+        let rows = u32::from_be_bytes(ipma.split_off(..4)?.try_into().ok()?);
+        if rows > 4096 {
+            return None;
+        }
+        let mut common = None;
+        let mut seen = HashSet::new();
+        for _ in 0..rows {
+            let id = read_item_id(&mut ipma, version == 1)?;
+            let count = usize::from(*ipma.split_off(..1)?.first()?);
+            let width = usize::from(flags) + 1;
+            let entries = ipma.split_off(..count * width)?;
+            if !seen.insert(id) {
+                return None;
+            }
+            if !wanted.remove(&id) {
+                continue;
+            }
+            let mut item_codec = None;
+            for entry in entries.chunks_exact(width) {
+                let index = match *entry {
+                    [n] => usize::from(n & 0x7f),
+                    [hi, lo] => usize::from(u16::from_be_bytes([hi, lo]) & 0x7fff),
+                    _ => return None,
+                };
+                if index != 0
+                    && records.get(index - 1)?.is_some()
+                    && item_codec.replace(index).is_some()
+                {
+                    return None;
+                }
+            }
+            let index = item_codec?;
+            if common.replace(index).is_some_and(|prior| prior != index) {
+                return None;
+            }
+        }
+        if !wanted.is_empty() || !ipma.is_empty() {
+            return None;
+        }
+        records.get(common? - 1).copied().flatten()
+    }
+
+    /// Exclude hidden or derived image items that libheif can omit from its handles.
+    pub(in crate::image) fn only_coded_planes(data: &[u8], plane_ids: &[u32]) -> bool {
+        let Some(items) = unique_child(data, *b"meta")
+            .and_then(|m| m.strip_prefix(&[0; 4]))
+            .and_then(item_table)
+        else {
+            return false;
+        };
+        let mut count = 0;
+        for (id, (kind, payload)) in items {
+            match &kind {
+                b"av01" if plane_ids.contains(&id) => count += 1,
+                b"Exif" => {}
+                b"mime"
+                    if payload.split(|byte| *byte == 0).nth(1) == Some(b"application/rdf+xml") => {}
+                _ => return false,
+            }
+        }
+        count == plane_ids.len()
+    }
+}
+
 pub mod avif {
     use crate::common_utils::find_all_box_data_recursive;
     use crate::unified_error::{ImgQualityError, Result};
     use std::fs;
     use std::path::Path;
 
-    /// Classify AVIF compression from container/codec evidence.
+    /// Classify primary AVIF compression from its associated codec property.
     ///
-    /// Evidence rules (positive proof only):
-    /// - `av1C` chroma subsampling 4:2:0 / 4:2:2 → `Lossy`. Subsampling
-    ///   discards chroma information; that is positive evidence of loss
-    ///   regardless of how the AV1 bitstream itself is coded.
-    /// - 4:4:4 (and monochrome without subsampling flags) → `Unknown`.
-    ///   Pixel-format properties — 4:4:4, 8/10/12-bit depth, identity `colr`
-    ///   matrix, `pixi` depths — describe the pixel format, not AV1
-    ///   quantization. A 4:4:4 12-bit AVIF can still be lossy, and a true
-    ///   lossless AVIF carries no container-level proof. The AV1 frame-level
-    ///   `coded_lossless` derivation is not recoverable from `av1C`, so
-    ///   compression semantics stay unproven.
+    /// Color subsampling is positive evidence of discarded chroma resolution.
+    /// Monochrome and 4:4:4 do not establish AV1 frame-level quantization.
     ///
     /// # Errors
-    /// Returns an error if no `av1C` box exists (malformed still AVIF) or the
-    /// box walker cannot parse the container.
+    /// Returns an error for absent or malformed AV1 configuration records.
     pub fn classify_compression(
         data: &[u8],
         path: &Path,
@@ -864,42 +1074,23 @@ pub mod avif {
                 path.display()
             )));
         }
-
-        // AVIF may carry several AV1 item-property configurations (primary,
-        // alpha, thumbnails). A single lossy auxiliary item does not prove the
-        // primary image lossy, so every av1C record must independently carry
-        // positive subsampling evidence before this destructive-route probe
-        // returns Lossy.
-        for av1c_data in av1c_boxes {
-            if av1c_data.len() < 3 {
+        for av1c in av1c_boxes {
+            if av1c.len() < 4 || av1c[0] != 0x81 || av1c[3] & 0xe0 != 0 {
                 return Err(ImgQualityError::AnalysisError(format!(
-                    "AVIF: av1C box is {} bytes (minimum 3 required); cannot determine compression — {}",
-                    av1c_data.len(),
+                    "AVIF: invalid av1C configuration record — {}",
                     path.display()
                 )));
-            }
-            if av1c_data[0] != 0x81 {
-                return Err(ImgQualityError::AnalysisError(format!(
-                    "AVIF: invalid av1C marker/version byte 0x{:02x}; cannot determine compression — {}",
-                    av1c_data[0],
-                    path.display()
-                )));
-            }
-
-            let byte2 = av1c_data[2];
-            let chroma_subsampling_x = (byte2 >> 3) & 0x01;
-            let chroma_subsampling_y = (byte2 >> 2) & 0x01;
-            let is_420 = chroma_subsampling_x == 1 && chroma_subsampling_y == 1;
-            let is_422 = chroma_subsampling_x == 1 && chroma_subsampling_y == 0;
-
-            if !is_420 && !is_422 {
-                // 4:4:4/monochrome is ambiguous. The reserved x=0,y=1
-                // combination is invalid rather than positive lossy evidence.
-                return Ok(CompressionType::Unknown);
             }
         }
 
-        Ok(CompressionType::Lossy)
+        // AV1 signals x=y=1 for monochrome too, with no chroma plane to subsample.
+        let Some(primary) = super::heif_items::primary_codec_property(data, *b"av1C") else {
+            return Ok(CompressionType::Unknown);
+        };
+        Ok(match primary[2] & 0x1c {
+            0x08 | 0x0c => CompressionType::Lossy,
+            _ => CompressionType::Unknown,
+        })
     }
 
     /// Classifies the compression of an AVIF file on disk.
@@ -916,17 +1107,47 @@ pub mod avif {
 }
 
 pub mod jxl {
-    use crate::common_utils::find_any_box_recursive;
     use crate::unified_error::{ImgQualityError, Result};
     use std::fs;
     use std::path::Path;
 
+    /// Require one complete display frame and only ordinary straight-alpha channels.
+    /// The separate exact sample comparison is still required to prove losslessness.
+    /// # Errors
+    /// Rejects incomplete, animated, XYB, non-modular or auxiliary-channel codestreams.
+    pub fn static_pixel_color_encoding(path: &Path) -> Result<Option<[u8; 4]>> {
+        let image = ::jxl_oxide::JxlImage::builder().open(path).map_err(|e| {
+            ImgQualityError::AnalysisError(format!("invalid pixel JXL codestream: {e}"))
+        })?;
+        let metadata = &image.image_header().metadata;
+        if !image.is_loading_done()
+            || image.num_loaded_keyframes() != 1
+            || metadata.animation.is_some()
+            || metadata.preview.is_some()
+            || metadata.xyb_encoded
+            || metadata.ec_info.len() > 1
+            || metadata
+                .ec_info
+                .iter()
+                .any(|channel| channel.alpha_associated() != Some(false))
+            || (0..image.num_loaded_frames()).any(|i| {
+                image
+                    .frame(i)
+                    .is_none_or(|f| f.header().encoding != ::jxl_oxide::frame::Encoding::Modular)
+            })
+        {
+            return Err(ImgQualityError::AnalysisError(
+                "JXL is not a complete single-image modular pixel encoding".into(),
+            ));
+        }
+        Ok(metadata.colour_encoding.cicp())
+    }
+
     /// Classify JXL compression from codestream evidence.
     ///
     /// Evidence rules (positive proof only):
-    /// - `jbrd` box → `JpegReconstruction`: the container stores the original
-    ///   JPEG bitstream for bit-exact reconstruction. Its own semantics — not
-    ///   plain `Lossless`.
+    /// - A complete codestream with usable JPEG reconstruction data →
+    ///   `JpegReconstruction`.
     /// - `xyb_encoded` (XYB color transform, `VarDCT` path) → `Lossy`. The XYB
     ///   transform itself is not information-preserving.
     /// - Any `VarDCT` frame with `xyb_encoded == false` → `Lossy` (`VarDCT`
@@ -953,14 +1174,35 @@ pub mod jxl {
             )));
         }
 
-        let is_naked = data.get(0..2) == Some(b"\xFF\x0A");
-
-        if !is_naked && find_any_box_recursive(data, *b"jbrd") {
-            return Ok(CompressionType::JpegReconstruction);
-        }
-
         match ::jxl_oxide::JxlImage::builder().read(Cursor::new(data)) {
             Ok(image) => {
+                use ::jxl_oxide::JpegReconstructionStatus;
+
+                if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                    return Err(ImgQualityError::AnalysisError(format!(
+                        "JXL: incomplete codestream — {}",
+                        path.display()
+                    )));
+                }
+                match image.jpeg_reconstruction_status() {
+                    JpegReconstructionStatus::Available => {
+                        image.reconstruct_jpeg(std::io::sink()).map_err(|error| {
+                            ImgQualityError::AnalysisError(format!(
+                                "JXL: invalid JPEG reconstruction — {} ({error})",
+                                path.display()
+                            ))
+                        })?;
+                        return Ok(CompressionType::JpegReconstruction);
+                    }
+                    JpegReconstructionStatus::Invalid => {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "JXL: invalid JPEG reconstruction data — {}",
+                            path.display()
+                        )));
+                    }
+                    JpegReconstructionStatus::Unavailable
+                    | JpegReconstructionStatus::NeedMoreData => {}
+                }
                 if image.image_header().metadata.xyb_encoded {
                     return Ok(CompressionType::Lossy);
                 }
@@ -1537,31 +1779,20 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn test_webp_lossless_detection() {
-        let webp_lossless = b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00";
-        let mut file =
-            NamedTempFile::new().unwrap_or_else(|_| panic!("Failed to create temporary file"));
-        file.write_all(webp_lossless)
-            .unwrap_or_else(|_| panic!("Failed to write to file"));
-
-        assert!(
-            webp::is_lossless(file.path()).expect("VP8L lossless probe should parse"),
-            "VP8L chunk should be detected as lossless"
-        );
-    }
-
-    #[test]
-    fn test_webp_lossy_detection() {
-        let webp_lossy = b"RIFF\x0c\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
-        let mut file =
-            NamedTempFile::new().unwrap_or_else(|_| panic!("Failed to create temporary file"));
-        file.write_all(webp_lossy)
-            .unwrap_or_else(|_| panic!("Failed to write to file"));
-
-        assert!(
-            !webp::is_lossless(file.path()).expect("VP8 lossy probe should parse"),
-            "VP8 chunk should be detected as lossy"
-        );
+    fn webp_compression_requires_matching_native_codec() -> crate::unified_error::Result<()> {
+        let pixels = (0..16 * 16 * 3)
+            .map(|i| u8::try_from(i % 251).expect("synthetic byte"))
+            .collect::<Vec<_>>();
+        let encoder = ::webp::Encoder::from_rgb(&pixels, 16, 16);
+        assert!(webp::is_lossless_from_bytes(&encoder.encode_lossless())?);
+        assert!(!webp::is_lossless_from_bytes(&encoder.encode(70.0))?);
+        for fake in [
+            &b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00"[..],
+            &b"RIFF\x0c\x00\x00\x00WEBPVP8 \x00\x00\x00\x00"[..],
+        ] {
+            assert!(webp::is_lossless_from_bytes(fake).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1695,8 +1926,8 @@ mod tests {
     }
 
     #[test]
-    fn test_jxl_jbrd_container_classifies_as_jpeg_reconstruction() {
-        // JXL container signature box + jbrd box: reversible-to-JPEG semantics.
+    fn jbrd_box_without_codestream_cannot_prove_reconstruction() {
+        // A reconstruction box by itself supplies no image or JPEG proof.
         let mut data = Vec::new();
         data.extend_from_slice(&[
             0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
@@ -1707,12 +1938,7 @@ mod tests {
         data.extend_from_slice(b"jbrd");
         data.extend_from_slice(&jbrd_payload);
 
-        assert_eq!(
-            jxl::classify_compression(&data, std::path::Path::new("jbrd.jxl"))
-                .expect("jbrd container must parse"),
-            crate::image_detection::CompressionType::JpegReconstruction,
-            "jbrd must keep its own reconstruction semantics, not plain lossless"
-        );
+        assert!(jxl::classify_compression(&data, std::path::Path::new("jbrd.jxl")).is_err());
     }
 
     #[test]

@@ -2,17 +2,20 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use dev::infra::drag_drop::{INTEGRITY_SUMMARY_JSON_PREFIX, IntegritySummaryMachine};
+use dev::infra::drag_drop::{
+    INTEGRITY_SUMMARY_JSON_PREFIX, INTEGRITY_UNAVAILABLE_JSON_PREFIX, IntegritySummaryMachine,
+    IntegrityUnavailableMachine, IntegrityUnavailableReason,
+};
 use dev::infra::ui_tokens::pick_symbol;
 use dev::media::scope::{
     SKIP_EXTS, classify_missing_entry, detect_true_format, integrity_stem_key,
     load_rust_outcomes_from_logs, load_session_routing, true_format_matches_processing_mode,
 };
 use foundation::common_utils::calculate_blake3_hash;
+use foundation::delivery_codec_strategy::FastVidOriginal;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -51,17 +54,104 @@ struct Args {
     )]
     fast_img_delivery: bool,
 
+    #[arg(long, hide = true, requires_all = ["verify", "fast_img_delivery"])]
+    fast_img_photos_cleanup_recovery: Option<String>,
+
+    #[arg(long, hide = true, requires_all = ["verify", "fast_img_delivery"], conflicts_with = "fast_img_photos_cleanup_recovery")]
+    fast_img_selected_source_blake3: Option<String>,
+
     #[arg(
         long = "fast-img-restore",
         help = "Verify fast-img restore-jpeg invariant."
     )]
     fast_img_restore: bool,
+    #[arg(long, hide = true, requires = "fast_img_restore")]
+    restore_source_file: bool,
 
     #[arg(
         long = "fast-img-marker-json",
         help = "Print fast-img marker lookup result as JSON for an optimized directory."
     )]
     fast_img_marker_json: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "WORKING_COPY",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_jpeg_execution", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json"],
+        help = "Observe remaining files in one exact Fast IMG working copy without cleaning it."
+    )]
+    fast_img_cleanup_inventory: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "PRIVATE_SEARCH_DIRECTORY",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_jpeg_execution", "fast_img_cleanup_inventory", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json"],
+        help = "Read the ownership reservation of an exact Fast IMG full JPEG effort scratch directory."
+    )]
+    fast_img_jpeg_scratch: Option<PathBuf>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_jpeg_execution", "fast_img_cleanup_inventory", "fast_img_jpeg_scratch", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json"],
+        help = "List bounded Fast IMG full JPEG effort scratch reservations without changing them."
+    )]
+    fast_img_jpeg_scratch_list: bool,
+
+    #[arg(
+        long,
+        value_name = "WORKING_COPY",
+        group = "encoder_execution",
+        requires = "source_relative",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_cleanup_inventory", "fast_img_jpeg_scratch", "fast_img_jpeg_scratch_list", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json"],
+        help = "Page through historical Fast IMG AVIF encoder evidence for one exact source."
+    )]
+    fast_img_avif_execution: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "WORKING_COPY",
+        group = "encoder_execution",
+        requires = "source_relative",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json"],
+        help = "Print historical Fast IMG JPEG encoder evidence for one exact source."
+    )]
+    fast_img_jpeg_execution: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "WORKING_COPY",
+        group = "encoder_execution",
+        requires = "source_relative",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_cleanup_inventory", "fast_img_jpeg_scratch", "fast_img_jpeg_scratch_list", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json", "after_receipt"],
+        help = "Read the saved Fast IMG admission for one exact source."
+    )]
+    fast_img_admission: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "WORKING_COPY",
+        group = "encoder_execution",
+        requires = "source_relative",
+        conflicts_with_all = ["verify", "fast_img_marker_json", "fast_img_cleanup_inventory", "fast_img_jpeg_scratch", "fast_img_jpeg_scratch_list", "fast_img_delivery", "fast_img_restore", "logs", "output", "session_audit", "print_integrity_summary", "print_integrity_json", "after_receipt"],
+        help = "Read committed Fast IMG delivery and cleanup evidence for one exact source."
+    )]
+    fast_img_source_evidence: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "SOURCE_KEY",
+        requires = "encoder_execution",
+        help = "Exact relative source path recorded by Fast IMG."
+    )]
+    source_relative: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "CURSOR",
+        requires = "encoder_execution",
+        help = "Page through encoder evidence. Use 'start' or the previous page's next_cursor."
+    )]
+    after_receipt: Option<String>,
 
     #[arg(long = "mode", value_parser = ["both", "images_only", "videos_only"], default_value = "both", help = "Limit integrity verification.")]
     mode: String,
@@ -72,23 +162,17 @@ struct Args {
     #[arg(
         long = "strategy",
         default_value = "jxl",
-        help = "Encoding strategy: jxl (default) or avif (Meme Mode 表情包模式)."
+        value_parser = ["jxl", "avif", "gif", "hevc-mov"],
+        help = "Delivery strategy: jxl, avif, gif, or hevc-mov."
     )]
     strategy: String,
 }
 
-fn file_content_blake3(path: &Path, chunk_size: usize) -> (Option<String>, Option<String>) {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => return (None, Some(e.to_string())),
-    };
-    let mut buf = vec![0u8; chunk_size];
-    let n = match file.read(&mut buf) {
-        Ok(n) => n,
-        Err(e) => return (None, Some(e.to_string())),
-    };
-    buf.truncate(n);
-    (Some(blake3::hash(&buf).to_hex().to_string()), None)
+fn file_content_blake3(path: &Path) -> (Option<String>, Option<String>) {
+    match calculate_blake3_hash(path) {
+        Ok(digest) => (Some(digest), None),
+        Err(error) => (None, Some(error.to_string())),
+    }
 }
 
 fn collect_media_files(
@@ -98,6 +182,7 @@ fn collect_media_files(
     let mut result: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let canonical_dir = directory.canonicalize().context("canonicalize directory")?;
     for entry in walkdir::WalkDir::new(&canonical_dir) {
+        foundation::batch_control::checkpoint()?;
         let entry = match entry {
             Ok(e) => e,
             Err(err) => return Err(anyhow::anyhow!("Walkdir error: {err}")),
@@ -138,7 +223,10 @@ fn collect_media_files(
 fn collect_regular_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     let canonical = directory.canonicalize().context("canonicalize")?;
-    for entry in walkdir::WalkDir::new(&canonical) {
+    for (index, entry) in walkdir::WalkDir::new(&canonical).into_iter().enumerate() {
+        if index % 64 == 0 {
+            foundation::batch_control::checkpoint()?;
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(err) => return Err(anyhow::anyhow!("Walkdir error: {err}")),
@@ -254,6 +342,9 @@ struct IntegrityStats {
     count_status_label: Option<String>,
     tier2_recorded: usize,
     tier2_verified_deleted: usize,
+    tier2_verified_absent_without_unlink: usize,
+    verified_local_aae: usize,
+    photos_local_aae_retention: bool,
 }
 
 fn integrity_count_status(stats: &IntegrityStats) -> String {
@@ -262,6 +353,17 @@ fn integrity_count_status(stats: &IntegrityStats) -> String {
         + stats.reconstruction_probe_errors;
     if unresolved > 0 {
         return format!("UNCONFIRMED ({unresolved} file classifications unresolved)");
+    }
+    if stats.scope == "fast_img_restore" {
+        if stats.has_warnings {
+            return format!(
+                "MISMATCH ({} restoration integrity issue(s))",
+                stats.integrity_failures
+            );
+        }
+        if stats.matched == 0 {
+            return "NO JPEG OUTPUTS".to_owned();
+        }
     }
     let delta = stats.count_delta;
     let mut delta_text = "MATCH".to_string();
@@ -299,139 +401,45 @@ fn integrity_count_status(stats: &IntegrityStats) -> String {
     delta_text
 }
 
-fn same_path(p1: &Path, p2: &Path) -> bool {
-    let c1 = match p1.canonicalize() {
-        Ok(c) => c,
-        Err(_) => p1.to_path_buf(),
-    };
-    let c2 = match p2.canonicalize() {
-        Ok(c) => c,
-        Err(_) => p2.to_path_buf(),
-    };
-    c1 == c2
-}
-
-fn fast_img_marker_candidates(optimized_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut list = Vec::new();
-    let marker_dir = foundation::process_lock::get_mfb_root()
-        .map_err(|e| format!("MFB state root unavailable: {e}"))?
-        .join("fast_img")
-        .join("markers");
-    if marker_dir.is_dir() {
-        let entries = fs::read_dir(&marker_dir)
-            .map_err(|e| format!("fast-img marker dir unreadable: {marker_dir:?}: {e}"))?;
-        let mut state_markers = Vec::new();
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| format!("fast-img marker dir unreadable: {marker_dir:?}: {e}"))?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                state_markers.push(path);
-            }
-        }
-        state_markers.sort();
-        list.extend(state_markers);
-    }
-    list.push(optimized_dir.join(".mfb_wc"));
-    list.push(optimized_dir.join("fastmode_img_marker.json"));
-    if let Some(parent) = optimized_dir.parent() {
-        list.push(parent.join("fastmode_img_marker.json"));
-    }
-    Ok(list)
-}
-
 fn load_fast_img_marker_for_optimized(
     optimized_dir: &Path,
 ) -> (Option<serde_json::Value>, Option<PathBuf>, Option<String>) {
-    let candidates = match fast_img_marker_candidates(optimized_dir) {
-        Ok(candidates) => candidates,
-        Err(err) => return (None, None, Some(err)),
+    let database = match foundation::fast_img_store::database_path() {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                None,
+                None,
+                Some(format!("fast-img state database unavailable: {error}")),
+            );
+        }
     };
-    for path in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    None,
-                    Some(path.clone()),
-                    Some(format!("fast-img marker unreadable: {path:?}: {e}")),
-                );
-            }
-        };
-        let val: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                if path.file_name().and_then(|f| f.to_str()) == Some(".mfb_wc") {
-                    return (
-                        None,
-                        Some(path.clone()),
-                        Some(format!("fast-img marker unreadable: {path:?}: {e}")),
-                    );
-                }
-                continue;
-            }
-        };
-        let working_copy = match val.get("working_copy").and_then(|v| v.as_str()) {
-            Some(s) => s,
-            None => continue,
-        };
-        if !same_path(Path::new(working_copy), optimized_dir) {
-            continue;
-        }
-        let src_jpeg_count = val
-            .get("src_jpeg_count")
-            .and_then(serde_json::Value::as_i64);
-        match src_jpeg_count {
-            Some(c) if c >= 0 => {}
-            _ => {
-                return (
-                    None,
-                    Some(path.clone()),
-                    Some(format!(
-                        "fast-img marker has invalid src_jpeg_count: {path:?}"
-                    )),
-                );
-            }
-        }
-        if let Some(skipped) = val.get("skipped_sources")
-            && !skipped.is_object()
-        {
-            return (
+    match foundation::pipeline::verification::read_marker(optimized_dir) {
+        Ok(marker) => match serde_json::to_value(marker) {
+            Ok(value) => (Some(value), Some(database), None),
+            Err(error) => (
                 None,
-                Some(path.clone()),
-                Some(format!(
-                    "fast-img marker has invalid skipped_sources: {path:?}"
-                )),
-            );
-        }
-        if let Some(failed) = val.get("failed_sources")
-            && !failed.is_object()
-        {
-            return (
-                None,
-                Some(path.clone()),
-                Some(format!(
-                    "fast-img marker has invalid failed_sources: {path:?}"
-                )),
-            );
-        }
-        return (Some(val), Some(path), None);
+                Some(database),
+                Some(format!("fast-img diagnostic export failed: {error}")),
+            ),
+        },
+        Err(error) => (
+            None,
+            Some(database),
+            Some(format!(
+                "fast-img state unavailable for {}: {error}",
+                optimized_dir.display()
+            )),
+        ),
     }
-    (
-        None,
-        None,
-        Some("fast-img marker missing for optimized directory".to_string()),
-    )
 }
 
 fn print_fast_img_marker_json(optimized_dir: &Path) -> Result<()> {
     let (marker, marker_path, marker_error) = load_fast_img_marker_for_optimized(optimized_dir);
     let payload = serde_json::json!({
         "marker": marker,
-        "marker_path": marker_path.map(|p| p.to_string_lossy().to_string()),
+        "marker_database_path": marker_path,
+        "marker_working_copy": optimized_dir,
         "marker_error": marker_error,
     });
     println!("{}", serde_json::to_string(&payload)?);
@@ -478,7 +486,10 @@ fn resolve_source_directory_for_post_cleanup(source_dir: &Path) -> Result<(PathB
                     source_dir.display()
                 ),
                 Err(link_error) if link_error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok((source_dir.to_path_buf(), false))
+                    let path = foundation::pipeline::verification::canonical_working_copy_path(
+                        source_dir,
+                    )?;
+                    Ok((path, false))
                 }
                 Err(link_error) => Err(link_error).with_context(|| {
                     format!("inspect missing source_dir {}", source_dir.display())
@@ -491,52 +502,535 @@ fn resolve_source_directory_for_post_cleanup(source_dir: &Path) -> Result<(PathB
     }
 }
 
+#[derive(Clone, Copy)]
+enum FastImgDeliveryScope<'a> {
+    Directory,
+    SelectedFile(&'a str),
+    PhotosCleanupRecovery(&'a str),
+}
+
 fn run_fast_img_delivery_check(
     source_dir: &Path,
     optimized_dir: &Path,
     report: &mut String,
     processing_mode: &str,
     strategy: &str,
+    scope: FastImgDeliveryScope<'_>,
 ) -> Result<IntegrityStats> {
-    let (source_dir, source_dir_exists) = resolve_source_directory_for_post_cleanup(source_dir)?;
-    let optimized_dir = if optimized_dir.exists() {
-        optimized_dir
-            .canonicalize()
-            .context("canonicalize optimized_dir")?
-    } else {
-        optimized_dir.to_path_buf()
+    run_fast_img_delivery_check_for_scope(
+        source_dir,
+        optimized_dir,
+        report,
+        processing_mode,
+        strategy,
+        scope,
+        |marker| {
+            let _custody = foundation::fast_img::verify_output_photos_custody(marker, true)?;
+            Ok(())
+        },
+    )
+}
+
+fn verified_fast_img_aae_outputs(
+    source: &Path,
+    output: &Path,
+    strategy: &str,
+    marker: Option<&serde_json::Value>,
+    media: &[PathBuf],
+    unexpected: &[(PathBuf, String)],
+) -> Result<(HashSet<PathBuf>, bool, Vec<PathBuf>)> {
+    use foundation::fast_img_store::{FastImgAdmissionSidecar, read_admission_plan};
+    use foundation::pipeline::verification::{
+        WorkingCopyMarker, validate_no_symlink_components, verify_regular_file_blake3,
     };
 
-    report.push_str("── FAST-IMG DELIVERY VERIFICATION ─────────────────────────────\n");
-    report.push_str(&format!("Source:    {}\n", source_dir.display()));
+    // Fast VID originals have no encoded work-copy media. Any local AAE is unowned.
+    if FastVidOriginal::from_strategy(strategy).is_some() {
+        return Ok((HashSet::new(), false, Vec::new()));
+    }
+
+    let sidecars: Vec<_> = unexpected
+        .iter()
+        .filter(|(_, reason)| reason == "unverified AAE companion")
+        .map(|(path, _)| path)
+        .collect();
+    let Some(marker) = marker
+        .and_then(|value| serde_json::from_value::<WorkingCopyMarker>(value.clone()).ok())
+        .filter(|marker| {
+            marker.is_terminal()
+                && marker.src_dir == source
+                && marker.working_copy == output
+                && marker.strategy == strategy
+        })
+    else {
+        return Ok((HashSet::new(), false, Vec::new()));
+    };
+    let admission = read_admission_plan(&marker).context(IntegrityUnavailableReason::Checkpoint)?;
+    if sidecars.is_empty()
+        && admission.as_ref().is_none_or(|plan| {
+            marker.blake3_log.keys().all(|key| {
+                !matches!(
+                    plan.get(key).and_then(|entry| entry.aae.as_ref()),
+                    Some(
+                        FastImgAdmissionSidecar::Present { .. }
+                            | FastImgAdmissionSidecar::Unresolved
+                    )
+                )
+            })
+        })
+    {
+        return Ok((HashSet::new(), false, Vec::new()));
+    }
+
+    let media: HashSet<&Path> = media.iter().map(PathBuf::as_path).collect();
+    let sidecar_keys: HashSet<_> = sidecars
+        .iter()
+        .map(|path| path.with_extension("aae"))
+        .collect();
+    let mut owners = HashMap::new();
+    let mut source_stems = HashMap::new();
+    for source_rel in marker
+        .blake3_log
+        .keys()
+        .chain(marker.skipped_sources.keys())
+        .chain(marker.failed_sources.keys())
+        .chain(marker.tier2_failed_sources.keys())
+        .chain(
+            marker
+                .tier2_imported_assets
+                .iter()
+                .map(|asset| &asset.rel_path),
+        )
+    {
+        let path = Path::new(source_rel);
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            let key = path.with_file_name(stem.to_lowercase());
+            *source_stems.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    for (source_rel, delivery) in &marker.blake3_log {
+        let Some(out_rel) = delivery.out_rel.as_deref() else {
+            continue;
+        };
+        let target = output.join(out_rel);
+        let key = target.with_extension("aae");
+        if sidecar_keys.contains(&key) && media.contains(target.as_path()) {
+            owners
+                .entry(key)
+                .and_modify(|record| *record = None)
+                .or_insert(Some((source_rel, delivery, target)));
+        }
+    }
+
+    let mut verified = HashSet::new();
+    for sidecar in sidecars {
+        foundation::batch_control::checkpoint()?;
+        let Some(Some((source_rel, delivery, target))) = owners.get(&sidecar.with_extension("aae"))
+        else {
+            continue;
+        };
+        let proof = (|| -> Result<()> {
+            let expected = admission
+                .as_ref()
+                .and_then(|plan| plan.get(*source_rel))
+                .and_then(|entry| entry.aae.as_ref());
+            let source_rel = Path::new(source_rel);
+            let stem = source_rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .context("AAE source stem")?;
+            anyhow::ensure!(
+                source_stems.get(&source_rel.with_file_name(stem.to_lowercase())) == Some(&1)
+            );
+            validate_no_symlink_components(source, source_rel).map_err(anyhow::Error::msg)?;
+            let source_media = source.join(source_rel);
+            foundation::safety::check_apple_photos_library(&source_media)
+                .map_err(anyhow::Error::msg)?;
+            let source_aae = foundation::metadata::find_aae_sidecar(&source_media)?
+                .context("recorded source AAE is unavailable")?;
+            anyhow::ensure!(
+                foundation::metadata::aae_sidecar_destination(&source_aae, target)? == *sidecar
+            );
+            validate_no_symlink_components(source, source_aae.strip_prefix(source)?)
+                .map_err(anyhow::Error::msg)?;
+            validate_no_symlink_components(output, target.strip_prefix(output)?)
+                .map_err(anyhow::Error::msg)?;
+            validate_no_symlink_components(output, sidecar.strip_prefix(output)?)
+                .map_err(anyhow::Error::msg)?;
+            verify_regular_file_blake3(target, &delivery.out)?;
+            if let Some(expected) = expected {
+                let FastImgAdmissionSidecar::Present {
+                    relative_path,
+                    blake3,
+                } = expected
+                else {
+                    anyhow::bail!("output AAE was not resolved at admission");
+                };
+                anyhow::ensure!(source_aae.as_os_str() == source.join(relative_path).as_os_str());
+                verify_regular_file_blake3(&source_aae, blake3)?;
+                verify_regular_file_blake3(sidecar, blake3)?;
+            } else {
+                foundation::metadata::verify_aae_sidecar_copy(&source_aae, sidecar)?;
+            }
+            Ok(())
+        })();
+        if proof.is_ok() {
+            verified.insert(sidecar.clone());
+        }
+    }
+    let photos = !marker.photos_imported_assets.is_empty()
+        || !marker.tier2_imported_assets.is_empty()
+        || marker.photos_library_path.is_some();
+    let mut unresolved = Vec::new();
+    if let Some(admission) = admission {
+        for (source_rel, delivery) in &marker.blake3_log {
+            foundation::batch_control::checkpoint()?;
+            let sidecar = admission
+                .get(source_rel)
+                .and_then(|entry| entry.aae.as_ref());
+            let safe = match sidecar {
+                Some(FastImgAdmissionSidecar::Present { relative_path, .. }) => {
+                    delivery.out_rel.as_ref().is_some_and(|out_rel| {
+                        foundation::metadata::aae_sidecar_destination(
+                            &source.join(relative_path),
+                            &output.join(out_rel),
+                        )
+                        .is_ok_and(|sidecar| verified.contains(&sidecar))
+                    })
+                }
+                Some(FastImgAdmissionSidecar::Unresolved) => false,
+                _ => true,
+            };
+            if !safe {
+                unresolved.push(PathBuf::from(source_rel));
+            }
+        }
+        unresolved.sort();
+    }
+    Ok((verified, photos, unresolved))
+}
+
+#[cfg(test)]
+fn run_fast_img_delivery_check_with(
+    source_dir: &Path,
+    optimized_dir: &Path,
+    report: &mut String,
+    processing_mode: &str,
+    strategy: &str,
+    verify_photos: impl FnOnce(&foundation::pipeline::verification::WorkingCopyMarker) -> Result<()>,
+) -> Result<IntegrityStats> {
+    run_fast_img_delivery_check_for_scope(
+        source_dir,
+        optimized_dir,
+        report,
+        processing_mode,
+        strategy,
+        FastImgDeliveryScope::Directory,
+        verify_photos,
+    )
+}
+
+/// Fast VID delivers originals. Bind every Photos receipt or retained failure to
+/// exactly one immutable source admission, including the smaller scope of a retry.
+fn verify_vid_original_admissions(
+    marker: &foundation::pipeline::verification::WorkingCopyMarker,
+    retry: Option<&foundation::fast_img_store::FailedRetryContext>,
+) -> Result<usize> {
+    use foundation::fast_img_store::{
+        FailedRetryDeliveryIntent, FailedRetrySourceRoute, FastImgAdmissionRoute,
+        read_admission_plan,
+    };
+    let original = FastVidOriginal::from_strategy(&marker.strategy)
+        .context("unsupported Fast VID original strategy")?;
+
+    anyhow::ensure!(
+        marker.is_terminal()
+            && marker.primary_source_count() == 0
+            && marker.recorded_source_count() == 0
+            && marker.photos_imported_assets.is_empty()
+            && marker
+                .processing_contract
+                .as_ref()
+                .is_some_and(|contract| contract.validate(&marker.strategy).is_ok()),
+        "Fast VID delivery requires a completed original-only checkpoint"
+    );
+
+    let outcomes: HashMap<_, _> = marker
+        .tier2_imported_assets
+        .iter()
+        .map(|asset| {
+            (
+                asset.rel_path.as_str(),
+                (asset.blake3.as_str(), Some(asset)),
+            )
+        })
+        .chain(
+            marker
+                .tier2_failed_sources
+                .iter()
+                .map(|(path, failure)| (path.as_str(), (failure.src.as_str(), None))),
+        )
+        .collect();
+    anyhow::ensure!(
+        outcomes.len() == marker.tier2_imported_assets.len() + marker.tier2_failed_sources.len()
+            && (marker.tier2_imported_assets.is_empty() || marker.photos_library_path.is_some()),
+        "Fast VID original outcomes have conflicting or unbound receipts"
+    );
+    let exact = if let Some(retry) = retry {
+        matches!(
+            retry.requested_delivery(),
+            FailedRetryDeliveryIntent::Photos { .. }
+        ) && retry.admissions().len() == outcomes.len()
+            && retry.admissions().iter().all(|(path, admission)| {
+                admission.route == Some(FailedRetrySourceRoute::Original)
+                    && outcomes.get(path.as_str()).is_some_and(|&(src, receipt)| {
+                        use foundation::fast_img_store::FailedRetrySidecar;
+                        src == admission.admitted_source_blake3
+                            && receipt.is_none_or(|asset| {
+                                matches!(admission.aae, FailedRetrySidecar::Absent)
+                                    && (original == FastVidOriginal::AnimatedGif
+                                        || matches!(admission.xmp, FailedRetrySidecar::Absent))
+                                    && asset.matches_original_xmp(match &admission.xmp {
+                                        FailedRetrySidecar::Absent => None,
+                                        FailedRetrySidecar::Present { blake3, .. } => Some(blake3),
+                                    })
+                            })
+                    })
+            })
+    } else {
+        let plan =
+            read_admission_plan(marker)?.context("missing Fast VID original admission plan")?;
+        plan.len() == outcomes.len()
+            && plan.iter().all(|(path, admission)| {
+                admission.route == FastImgAdmissionRoute::Original
+                    && outcomes.get(path.as_str()).is_some_and(|&(src, receipt)| {
+                        src == admission.source_blake3
+                            && receipt.is_none_or(|asset| {
+                                admission.matches_fast_vid_receipt(original, asset)
+                            })
+                    })
+            })
+    };
+    anyhow::ensure!(
+        exact,
+        "Fast VID original outcomes do not cover the exact admitted bytes"
+    );
+    Ok(outcomes.len())
+}
+
+fn run_fast_img_delivery_check_for_scope(
+    source_dir: &Path,
+    optimized_dir: &Path,
+    report: &mut String,
+    processing_mode: &str,
+    strategy: &str,
+    scope: FastImgDeliveryScope<'_>,
+    verify_photos: impl FnOnce(&foundation::pipeline::verification::WorkingCopyMarker) -> Result<()>,
+) -> Result<IntegrityStats> {
+    foundation::batch_control::checkpoint()?;
+    let recovery_marker = if let FastImgDeliveryScope::PhotosCleanupRecovery(expected) = scope {
+        use dev::infra::drag_drop::{
+            exact_fast_img_photos_cleanup_recovery, fast_img_cleanup_checkpoint_digest,
+        };
+        let marker = exact_fast_img_photos_cleanup_recovery(source_dir, optimized_dir, strategy)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            fast_img_cleanup_checkpoint_digest(&marker)
+                .context(IntegrityUnavailableReason::Checkpoint)?
+                == expected,
+            IntegrityUnavailableReason::Checkpoint
+        );
+        Some(marker)
+    } else {
+        None
+    };
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()
+        .context(IntegrityUnavailableReason::UncachedVerification)?;
+    let (optimized_dir, optimized_dir_exists) = match fs::symlink_metadata(optimized_dir) {
+        Ok(metadata) if metadata.is_dir() => {
+            let path = optimized_dir
+                .canonicalize()
+                .context(IntegrityUnavailableReason::DirectoryPair)?;
+            foundation::safety::check_apple_photos_library(&path)
+                .map_err(anyhow::Error::msg)
+                .context(IntegrityUnavailableReason::DirectoryPair)?;
+            (path, true)
+        }
+        Ok(_) => {
+            return Err(anyhow::anyhow!("optimized path is not a real directory")
+                .context(IntegrityUnavailableReason::DirectoryPair));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            foundation::pipeline::verification::canonical_working_copy_path(optimized_dir)
+                .context(IntegrityUnavailableReason::DirectoryPair)?,
+            false,
+        ),
+        Err(error) => {
+            return Err(
+                anyhow::Error::from(error).context(IntegrityUnavailableReason::DirectoryPair)
+            );
+        }
+    };
+
+    let selected_source = if let FastImgDeliveryScope::SelectedFile(digest) = scope {
+        let marker = foundation::pipeline::verification::read_marker(&optimized_dir)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            marker.is_terminal()
+                && marker.strategy == strategy
+                && marker.working_copy == optimized_dir,
+            IntegrityUnavailableReason::Checkpoint
+        );
+        foundation::fast_img_store::verify_single_source_scope(&marker, source_dir, digest)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        let rel = source_dir.strip_prefix(&marker.src_dir)?;
+        foundation::pipeline::verification::validate_no_symlink_components(&marker.src_dir, rel)
+            .map_err(anyhow::Error::msg)
+            .context(IntegrityUnavailableReason::DirectoryPair)?;
+        let present = match source_dir.symlink_metadata() {
+            Ok(_) => {
+                foundation::pipeline::verification::verify_regular_file_blake3(source_dir, digest)
+                    .context(IntegrityUnavailableReason::Checkpoint)?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context(IntegrityUnavailableReason::DirectoryPair),
+        };
+        Some((source_dir, present, marker))
+    } else {
+        None
+    };
+    let root = selected_source
+        .as_ref()
+        .map_or(source_dir, |(_, _, marker)| marker.src_dir.as_path());
+    let (source_dir, source_dir_exists) = resolve_source_directory_for_post_cleanup(root)
+        .context(IntegrityUnavailableReason::DirectoryPair)?;
+    let displayed_source = selected_source
+        .as_ref()
+        .map_or(source_dir.as_path(), |(path, _, _)| *path);
+    let (marker_opt, _path_opt, marker_error) = load_fast_img_marker_for_optimized(&optimized_dir);
+    let failed_retry = foundation::fast_img_store::failed_retry_context(&optimized_dir)
+        .context(IntegrityUnavailableReason::Checkpoint)?;
+    let routed_child = if let Some(context) = &failed_retry {
+        let typed = foundation::pipeline::verification::read_marker(&optimized_dir)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            typed.working_copy == optimized_dir
+                && typed.src_dir == source_dir
+                && typed.strategy == strategy
+                && context.parent().src_dir == source_dir
+                && typed.failed_retry_manifest_blake3.is_some()
+                && context.admissions().len() == typed.src_jpeg_count,
+            IntegrityUnavailableReason::Checkpoint
+        );
+        let marker_value =
+            serde_json::to_value(&typed).context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            marker_error.is_none() && marker_opt.as_ref() == Some(&marker_value),
+            IntegrityUnavailableReason::Checkpoint
+        );
+        typed
+            .failed_retry_primary_source_count
+            .is_some()
+            .then_some(typed)
+    } else {
+        None
+    };
+
+    let original_admissions = if FastVidOriginal::from_strategy(strategy).is_some() {
+        let marker: foundation::pipeline::verification::WorkingCopyMarker =
+            serde::Deserialize::deserialize(
+                marker_opt
+                    .as_ref()
+                    .context(IntegrityUnavailableReason::Checkpoint)?,
+            )
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            marker.working_copy == optimized_dir
+                && marker.src_dir == source_dir
+                && marker.strategy == strategy,
+            IntegrityUnavailableReason::Checkpoint
+        );
+        Some(
+            verify_vid_original_admissions(&marker, failed_retry.as_ref())
+                .context(IntegrityUnavailableReason::Checkpoint)?,
+        )
+    } else {
+        None
+    };
+    let (delivery_name, ext_name, count_label) = match strategy {
+        "jxl" => ("FAST-IMG", "JXL", "FAST_IMG_JXL_ONLY_DELIVERY"),
+        "avif" => ("FAST-IMG", "AVIF", "FAST_IMG_AVIF_MEME_DELIVERY"),
+        "gif" => ("FAST-VID", "GIF", "FAST_VID_GIF_ORIGINAL_DELIVERY"),
+        "hevc-mov" => (
+            "FAST-VID",
+            "HEVC MOV",
+            "FAST_VID_HEVC_MOV_ORIGINAL_DELIVERY",
+        ),
+        _ => anyhow::bail!("unknown delivery strategy"),
+    };
+    report.push_str(&format!(
+        "── {delivery_name} DELIVERY VERIFICATION ─────────────────────────────\n"
+    ));
+    report.push_str(&format!("Source:    {}\n", displayed_source.display()));
     report.push_str(&format!("Optimized: {}\n\n", optimized_dir.display()));
 
     let mut stats = IntegrityStats {
-        source: source_dir.to_string_lossy().to_string(),
+        source: displayed_source.to_string_lossy().to_string(),
         optimized: optimized_dir.to_string_lossy().to_string(),
         scope: processing_mode.to_string(),
         optimized_path_label: "Optimized".to_string(),
-        source_files_label: if strategy == "avif" {
+        source_files_label: if original_admissions.is_some() {
+            format!("Admitted {ext_name} originals")
+        } else if routed_child.is_some() {
+            "Recorded failed-only admissions".to_string()
+        } else {
             "Recorded source static images".to_string()
-        } else {
-            "Recorded source JPEGs".to_string()
         },
-        optimized_files_label: if strategy == "avif" {
-            "Optimized AVIF files".to_string()
+        optimized_files_label: if original_admissions.is_some() {
+            format!("Verified {ext_name} originals in Photos")
         } else {
-            "Optimized JXL files".to_string()
+            format!("Optimized {ext_name} files")
         },
         ..Default::default()
     };
 
     let mut source_true_jpegs = Vec::new();
     let mut source_probe_errors = Vec::new();
-    let source_files = if source_dir_exists {
-        collect_regular_files(&source_dir)?
+    let source_files = if original_admissions.is_some() {
+        // The original-format checks below inspect only the immutable original admissions.
+        Vec::new()
+    } else if let Some((path, present, _marker)) = &selected_source {
+        present.then(|| path.to_path_buf()).into_iter().collect()
+    } else if source_dir_exists {
+        if let Some(context) = &failed_retry {
+            let mut paths = Vec::new();
+            for admission in context.admissions().values() {
+                foundation::batch_control::checkpoint()?;
+                let path = source_dir.join(&admission.source_rel);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                        paths.push(path)
+                    }
+                    Ok(_) => anyhow::bail!(
+                        "failed-only verifier source is not a regular non-symlink file: {}",
+                        path.display()
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).context("inspect failed-only verification source");
+                    }
+                }
+            }
+            paths
+        } else {
+            collect_regular_files(&source_dir)?
+        }
     } else {
         Vec::new()
     };
     for path in source_files {
+        foundation::batch_control::checkpoint()?;
         if path
             .file_name()
             .and_then(|f| f.to_str())
@@ -558,34 +1052,144 @@ fn run_fast_img_delivery_check(
     let mut optimized_outputs = Vec::new();
     let mut unexpected_outputs = Vec::new();
     let mut optimized_probe_errors = Vec::new();
-    let optimized_files = if optimized_dir.exists() {
-        collect_regular_files(&optimized_dir)?
-    } else {
-        Vec::new()
-    };
-    for path in optimized_files {
-        if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
-            if name.starts_with('.') || name == "fastmode_img_marker.json" || name == ".mfb_wc" {
+    if optimized_dir_exists {
+        let mut entries = WalkDir::new(&optimized_dir)
+            .follow_root_links(false)
+            .into_iter();
+        while let Some(entry) = entries.next() {
+            foundation::batch_control::checkpoint()?;
+            let entry = entry?;
+            let file_type = entry.file_type();
+            if entry.depth() == 0 {
+                anyhow::ensure!(
+                    file_type.is_dir(),
+                    IntegrityUnavailableReason::DirectoryPair
+                );
                 continue;
             }
-        } else {
-            continue;
-        }
-        match detect_true_format(&path) {
-            Ok(true_format) => {
-                if true_format == strategy {
-                    optimized_outputs.push(path);
-                } else {
-                    unexpected_outputs.push((path, true_format));
+            if file_type.is_dir() {
+                if entry.file_name().to_str().is_none_or(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    name.starts_with('.')
+                        || lower.ends_with(".photoslibrary")
+                        || lower.ends_with(".photolibrary")
+                }) {
+                    entries.skip_current_dir();
+                    unexpected_outputs
+                        .push((entry.into_path(), "uninspected directory".to_owned()));
                 }
+                continue;
             }
-            Err(e) => {
-                optimized_probe_errors.push((path, e));
+            let path = entry.into_path();
+            if !file_type.is_file() {
+                unexpected_outputs.push((path, "nonregular entry".to_owned()));
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"))
+            {
+                unexpected_outputs.push((path, "unverified AAE companion".to_owned()));
+            } else if path.file_name().is_some_and(|name| name == ".DS_Store") {
+                match foundation::io_utils::is_finder_metadata(&path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        unexpected_outputs.push((path, "unrecognized Finder metadata".to_owned()))
+                    }
+                    Err(error) => optimized_probe_errors.push((path, error.into())),
+                }
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| name.starts_with('.'))
+            {
+                unexpected_outputs.push((path, "unrecognized file name".to_owned()));
+            } else {
+                match foundation::image::format_detect::detect_regular_file_format(&path) {
+                    Ok(format)
+                        if original_admissions.is_none()
+                            && format.canonical_extension() == Some(strategy) =>
+                    {
+                        optimized_outputs.push(path)
+                    }
+                    Ok(format) => unexpected_outputs.push((
+                        path,
+                        format!(
+                            "detected true format: {}",
+                            format.canonical_extension().unwrap_or("unknown")
+                        ),
+                    )),
+                    Err(error) => optimized_probe_errors.push((path, error.into())),
+                }
             }
         }
     }
+    let (verified_aae, photos_aae, unresolved_aae) = verified_fast_img_aae_outputs(
+        &source_dir,
+        &optimized_dir,
+        strategy,
+        marker_opt.as_ref(),
+        &optimized_outputs,
+        &unexpected_outputs,
+    )?;
+    unexpected_outputs.retain(|(path, _)| !verified_aae.contains(path));
+    if !unresolved_aae.is_empty() {
+        report.push_str("Recorded source AAE lacks a matching current local copy:\n");
+        for path in &unresolved_aae {
+            report.push_str(&format!("  - {:?}\n", path));
+        }
+    }
 
-    let (marker_opt, _path_opt, marker_error) = load_fast_img_marker_for_optimized(&optimized_dir);
+    let recovery_outputs = recovery_marker
+        .as_ref()
+        .map(|marker| {
+            foundation::fast_img::build_fast_img_output_import_candidates(marker).map(
+                |candidates| {
+                    candidates
+                        .into_iter()
+                        .map(|candidate| candidate.path)
+                        .collect::<HashSet<_>>()
+                },
+            )
+        })
+        .transpose()
+        .context(IntegrityUnavailableReason::Checkpoint)?;
+    let recorded_outputs = || {
+        let records = marker_opt.as_ref()?.get("blake3_log")?.as_object()?;
+        if records.is_empty() {
+            return None;
+        }
+        records
+            .values()
+            .map(|record| Some(optimized_dir.join(record.get("out_rel")?.as_str()?)))
+            .collect::<Option<HashSet<_>>>()
+    };
+    let mut missing_recorded_outputs = Vec::new();
+    let mut observed_absent_outputs = 0;
+    if let Some(mut expected) =
+        recovery_outputs.or_else(|| optimized_dir_exists.then(recorded_outputs).flatten())
+    {
+        optimized_outputs.retain(|path| {
+            if expected.remove(path) {
+                return true;
+            }
+            unexpected_outputs.push((
+                path.clone(),
+                "no matching delivery checkpoint entry".to_owned(),
+            ));
+            false
+        });
+        for path in expected {
+            foundation::batch_control::checkpoint()?;
+            if recovery_marker.is_some()
+                && matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                observed_absent_outputs += 1;
+            } else {
+                missing_recorded_outputs.push(path);
+            }
+        }
+        missing_recorded_outputs.sort();
+    }
+
     let mut recorded_source_jpegs: u64 = 0;
     let mut skipped_source_rels = HashSet::new();
     let mut failed_source_rels = HashSet::new();
@@ -594,9 +1198,12 @@ fn run_fast_img_delivery_check(
     let mut failed_sources = HashMap::new();
 
     let mut tier2_recorded = 0;
-    let mut tier2_verified_deleted = 0;
+    let mut tier2_pending = false;
     let mut tier2_unexpected_remaining = Vec::new();
     let mut tier2_missing_proof = Vec::new();
+    let mut tier2_unresolved = Vec::new();
+    let mut tier2_retained = 0;
+    let mut tier2_failed_count = 0;
 
     if let Some(ref m) = marker_opt {
         recorded_source_jpegs = m
@@ -618,39 +1225,175 @@ fn run_fast_img_delivery_check(
         if let Some(encoded) = m.get("blake3_log").and_then(|v| v.as_object()) {
             successful_source_rels.extend(encoded.keys().cloned());
         }
+        tier2_pending = m
+            .get("tier2_in_progress")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         if let Some(arr) = m.get("tier2_imported_assets").and_then(|v| v.as_array()) {
             tier2_recorded = arr.len();
             for item in arr {
                 let Some(rel) = item.get("rel_path").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let photos_uuid = item.get("photos_uuid").and_then(|v| v.as_str());
-                let source_path = source_dir.join(rel);
-                let exists = source_path.exists();
-
-                if exists {
-                    tier2_unexpected_remaining.push(rel.to_string());
-                } else if photos_uuid.is_some() && !photos_uuid.unwrap().is_empty() {
-                    tier2_verified_deleted += 1;
-                } else {
-                    tier2_missing_proof.push(rel.to_string());
+                let has_uuid = item
+                    .get("photos_uuid")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|uuid| !uuid.trim().is_empty());
+                let source_status = (|| -> Result<bool> {
+                    let path = source_dir.join(rel);
+                    let key = foundation::pipeline::verification::fast_img_relative_key(
+                        &path,
+                        &source_dir,
+                        "Tier-2 source",
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(key == rel, "Tier-2 source path is not exact");
+                    foundation::pipeline::verification::validate_no_symlink_components(
+                        &source_dir,
+                        Path::new(rel),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    match fs::symlink_metadata(path) {
+                        Ok(metadata) if metadata.is_file() => Ok(true),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(error) => Err(error).context("inspect Tier-2 source"),
+                        Ok(_) => anyhow::bail!("recorded Tier-2 source is not a regular file"),
+                    }
+                })();
+                match source_status {
+                    Ok(true) => tier2_unexpected_remaining.push(rel.to_string()),
+                    Ok(false) if !has_uuid => tier2_missing_proof.push(rel.to_string()),
+                    Ok(false) => {}
+                    Err(error) => tier2_unresolved.push((rel, format!("{error:#}"))),
+                }
+            }
+        }
+        if let Some(failed) = m
+            .get("tier2_failed_sources")
+            .and_then(|value| value.as_object())
+        {
+            tier2_failed_count = failed.len();
+            if routed_child.is_none() {
+                for (rel, failure) in failed {
+                    let verification = (|| -> Result<()> {
+                        foundation::pipeline::verification::validate_no_symlink_components(
+                            &source_dir,
+                            Path::new(rel),
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                        let source = source_dir.join(rel);
+                        let expected = failure
+                            .get("src")
+                            .and_then(serde_json::Value::as_str)
+                            .context("retained original failure has no recorded hash")?;
+                        anyhow::ensure!(
+                            fs::symlink_metadata(&source)?.is_file(),
+                            "retained original is not a regular file"
+                        );
+                        anyhow::ensure!(
+                            calculate_blake3_hash(&source)? == expected,
+                            "retained original differs from its recorded hash"
+                        );
+                        Ok(())
+                    })();
+                    match verification {
+                        Ok(()) => tier2_retained += 1,
+                        Err(error) => tier2_unresolved.push((rel.as_str(), format!("{error:#}"))),
+                    }
                 }
             }
         }
     }
 
+    if let Some((context, typed)) = failed_retry.as_ref().zip(routed_child.as_ref()) {
+        use foundation::fast_img_store::{
+            FailedRetrySidecar, FailedRetrySourceRoute, verify_failed_retry_admission,
+            verify_failed_retry_retained_companions,
+        };
+
+        recorded_source_jpegs = u64::try_from(typed.primary_source_count())?;
+        let receipts = typed
+            .tier2_imported_assets
+            .iter()
+            .map(|asset| asset.rel_path.as_str())
+            .collect::<HashSet<_>>();
+        let originals_still_present = tier2_unexpected_remaining
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let absent = foundation::fast_img_store::validate_tier2_cleanup_resume(typed)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        for admission in context
+            .admissions()
+            .values()
+            .filter(|admission| admission.route == Some(FailedRetrySourceRoute::Original))
+        {
+            let rel = &admission.source_rel;
+            match (
+                receipts.contains(rel.as_str()),
+                typed.tier2_failed_sources.get(rel),
+            ) {
+                (true, None) if absent.contains(rel) => {
+                    let verification = (|| -> Result<()> {
+                        if let FailedRetrySidecar::Present { relative_path, .. } = &admission.xmp {
+                            match fs::symlink_metadata(source_dir.join(relative_path)) {
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => {
+                                    return Err(error)
+                                        .context("inspect saved original-format XMP companion");
+                                }
+                                Ok(_) => anyhow::bail!(
+                                    "saved original-format XMP companion still awaits cleanup"
+                                ),
+                            }
+                        }
+                        verify_failed_retry_retained_companions(typed, admission, true)
+                    })();
+                    if let Err(error) = verification {
+                        tier2_unresolved.push((rel.as_str(), format!("{error:#}")));
+                    }
+                }
+                (true, None) if originals_still_present.contains(rel.as_str()) => {}
+                (false, Some(failure)) => {
+                    if failure.src != admission.admitted_source_blake3 {
+                        tier2_unresolved.push((
+                            rel.as_str(),
+                            "retained failure identity differs from its admission".into(),
+                        ));
+                        continue;
+                    }
+                    match verify_failed_retry_admission(&source_dir, admission) {
+                        Ok(()) => tier2_retained += 1,
+                        Err(error) => tier2_unresolved.push((rel.as_str(), format!("{error:#}"))),
+                    }
+                }
+                _ => tier2_unresolved.push((
+                    rel.as_str(),
+                    "missing exact delivery or retained failure evidence".into(),
+                )),
+            }
+        }
+        if !typed.is_terminal() && tier2_unresolved.is_empty() {
+            report.push_str(
+                "  - The failed-only child still has pending delivery or source cleanup\n",
+            );
+        }
+    }
+
     if strategy == "avif" {
         source_true_jpegs.clear();
+    }
+    // Recorded target-format inputs are in scope even when they are not JPEGs.
+    source_true_jpegs.extend(
         successful_source_rels
             .iter()
             .chain(&skipped_source_rels)
             .chain(&failed_source_rels)
             .map(|rel| source_dir.join(rel))
-            .filter(|path| path.is_file())
-            .for_each(|path| source_true_jpegs.push(path));
-        source_true_jpegs.sort();
-        source_true_jpegs.dedup();
-    }
+            .filter(|path| path.is_file()),
+    );
+    source_true_jpegs.sort();
+    source_true_jpegs.dedup();
 
     let mut skipped_sources_present = Vec::new();
     let mut failed_sources_present = Vec::new();
@@ -713,20 +1456,28 @@ fn run_fast_img_delivery_check(
         }
     }
 
-    stats.source_files = recorded_source_jpegs as usize;
+    stats.source_files = routed_child
+        .as_ref()
+        .map_or(recorded_source_jpegs as usize, |marker| {
+            marker.src_jpeg_count
+        });
     stats.optimized_files = optimized_outputs.len();
     stats.skipped_sources = skipped_source_rels.len();
-    stats.failed_sources = failed_source_rels.len();
-    stats.source_remaining_files = source_true_jpegs.len();
+    stats.failed_sources = failed_source_rels.len() + tier2_failed_count;
+    stats.source_remaining_files =
+        source_true_jpegs.len() + tier2_retained + tier2_unexpected_remaining.len();
     stats.source_probe_errors = source_probe_errors.len();
     stats.optimized_probe_errors = optimized_probe_errors.len();
     stats.extra = unexpected_outputs.len() + optimized_probe_errors.len();
-    stats.count_delta = (optimized_outputs.len() as isize) - (expected_delivery_count as isize);
+    stats.missing = missing_recorded_outputs.len();
+    stats.verified_local_aae = verified_aae.len();
+    stats.photos_local_aae_retention = photos_aae && !verified_aae.is_empty();
+    let accounted_delivery_count = optimized_outputs.len() + observed_absent_outputs;
+    stats.count_delta = (accounted_delivery_count as isize) - (expected_delivery_count as isize);
     stats.matched = optimized_outputs.len();
-    stats.explained_gaps = skipped_source_rels.len() + failed_source_rels.len();
+    stats.explained_gaps = skipped_source_rels.len() + failed_source_rels.len() + tier2_retained;
     stats.optimized_total_size = optimized_size;
     stats.tier2_recorded = tier2_recorded;
-    stats.tier2_verified_deleted = tier2_verified_deleted;
 
     let mut integrity_failures = 0;
     if !marker_ok {
@@ -738,10 +1489,11 @@ fn run_fast_img_delivery_check(
     if !unexpected_outputs.is_empty() {
         integrity_failures += unexpected_outputs.len();
     }
-    if marker_opt.is_some() && expected_delivery_count != optimized_outputs.len() {
+    integrity_failures += missing_recorded_outputs.len() + unresolved_aae.len();
+    if marker_opt.is_some() && expected_delivery_count != accounted_delivery_count {
         integrity_failures += 1;
     }
-    if optimized_outputs.is_empty() && expected_delivery_count > 0 {
+    if accounted_delivery_count == 0 && expected_delivery_count > 0 {
         integrity_failures += 1;
     }
     if !skipped_sources_missing.is_empty() {
@@ -755,6 +1507,13 @@ fn run_fast_img_delivery_check(
     }
     if !tier2_unexpected_remaining.is_empty() {
         integrity_failures += tier2_unexpected_remaining.len();
+    }
+    integrity_failures += tier2_unresolved.len() + usize::from(tier2_pending);
+    if routed_child
+        .as_ref()
+        .is_some_and(|marker| !marker.is_terminal())
+    {
+        integrity_failures += 1;
     }
     integrity_failures += source_probe_errors.len() + optimized_probe_errors.len();
 
@@ -778,15 +1537,27 @@ fn run_fast_img_delivery_check(
         );
     }
 
-    let count_matches = integrity_failures == 0;
+    let count_matches = marker_ok
+        && (original_admissions.is_none() || unexpected_outputs.is_empty())
+        && expected_delivery_count == accounted_delivery_count
+        && missing_recorded_outputs.is_empty()
+        && unresolved_aae.is_empty()
+        && unexpected_source_true_jpegs.is_empty()
+        && skipped_sources_missing.is_empty()
+        && failed_sources_missing.is_empty()
+        && !tier2_pending
+        && tier2_missing_proof.is_empty()
+        && tier2_unexpected_remaining.is_empty()
+        && tier2_unresolved.is_empty()
+        && routed_child
+            .as_ref()
+            .is_none_or(|marker| marker.is_terminal())
+        && source_probe_errors.is_empty()
+        && optimized_probe_errors.is_empty();
     stats.count_matches_with_handoff = count_matches;
     stats.count_fully_explained = count_matches;
     stats.count_status_label = if count_matches {
-        Some(if strategy == "avif" {
-            "FAST_IMG_AVIF_MEME_DELIVERY".to_string()
-        } else {
-            "FAST_IMG_JXL_ONLY_DELIVERY".to_string()
-        })
+        Some(count_label.to_string())
     } else {
         None
     };
@@ -799,30 +1570,32 @@ fn run_fast_img_delivery_check(
     if let Some(ref err) = marker_error {
         report.push_str(&format!("  Error:                  {err}\n"));
     }
-    let source_kind = if strategy == "avif" {
-        "static images"
+    let source_kind = "static images";
+    if let Some(count) = original_admissions {
+        stats.source_files = count;
+        report.push_str(&format!("Admitted {ext_name} originals:      {count}\n"));
     } else {
-        "JPEGs"
-    };
-    report.push_str(&format!(
-        "Recorded source {source_kind}:       {recorded_source_jpegs}\n"
-    ));
+        report.push_str(&format!(
+            "Recorded source {source_kind}:       {recorded_source_jpegs}\n"
+        ));
+    }
     report.push_str(&format!(
         "Recorded skipped sources:    {}\n",
         skipped_source_rels.len()
     ));
     report.push_str(&format!(
         "Recorded failed sources:     {}\n",
-        failed_source_rels.len()
+        stats.failed_sources
     ));
-    let ext_name = if strategy == "avif" { "AVIF" } else { "JXL" };
-    report.push_str(&format!(
-        "Expected optimized {ext_name}s:     {expected_delivery_count}\n"
-    ));
-    report.push_str(&format!(
-        "Optimized {ext_name} files:         {}\n",
-        optimized_outputs.len()
-    ));
+    if original_admissions.is_none() {
+        report.push_str(&format!(
+            "Expected optimized {ext_name}s:     {expected_delivery_count}\n"
+        ));
+        report.push_str(&format!(
+            "Optimized {ext_name} files:         {}\n",
+            optimized_outputs.len()
+        ));
+    }
     report.push_str(&format!(
         "Source probe errors:         {}\n",
         source_probe_errors.len()
@@ -835,14 +1608,23 @@ fn run_fast_img_delivery_check(
         "Unexpected optimized files:  {}\n",
         unexpected_outputs.len()
     ));
+    if !verified_aae.is_empty() {
+        report.push_str(&format!(
+            "Verified local AAE companions: {}\n",
+            verified_aae.len()
+        ));
+        if stats.photos_local_aae_retention {
+            report.push_str("  - Retaining local media and AAE companions because Photos custody covers the media only.\n");
+        }
+    }
     if tier2_recorded > 0 {
         report.push_str(&format!(
-            "Recorded tier-2 lossy files: {}\n",
-            tier2_recorded
+            "Recorded original-format Photos receipts: {tier2_recorded}\n"
         ));
+    }
+    if tier2_failed_count > 0 || routed_child.is_some() {
         report.push_str(&format!(
-            "Verified tier-2 deleted:     {}\n",
-            tier2_verified_deleted
+            "Verified retained original-format failures: {tier2_retained}\n"
         ));
     }
     report.push('\n');
@@ -859,13 +1641,8 @@ fn run_fast_img_delivery_check(
         }
         if !unexpected_source_true_jpegs.is_empty() {
             report.push_str(&format!(
-                "  - {} unexpected source {} remained under source (not deleted):\n",
-                unexpected_source_true_jpegs.len(),
-                if strategy == "avif" {
-                    "static image(s)"
-                } else {
-                    "JPEG(s)"
-                }
+                "  - {} unexpected source static image(s) remained under source (not deleted):\n",
+                unexpected_source_true_jpegs.len()
             ));
             for p in &unexpected_source_true_jpegs {
                 report.push_str(&format!(
@@ -875,25 +1652,26 @@ fn run_fast_img_delivery_check(
             }
         }
         if !unexpected_outputs.is_empty() {
-            let ext_name = if strategy == "avif" { "AVIF" } else { "JXL" };
             report.push_str(&format!(
-                "  - {} non-{ext_name} output(s) found in optimized directory:\n",
+                "  - {} unverified output entries retained in the optimized directory:\n",
                 unexpected_outputs.len()
             ));
-            for (p, fmt) in &unexpected_outputs {
+            for (p, reason) in &unexpected_outputs {
                 report.push_str(&format!(
-                    "      - {} (detected true format: {})\n",
-                    p.strip_prefix(&optimized_dir)?.display(),
-                    fmt
+                    "      - {:?} ({reason})\n",
+                    p.strip_prefix(&optimized_dir)?,
                 ));
             }
         }
-        if marker_opt.is_some() && expected_delivery_count != optimized_outputs.len() {
-            let ext_name = if strategy == "avif" { "AVIF" } else { "JXL" };
+        for missing in &missing_recorded_outputs {
             report.push_str(&format!(
-                "  - Delivered {ext_name} count mismatch: expected {} but got {}\n",
-                expected_delivery_count,
-                optimized_outputs.len()
+                "  - Recorded output unavailable: {:?}\n",
+                missing.strip_prefix(&optimized_dir)?,
+            ));
+        }
+        if marker_opt.is_some() && expected_delivery_count != accounted_delivery_count {
+            report.push_str(&format!(
+                "  - Delivered {ext_name} count mismatch: expected {expected_delivery_count} but accounted for {accounted_delivery_count}\n",
             ));
         }
         if !skipped_sources_missing.is_empty() {
@@ -940,9 +1718,12 @@ fn run_fast_img_delivery_check(
                 ));
             }
         }
+        if tier2_pending {
+            report.push_str("  - Tier-2 original delivery or source cleanup remains pending\n");
+        }
         if !tier2_missing_proof.is_empty() {
             report.push_str(&format!(
-                "  - {} tier-2 modern lossy files deleted without Photos/iCloud proof:\n",
+                "  - {} original-format files are absent without a Photos UUID receipt:\n",
                 tier2_missing_proof.len()
             ));
             for rel in &tier2_missing_proof {
@@ -951,28 +1732,101 @@ fn run_fast_img_delivery_check(
         }
         if !tier2_unexpected_remaining.is_empty() {
             report.push_str(&format!(
-                "  - {} tier-2 modern lossy files remained under source (not deleted):\n",
+                "  - {} original-format files remained under source (not deleted):\n",
                 tier2_unexpected_remaining.len()
             ));
             for rel in &tier2_unexpected_remaining {
                 report.push_str(&format!("      - {}\n", rel));
             }
         }
+        if !tier2_unresolved.is_empty() {
+            report.push_str(&format!("  - {} original-format file(s) have no confirmed delivery or retained failure proof:\n", tier2_unresolved.len()));
+            for (rel, reason) in &tier2_unresolved {
+                report.push_str(&format!("      - {rel:?}: {}\n", reason.escape_debug()));
+            }
+        }
     } else {
+        let typed = foundation::pipeline::verification::read_marker(&optimized_dir)
+            .context(IntegrityUnavailableReason::Checkpoint)?;
+        let marker_value =
+            serde_json::to_value(&typed).context(IntegrityUnavailableReason::Checkpoint)?;
+        anyhow::ensure!(
+            typed.working_copy == optimized_dir
+                && typed.src_dir == source_dir
+                && typed.strategy == strategy
+                && marker_opt.as_ref() == Some(&marker_value),
+            IntegrityUnavailableReason::Checkpoint
+        );
+        if let Some((_, _, selected_marker)) = &selected_source {
+            anyhow::ensure!(
+                &typed == selected_marker,
+                IntegrityUnavailableReason::Checkpoint
+            );
+            for delivery in typed.blake3_log.values() {
+                let rel = delivery
+                    .out_rel
+                    .as_deref()
+                    .context(IntegrityUnavailableReason::Checkpoint)?;
+                foundation::pipeline::verification::validate_no_symlink_components(
+                    &optimized_dir,
+                    Path::new(rel),
+                )
+                .map_err(anyhow::Error::msg)
+                .context(IntegrityUnavailableReason::Checkpoint)?;
+                foundation::pipeline::verification::verify_regular_file_blake3(
+                    &optimized_dir.join(rel),
+                    &delivery.out,
+                )
+                .context(IntegrityUnavailableReason::Checkpoint)?;
+            }
+        }
+        if let Some(expected) = &recovery_marker {
+            anyhow::ensure!(
+                &typed == expected
+                    && matches!(fs::symlink_metadata(&source_dir),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                IntegrityUnavailableReason::Checkpoint
+            );
+        }
+        if !typed.photos_imported_assets.is_empty() || !typed.tier2_imported_assets.is_empty() {
+            verify_photos(&typed).context(IntegrityUnavailableReason::PhotosCustody)?;
+            foundation::batch_control::checkpoint()?;
+            report.push_str("  - Current Photos UUIDs and complete original-resource bytes were freshly verified\n");
+        }
+        stats.tier2_verified_deleted =
+            foundation::fast_img_store::verify_tier2_cleanup_completion_count(&typed)
+                .context(IntegrityUnavailableReason::Checkpoint)?;
+        if original_admissions.is_some() {
+            stats.optimized_files = tier2_recorded;
+            stats.matched = tier2_recorded;
+            stats.verified_deleted_sources = stats.tier2_verified_deleted;
+        }
+        stats.tier2_verified_absent_without_unlink =
+            tier2_recorded.saturating_sub(stats.tier2_verified_deleted);
         report.push_str(&format!(
-            "{} FAST-IMG DELIVERY INVARIANTS PASS\n",
+            "{} {delivery_name} DELIVERY INVARIANTS PASS\n",
             pick_symbol("✓", "[OK]")
         ));
-        report.push_str(&format!(
-            "  - All non-skipped/non-failed source {source_kind} were successfully deleted\n"
-        ));
-        report.push_str(&format!(
-            "  - Optimized directory contains only {ext_name} delivery files\n"
-        ));
+        if recovery_marker.is_some() {
+            report.push_str("  - Saved source directory is absent. This recovery did not delete source files.\n");
+            report.push_str(&format!(
+                "  - Recorded local outputs absent now: {observed_absent_outputs}. Current Photos originals cover them.\n"
+            ));
+        } else if original_admissions.is_none() {
+            report.push_str(&format!(
+                "  - All non-skipped/non-failed primary source {source_kind} were successfully deleted\n"
+            ));
+        }
+        report.push_str(&format!("  - Verified {ext_name} delivery inventory\n"));
         if tier2_recorded > 0 {
-            report.push_str(
-                "  - All tier-2 modern lossy files were successfully deleted after verification\n",
-            );
+            report.push_str(&format!(
+                "  - Tier-2 sources with recorded unlink: {}\n",
+                stats.tier2_verified_deleted,
+            ));
+            report.push_str(&format!(
+                "  - Tier-2 sources with verified absence and no recorded unlink: {}\n",
+                stats.tier2_verified_absent_without_unlink,
+            ));
         }
     }
 
@@ -1019,44 +1873,83 @@ fn is_restore_jpeg_audit_marker(restored_dir: &Path, path: &Path) -> bool {
 }
 
 fn run_fast_img_restore_check(
-    source_dir: &Path,
+    source_selection: &Path,
     restored_dir: &Path,
     report: &mut String,
     strategy: &str,
+    selected_file: bool,
 ) -> Result<IntegrityStats> {
-    let (source_dir, source_dir_exists) = resolve_source_directory_for_post_cleanup(source_dir)?;
+    use foundation::pipeline::verification::{
+        validate_no_symlink_components, verify_regular_file_blake3,
+    };
+
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()
+        .context(IntegrityUnavailableReason::UncachedVerification)?;
+    let selected_name = (selected_file || source_selection.is_file())
+        .then(|| {
+            source_selection
+                .file_name()
+                .context("restore source file name is missing")
+        })
+        .transpose()?;
+    let source_root = match selected_name {
+        Some(_) => foundation::media_conversion_gate::path_parent_or_dot(source_selection),
+        None => source_selection,
+    };
+    let selected_key = selected_name.map(|name| integrity_stem_key(Path::new(name)));
+    let (source_dir, source_dir_exists) = resolve_source_directory_for_post_cleanup(source_root)?;
     let restored_dir = restored_dir
         .canonicalize()
         .context("canonicalize restored_dir")?;
 
     report.push_str("── FAST-IMG RESTORE VERIFICATION ───────────────────────────────\n");
-    report.push_str(&format!("Source:    {}\n", source_dir.display()));
+    let selected_source = selected_name.map(|name| source_dir.join(name));
+    let displayed_source = selected_source.as_deref().unwrap_or(&source_dir);
+    report.push_str(&format!("Source:    {}\n", displayed_source.display()));
     report.push_str(&format!("Restored:  {}\n\n", restored_dir.display()));
 
     let ext_name = if strategy == "avif" { "AVIF" } else { "JXL" };
     let mut stats = IntegrityStats {
-        source: source_dir.to_string_lossy().to_string(),
+        source: displayed_source.to_string_lossy().into_owned(),
         optimized: restored_dir.to_string_lossy().to_string(),
-        scope: "images_only".to_string(),
+        scope: "fast_img_restore".to_string(),
         optimized_path_label: "Restored".to_string(),
         source_files_label: format!("Source {ext_name} files"),
-        optimized_files_label: "Restored JPEG files".to_string(),
+        optimized_files_label: "Verified restored JPEG files".to_string(),
         ..Default::default()
     };
 
     let mut source_outputs = BTreeMap::new();
     let mut source_probe_errors = Vec::new();
-    let source_files = if source_dir_exists {
-        collect_regular_files(&source_dir)?
-    } else {
-        Vec::new()
+    let source_files = match selected_name {
+        Some(name) => {
+            let path = source_dir.join(name);
+            match path.symlink_metadata() {
+                Ok(_) => vec![path],
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error).context("inspect selected restore source file"),
+            }
+        }
+        None if source_dir_exists => collect_regular_files(&source_dir)?,
+        None => Vec::new(),
     };
+    let selected_source_missing = selected_name.is_some() && source_files.is_empty();
     for path in source_files {
+        foundation::batch_control::checkpoint()?;
         if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
-            if name.starts_with('.') || name == "fastmode_img_marker.json" || name == ".mfb_wc" {
+            if selected_name.is_none()
+                && (name.starts_with('.')
+                    || name == "fastmode_img_marker.json"
+                    || name == ".mfb_wc")
+            {
                 continue;
             }
         } else {
+            continue;
+        }
+        let rel = path.strip_prefix(&source_dir)?;
+        if let Err(error) = validate_no_symlink_components(&source_dir, rel) {
+            source_probe_errors.push((path, anyhow::anyhow!("{error}")));
             continue;
         }
         match detect_true_format(&path) {
@@ -1075,6 +1968,15 @@ fn run_fast_img_restore_check(
                             ),
                         )),
                     }
+                } else if selected_name.is_some()
+                    || path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case(strategy))
+                {
+                    source_probe_errors.push((
+                        path,
+                        anyhow::anyhow!("expected source {ext_name}, found {true_format}"),
+                    ));
                 }
             }
             Err(e) => {
@@ -1088,14 +1990,26 @@ fn run_fast_img_restore_check(
     let mut non_jpeg_outputs = Vec::new();
     let mut restored_probe_errors = Vec::new();
     for path in collect_regular_files(&restored_dir)? {
+        foundation::batch_control::checkpoint()?;
         if path
             .file_name()
             .and_then(|f| f.to_str())
-            .is_none_or(|s| s.starts_with('.'))
+            .is_none_or(|name| selected_key.is_none() && name.starts_with('.'))
         {
             continue;
         }
         if path.file_name().and_then(|f| f.to_str()) == Some(".mfb_restore_jpeg_manifest.tsv") {
+            continue;
+        }
+        let rel = path.strip_prefix(&restored_dir)?;
+        if selected_key
+            .as_ref()
+            .is_some_and(|key| integrity_stem_key(rel) != *key)
+        {
+            continue;
+        }
+        if let Err(error) = validate_no_symlink_components(&restored_dir, rel) {
+            restored_probe_errors.push((path, anyhow::anyhow!("{error}")));
             continue;
         }
         if is_restore_jpeg_audit_marker(&restored_dir, &path) {
@@ -1146,7 +2060,14 @@ fn run_fast_img_restore_check(
             non_jpeg_outputs.push((path, format!("invalid_xmp: {error}")));
             continue;
         }
-        restored_xmp_sidecars.insert(key, path);
+        match restored_xmp_sidecars.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(path);
+            }
+            Entry::Occupied(entry) => {
+                non_jpeg_outputs.push((path, format!("ambiguous XMP sidecar for {}", entry.key())))
+            }
+        }
     }
 
     let (manifest_records, mut restore_manifest_errors) = load_restore_jpeg_manifest(&restored_dir);
@@ -1157,10 +2078,13 @@ fn run_fast_img_restore_check(
         );
     }
     let mut manifest_sources = HashMap::new();
-    let mut manifest_deleted_sources = HashSet::new();
     let mut seen_manifest_keys = HashSet::new();
     for record in manifest_records {
+        foundation::batch_control::checkpoint()?;
         let source_rel = &record.source_rel;
+        if selected_name.is_some_and(|name| Path::new(source_rel).as_os_str() != name) {
+            continue;
+        }
         let output_rel = &record.output_rel;
         let source_key = integrity_stem_key(Path::new(source_rel));
         let output_key = integrity_stem_key(Path::new(output_rel));
@@ -1175,73 +2099,47 @@ fn run_fast_img_restore_check(
             continue;
         }
         let source_path = source_dir.join(source_rel);
-        if let Some(xmp_rel) = record.xmp_rel.as_deref() {
-            if integrity_stem_key(Path::new(xmp_rel)) != output_key {
-                restore_manifest_errors.push(format!(
-                    "manifest XMP key mismatch: output={output_rel} xmp={xmp_rel}"
-                ));
-            } else {
-                let xmp_path = restored_dir.join(xmp_rel);
-                if !xmp_path.is_file() {
-                    restore_manifest_errors
-                        .push(format!("manifest XMP sidecar is missing: {xmp_rel}"));
-                } else if let Err(error) = foundation::metadata::validate_xmp_sidecar(&xmp_path) {
-                    restore_manifest_errors.push(format!(
-                        "manifest XMP sidecar is invalid: {xmp_rel}: {error}"
-                    ));
-                } else {
-                    match calculate_blake3_hash(&xmp_path) {
-                        Ok(actual_hash)
-                            if record.xmp_blake3.as_deref() == Some(actual_hash.as_str()) => {}
-                        Ok(_) => restore_manifest_errors
-                            .push(format!("manifest XMP BLAKE3 mismatch: {xmp_rel}")),
-                        Err(error) => restore_manifest_errors.push(format!(
-                            "failed to hash manifest XMP sidecar {xmp_rel}: {error}"
-                        )),
-                    }
-                }
-            }
+        if let Err(error) = validate_no_symlink_components(&source_dir, Path::new(source_rel)) {
+            restore_manifest_errors.push(format!(
+                "manifest source path could not be verified: {source_rel}: {error}"
+            ));
+            continue;
         }
         if record.source_deleted {
-            if source_path.exists() {
+            if !source_path
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
                 restore_manifest_errors.push(format!(
-                    "manifest claims deleted source still exists: {source_rel}"
+                    "manifest claims deleted source still exists or is uninspectable: {source_rel}"
                 ));
                 continue;
             }
             let extension_sidecar = source_path.with_extension("xmp");
             let appended_sidecar = source_dir.join(format!("{source_rel}.xmp"));
-            if extension_sidecar.exists() || appended_sidecar.exists() {
+            if [extension_sidecar, appended_sidecar].iter().any(|sidecar| {
+                !sidecar
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            }) {
                 restore_manifest_errors.push(format!(
-                    "manifest deleted source left XMP sidecar: {source_rel}"
+                    "manifest deleted source left XMP sidecar or its absence could not be proven: {source_rel}"
                 ));
                 continue;
             }
-            manifest_deleted_sources.insert(source_key.clone());
-        } else {
-            if !source_path.is_file() {
-                restore_manifest_errors
-                    .push(format!("manifest retained source is missing: {source_rel}"));
-                continue;
-            }
-            match calculate_blake3_hash(&source_path) {
-                Ok(actual) if actual == record.source_blake3 => {}
-                Ok(actual) => {
-                    restore_manifest_errors.push(format!(
-                        "retained source BLAKE3 mismatch: {source_rel}; expected={} actual={actual}",
-                        record.source_blake3
-                    ));
-                    continue;
-                }
-                Err(err) => {
-                    restore_manifest_errors.push(format!(
-                        "failed to hash retained source {source_rel}: {err}"
-                    ));
-                    continue;
-                }
-            }
+        } else if let Err(error) = verify_regular_file_blake3(&source_path, &record.source_blake3) {
+            restore_manifest_errors.push(format!(
+                "manifest retained source could not be verified: {source_rel}: {error}"
+            ));
+            continue;
         }
         manifest_sources.insert(source_key, record);
+    }
+
+    if selected_source_missing && manifest_sources.is_empty() {
+        restore_manifest_errors.push(
+            "selected restore source is missing without a matching manifest proof".to_owned(),
+        );
     }
 
     for (key, path) in &restored_jpeg {
@@ -1290,7 +2188,11 @@ fn run_fast_img_restore_check(
 
     let mut missing_keys = Vec::new();
     for k in &expected_keys {
-        if !restored_jpeg.contains_key(k) {
+        if restored_jpeg.get(k).is_none_or(|path| {
+            manifest_sources
+                .get(k)
+                .is_some_and(|record| restored_dir.join(&record.output_rel) != *path)
+        }) {
             missing_keys.push(k.clone());
         }
     }
@@ -1304,25 +2206,53 @@ fn run_fast_img_restore_check(
     }
     extra_keys.sort();
 
-    let mut hash_mismatched_restored_jpegs = Vec::new();
+    let mut matched = 0;
+    let mut verified_deleted_sources = 0;
     for (key, record) in &manifest_sources {
-        let output_rel = &record.output_rel;
-        let expected_output = restored_dir.join(output_rel);
-        if expected_output.is_file() {
-            let output_hash = match calculate_blake3_hash(&expected_output) {
-                Ok(hash) => hash,
-                Err(err) => {
-                    restore_manifest_errors.push(format!(
-                        "failed to hash restored JPEG {}: {err}",
-                        expected_output.display()
-                    ));
-                    continue;
-                }
-            };
-            if output_hash != record.output_blake3 {
-                hash_mismatched_restored_jpegs.push((key.clone(), record.clone(), output_hash));
-            }
+        foundation::batch_control::checkpoint()?;
+        let output_rel = Path::new(&record.output_rel);
+        let Some(observed) = restored_jpeg.get(key) else {
+            continue;
+        };
+        if *observed != restored_dir.join(output_rel) {
+            continue;
         }
+        let proof = (|| -> Result<()> {
+            validate_no_symlink_components(&restored_dir, output_rel)
+                .map_err(anyhow::Error::msg)?;
+            verify_regular_file_blake3(observed, &record.output_blake3)
+                .context("restored JPEG failed its current BLAKE3 proof")?;
+            if let Some(xmp_rel) = record.xmp_rel.as_deref() {
+                let xmp_rel = Path::new(xmp_rel);
+                anyhow::ensure!(
+                    integrity_stem_key(xmp_rel) == *key,
+                    "manifest XMP key mismatch"
+                );
+                validate_no_symlink_components(&restored_dir, xmp_rel)
+                    .map_err(anyhow::Error::msg)?;
+                let xmp_path = restored_dir.join(xmp_rel);
+                anyhow::ensure!(
+                    restored_xmp_sidecars.get(key) == Some(&xmp_path),
+                    "manifest XMP sidecar is missing, invalid, or ambiguous"
+                );
+                let expected = record
+                    .xmp_blake3
+                    .as_deref()
+                    .context("missing manifest XMP digest")?;
+                verify_regular_file_blake3(&xmp_path, expected)
+                    .context("restored XMP failed its current BLAKE3 proof")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = proof {
+            restore_manifest_errors.push(format!(
+                "restoration proof failed for {}: {error:#}",
+                output_rel.display()
+            ));
+            continue;
+        }
+        matched += 1;
+        verified_deleted_sources += usize::from(record.source_deleted);
     }
 
     let source_candidate_count = expected_keys.len()
@@ -1331,13 +2261,14 @@ fn run_fast_img_restore_check(
         + source_probe_errors.len();
     stats.source_files = source_candidate_count;
     stats.source_remaining_files = source_outputs.len() + source_probe_errors.len();
-    stats.verified_deleted_sources = manifest_deleted_sources.len();
-    stats.optimized_files = restored_jpeg.len();
+    stats.verified_deleted_sources = verified_deleted_sources;
+    stats.optimized_files = matched;
+    stats.skipped_sources = retained_ineligible.len();
     stats.source_probe_errors = source_probe_errors.len();
     stats.optimized_probe_errors = restored_probe_errors.len();
     stats.reconstruction_probe_errors = reconstruction_probe_errors.len();
     stats.restore_manifest_errors = restore_manifest_errors.len();
-    stats.matched = restored_jpeg.len();
+    stats.matched = matched;
     stats.missing = missing_keys.len();
     stats.extra = extra_keys.len() + restored_probe_errors.len();
     stats.mismatched_types = non_jpeg_outputs.len();
@@ -1349,16 +2280,12 @@ fn run_fast_img_restore_check(
     let integrity_failures = restore_manifest_errors.len()
         + missing_keys.len()
         + extra_keys.len()
-        + hash_mismatched_restored_jpegs.len()
         + non_jpeg_outputs.len()
         + source_probe_errors.len()
         + reconstruction_probe_errors.len()
         + restored_probe_errors.len();
 
-    let count_matches = stats.count_delta == 0
-        && missing_keys.is_empty()
-        && extra_keys.is_empty()
-        && non_jpeg_outputs.is_empty();
+    let count_matches = matched > 0 && stats.count_delta == 0 && integrity_failures == 0;
     stats.count_matches_with_handoff = count_matches;
     stats.count_fully_explained = count_matches;
     stats.count_status_label = if count_matches {
@@ -1380,16 +2307,19 @@ fn run_fast_img_restore_check(
     ));
     report.push_str(&format!(
         "Manifest verified deleted source JXLs: {}\n",
-        manifest_deleted_sources.len()
+        verified_deleted_sources
     ));
     report.push_str(&format!(
         "Manifest verified retained source JXLs: {}\n",
-        manifest_sources.len() - manifest_deleted_sources.len()
+        matched - verified_deleted_sources
     ));
-    report.push_str(&format!(
-        "Restored JPEG files:        {}\n",
-        restored_jpeg.len()
-    ));
+    report.push_str(&format!("Verified restored JPEGs:    {matched}\n"));
+    if restored_jpeg.len() != matched {
+        report.push_str(&format!(
+            "Observed JPEGs on disk:     {}\n",
+            restored_jpeg.len()
+        ));
+    }
     report.push_str(&format!(
         "Restored XMP sidecars:      {}\n",
         restored_xmp_sidecars.len()
@@ -1410,6 +2340,23 @@ fn run_fast_img_restore_check(
         "Non-JPEG restored outputs:  {}\n\n",
         non_jpeg_outputs.len()
     ));
+
+    if !manifest_sources.is_empty() {
+        let mut records = manifest_sources.values().collect::<Vec<_>>();
+        records.sort_unstable_by(|left, right| left.source_rel.cmp(&right.source_rel));
+        report.push_str("--- Historical restoration verification ---\n");
+        for record in records {
+            let evidence = match &record.verification {
+                Some(verified) => format!(
+                    "Unix seconds {}, MFB {:?}, djxl observation {:?}",
+                    verified.verified_unix_seconds, verified.mfb_version, verified.djxl_version,
+                ),
+                None => "unknown (legacy manifest)".to_owned(),
+            };
+            report.push_str(&format!("  - {:?}: {evidence}\n", record.source_rel));
+        }
+        report.push('\n');
+    }
 
     if !retained_ineligible.is_empty() {
         report.push_str(&format!(
@@ -1490,17 +2437,6 @@ fn run_fast_img_restore_check(
             }
             report.push('\n');
         }
-        if !hash_mismatched_restored_jpegs.is_empty() {
-            report.push_str("--- Content hash mismatches ---\n");
-            for (_k, record, actual) in &hash_mismatched_restored_jpegs {
-                report.push_str(&format!(
-                    "  - Content hash mismatch for restored JPEG: {}\n      Expected (manifest): \
-                     {}\n      Actual (file):     {}\n",
-                    record.output_rel, record.output_blake3, actual
-                ));
-            }
-            report.push('\n');
-        }
         if !source_probe_errors.is_empty() {
             report.push_str(&format!(
                 "--- Source JXL format probe errors ({}) ---\n",
@@ -1542,6 +2478,8 @@ fn run_fast_img_restore_check(
             }
             report.push('\n');
         }
+    } else if matched == 0 {
+        report.push_str("NO JPEG OUTPUTS — no exact JPEG restoration was verified.\n");
     } else {
         report.push_str(&format!(
             "{} RESTORE INVARIANTS PASS\n",
@@ -1577,13 +2515,23 @@ fn run_integrity_check(
         ..Default::default()
     };
 
-    if !source_dir.is_dir() || !optimized_dir.is_dir() {
-        report.push_str("❌ Error: Source or Optimized directory missing.\n\n");
-        return Ok(stats);
+    for directory in [source_dir, optimized_dir] {
+        let metadata = fs::metadata(directory)
+            .with_context(|| format!("inspect verification directory {}", directory.display()))
+            .context(IntegrityUnavailableReason::DirectoryPair)?;
+        anyhow::ensure!(metadata.is_dir(), IntegrityUnavailableReason::DirectoryPair);
     }
 
-    let source_files = collect_media_files(source_dir, processing_mode)?;
-    let optimized_files = collect_media_files(optimized_dir, processing_mode)?;
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()
+        .context(IntegrityUnavailableReason::UncachedVerification)?;
+    let source_root = source_dir
+        .canonicalize()
+        .context(IntegrityUnavailableReason::DirectoryPair)?;
+    let output_root = optimized_dir
+        .canonicalize()
+        .context(IntegrityUnavailableReason::DirectoryPair)?;
+    let source_files = collect_media_files(&source_root, processing_mode)?;
+    let optimized_files = collect_media_files(&output_root, processing_mode)?;
 
     let mut src_collisions = BTreeMap::new();
     for (k, v) in &source_files {
@@ -1625,6 +2573,7 @@ fn run_integrity_check(
             HashMap::new()
         }
     };
+    foundation::batch_control::checkpoint()?;
     let rust_outcomes = match load_rust_outcomes_from_logs(&log_paths, Some(source_dir)) {
         Ok(o) => o,
         Err(e) => {
@@ -1633,6 +2582,9 @@ fn run_integrity_check(
         }
     };
 
+    foundation::batch_control::checkpoint()?;
+    let source_dir = source_root.as_path();
+    let optimized_dir = output_root.as_path();
     let mut true_missing = Vec::new();
     let mut pipeline_handoff = Vec::new();
     let mut vid_pipeline_failed = Vec::new();
@@ -1642,6 +2594,7 @@ fn run_integrity_check(
     let mut ambiguous = Vec::new();
 
     for (key, src_paths) in &source_files {
+        foundation::batch_control::checkpoint()?;
         if optimized_files.contains_key(key) {
             let opt_paths = &optimized_files[key];
             if src_paths.len() == 1 && opt_paths.len() == 1 {
@@ -1710,19 +2663,29 @@ fn run_integrity_check(
 
     let integrity_failures =
         true_missing.len() + vid_pipeline_failed.len() + vid_pipeline_unverified.len();
-    stats.integrity_failures = integrity_failures;
+    let unmatched_source_collisions = src_collisions
+        .keys()
+        .filter(|key| !optimized_files.contains_key(*key))
+        .count();
+    stats.integrity_failures =
+        integrity_failures + extra.len() + ambiguous.len() + unmatched_source_collisions;
+    stats.has_warnings = stats.integrity_failures != 0;
 
     if !src_collisions.is_empty() {
         report
             .push_str("⚠️ WARNING: Duplicate source stems detected (Unsafe for 1-to-1 mapping):\n");
         for (key, paths) in &src_collisions {
+            foundation::batch_control::checkpoint()?;
             let mut hash_results = Vec::new();
             for p in paths {
-                hash_results.push(file_content_blake3(p, 65536));
+                foundation::batch_control::checkpoint()?;
+                hash_results.push(file_content_blake3(p));
             }
             let unique_hashes: HashSet<String> =
                 hash_results.iter().filter_map(|(h, _)| h.clone()).collect();
-            let label = if unique_hashes.len() == 1 {
+            let label = if hash_results.iter().any(|(hash, _)| hash.is_none()) {
+                "content equality unavailable".to_string()
+            } else if unique_hashes.len() == 1 {
                 "IDENTICAL content".to_string()
             } else {
                 format!("{} DISTINCT files", unique_hashes.len())
@@ -1751,13 +2714,17 @@ fn run_integrity_check(
     if !opt_collisions.is_empty() {
         report.push_str("⚠️ WARNING: Duplicate optimized stems detected (Potential overwrites):\n");
         for (key, paths) in &opt_collisions {
+            foundation::batch_control::checkpoint()?;
             let mut hash_results = Vec::new();
             for p in paths {
-                hash_results.push(file_content_blake3(p, 65536));
+                foundation::batch_control::checkpoint()?;
+                hash_results.push(file_content_blake3(p));
             }
             let unique_hashes: HashSet<String> =
                 hash_results.iter().filter_map(|(h, _)| h.clone()).collect();
-            let label = if unique_hashes.len() == 1 {
+            let label = if hash_results.iter().any(|(hash, _)| hash.is_none()) {
+                "content equality unavailable".to_string()
+            } else if unique_hashes.len() == 1 {
                 "IDENTICAL content".to_string()
             } else {
                 format!("{} DISTINCT files", unique_hashes.len())
@@ -1810,7 +2777,7 @@ fn run_integrity_check(
                 note
             ));
         }
-    } else {
+    } else if !stats.has_warnings {
         report.push_str(&format!(
             "{} INTEGRITY CHECKS CLEAN\n\n",
             pick_symbol("✓", "[OK]")
@@ -1864,13 +2831,11 @@ fn run_integrity_check(
 
     let explained = pipeline_handoff.len();
     stats.explained_gaps = explained;
-    if delta.unsigned_abs() == explained {
-        stats.count_matches_with_handoff = true;
-        stats.count_fully_explained = true;
-    } else {
-        stats.count_matches_with_handoff = false;
-        stats.count_fully_explained = false;
-    }
+    let expected =
+        isize::try_from(explained).context("handoff count exceeds verification range")?;
+    stats.expected_count_delta = -expected;
+    stats.count_matches_with_handoff = !stats.has_warnings && delta == -expected;
+    stats.count_fully_explained = stats.count_matches_with_handoff;
 
     Ok(stats)
 }
@@ -1881,6 +2846,7 @@ fn collect_bundle_run_logs(log_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut paths = HashSet::new();
     for entry in WalkDir::new(log_dir).into_iter().filter_map(Result::ok) {
+        foundation::batch_control::checkpoint()?;
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1975,6 +2941,7 @@ fn parse_logs(
     for path in log_paths {
         if path.is_dir() {
             for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
+                foundation::batch_control::checkpoint()?;
                 let p = entry.path();
                 if p.is_file()
                     && (p.extension().and_then(|e| e.to_str()) == Some("log")
@@ -1989,6 +2956,7 @@ fn parse_logs(
     }
 
     for log_file in files {
+        foundation::batch_control::checkpoint()?;
         let log_name = log_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -1997,7 +2965,10 @@ fn parse_logs(
         let content = fs::read_to_string(&log_file)
             .with_context(|| format!("log file unreadable: {}", log_file.display()))?;
         let mut current_file: Option<String> = None;
-        for raw_line in content.lines() {
+        for (index, raw_line) in content.lines().enumerate() {
+            if index % 256 == 0 {
+                foundation::batch_control::checkpoint()?;
+            }
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
@@ -2234,24 +3205,177 @@ fn parse_logs(
     Ok((unique_results.len(), unique_uncertain.len()))
 }
 
+fn report_integrity_unavailable<T>(result: Result<T>, requested: bool) -> Result<T> {
+    if let Err(error) = &result
+        && requested
+    {
+        let reason = error
+            .downcast_ref::<IntegrityUnavailableReason>()
+            .copied()
+            .unwrap_or(IntegrityUnavailableReason::Verification);
+        let unavailable = IntegrityUnavailableMachine::Unavailable {
+            reason: Some(reason),
+        };
+        println!(
+            "{INTEGRITY_UNAVAILABLE_JSON_PREFIX}{}",
+            serde_json::to_string(&unavailable)
+                .context("serialize unavailable integrity result")?
+        );
+    }
+    result
+}
+
 fn main() -> Result<()> {
-    foundation::init_ghost_mode().context("initialize ghost mode")?;
     let args = Args::parse();
+    anyhow::ensure!(
+        FastVidOriginal::from_strategy(&args.strategy).is_none() || args.fast_img_delivery,
+        "Fast VID originals use Photos delivery verification (--fast-img-delivery)"
+    );
+    if args.fast_img_jpeg_scratch_list {
+        let report = foundation::jxl_effort_policy::list_jpeg_effort_scratch()?;
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if let Some(directory) = args.fast_img_jpeg_scratch.as_deref() {
+        let report = foundation::jxl_effort_policy::inspect_jpeg_effort_scratch(directory)?;
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if let Some(output) = args.fast_img_cleanup_inventory.as_deref() {
+        let report = dev::infra::drag_drop::inspect_fast_img_cleanup_inventory(output);
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if let Some(working_copy) = args.fast_img_source_evidence.as_deref() {
+        let source = args
+            .source_relative
+            .as_deref()
+            .context("missing exact source key")?;
+        let report = foundation::fast_img_store::read_source_evidence(working_copy, source)?;
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if let Some(working_copy) = args.fast_img_admission.as_deref() {
+        let source = args
+            .source_relative
+            .as_deref()
+            .context("missing exact source key")?;
+        let relative = Path::new(source);
+        let validated = foundation::pipeline::verification::fast_img_relative_key(
+            &working_copy.join(relative),
+            working_copy,
+            "admission query source",
+        )
+        .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            validated == source,
+            "admission query requires the exact relative source key"
+        );
+        let marker = foundation::pipeline::verification::read_marker(working_copy)?;
+        let plan = foundation::fast_img_store::read_admission_plan(&marker)?;
+        let admission = plan.as_ref().and_then(|plan| plan.get(source));
+        let coverage = match (&plan, admission) {
+            (_, Some(_)) => "recorded",
+            (Some(_), None) => "not_admitted",
+            (None, None) => "unknown",
+        };
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "scope": "historical_fast_img_admission",
+            "source_relative": source,
+            "coverage": coverage,
+            "admission": admission,
+        });
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    if let Some(working_copy) = args
+        .fast_img_jpeg_execution
+        .as_deref()
+        .or(args.fast_img_avif_execution.as_deref())
+    {
+        let source = args
+            .source_relative
+            .as_deref()
+            .context("missing exact source key")?;
+        let after = args
+            .after_receipt
+            .as_deref()
+            .filter(|&value| value != "start");
+        let report = if args.fast_img_avif_execution.is_some() || args.after_receipt.is_some() {
+            let read_page = if args.fast_img_avif_execution.is_some() {
+                foundation::fast_img_store::read_avif_execution_receipt_page
+            } else {
+                foundation::fast_img_store::read_jpeg_execution_receipt_page
+            };
+            let page = read_page(working_copy, source, after)?;
+            let recorded = after.is_some() || !page.receipts.is_empty();
+            serde_json::json!({
+                "schema_version": 2,
+                "scope": "historical_encoder_invocations",
+                "source_relative": source,
+                "coverage": if recorded { "recorded" } else { "unknown" },
+                "receipts": page.receipts,
+                "next_cursor": page.next_cursor,
+            })
+        } else {
+            let receipts = foundation::fast_img_store::read_jpeg_execution_receipts_for_source(
+                working_copy,
+                source,
+            )?;
+            serde_json::json!({
+                "schema_version": 1,
+                "scope": "historical_encoder_invocations",
+                "source_relative": source,
+                "coverage": if receipts.is_empty() { "unknown" } else { "recorded" },
+                "receipts": receipts,
+            })
+        };
+        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
+    report_integrity_unavailable(
+        foundation::init_ghost_mode().context(IntegrityUnavailableReason::Startup),
+        args.print_integrity_json,
+    )?;
 
     if let Some(ref optimized_dir) = args.fast_img_marker_json {
         return print_fast_img_marker_json(optimized_dir);
     }
 
+    let _production_lease =
+        if args.verify.is_some() || args.fast_img_delivery || args.fast_img_restore {
+            Some(report_integrity_unavailable(
+                foundation::infra::production_lock::acquire_production_lease()
+                    .context(IntegrityUnavailableReason::Startup),
+                args.print_integrity_json,
+            )?)
+        } else {
+            None
+        };
+
+    report_integrity_unavailable(
+        foundation::batch_control::checkpoint().map_err(Into::into),
+        args.print_integrity_json,
+    )?;
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
     let output_report = if let Some(ref p) = args.output {
         p.clone()
     } else {
         let log_dir = dev::infra::log_paths::unified_log_dir();
-        fs::create_dir_all(&log_dir)?;
         log_dir.join(format!("diagnostic_report_{timestamp}.txt"))
     };
     if let Some(parent) = output_report.parent() {
-        fs::create_dir_all(parent)?;
+        report_integrity_unavailable(
+            fs::create_dir_all(parent).context(IntegrityUnavailableReason::Report),
+            args.print_integrity_json,
+        )?;
     }
 
     let mut report = String::new();
@@ -2301,33 +3425,62 @@ fn main() -> Result<()> {
     }
 
     if let Some(ref verify_args) = args.verify {
+        if (args.fast_img_photos_cleanup_recovery.is_some()
+            || args.fast_img_selected_source_blake3.is_some())
+            && verify_args.len() != 2
+        {
+            return report_integrity_unavailable(
+                Err(anyhow::Error::new(
+                    IntegrityUnavailableReason::DirectoryPair,
+                )),
+                args.print_integrity_json,
+            );
+        }
         let resolved = resolve_verify_dirs(verify_args);
         if let Some((src, opt)) = resolved {
             source_dir_context = Some(src.clone());
             if args.fast_img_delivery {
-                integrity_stats = Some(run_fast_img_delivery_check(
-                    &src,
-                    &opt,
-                    &mut report,
-                    &args.mode,
-                    &args.strategy,
+                integrity_stats = Some(report_integrity_unavailable(
+                    run_fast_img_delivery_check(
+                        &src,
+                        &opt,
+                        &mut report,
+                        &args.mode,
+                        &args.strategy,
+                        if let Some(recovery) = args.fast_img_photos_cleanup_recovery.as_deref() {
+                            FastImgDeliveryScope::PhotosCleanupRecovery(recovery)
+                        } else if let Some(digest) = args.fast_img_selected_source_blake3.as_deref()
+                        {
+                            FastImgDeliveryScope::SelectedFile(digest)
+                        } else {
+                            FastImgDeliveryScope::Directory
+                        },
+                    ),
+                    args.print_integrity_json,
                 )?);
             } else if args.fast_img_restore {
-                integrity_stats = Some(run_fast_img_restore_check(
-                    &src,
-                    &opt,
-                    &mut report,
-                    &args.strategy,
+                integrity_stats = Some(report_integrity_unavailable(
+                    run_fast_img_restore_check(
+                        &src,
+                        &opt,
+                        &mut report,
+                        &args.strategy,
+                        args.restore_source_file,
+                    ),
+                    args.print_integrity_json,
                 )?);
             } else {
-                integrity_stats = Some(run_integrity_check(
-                    &src,
-                    &opt,
-                    &mut report,
-                    &args.mode,
-                    &session_audit_paths,
-                    bundle_log_dir.as_deref(),
-                    explicit_log_paths.as_deref(),
+                integrity_stats = Some(report_integrity_unavailable(
+                    run_integrity_check(
+                        &src,
+                        &opt,
+                        &mut report,
+                        &args.mode,
+                        &session_audit_paths,
+                        bundle_log_dir.as_deref(),
+                        explicit_log_paths.as_deref(),
+                    ),
+                    args.print_integrity_json,
                 )?);
             }
         } else {
@@ -2354,8 +3507,10 @@ fn main() -> Result<()> {
 
     if !log_inputs.is_empty() {
         let log_paths_buf = log_inputs.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let (conv_count, unc_count) =
-            parse_logs(&log_paths_buf, &mut report, source_dir_context.as_deref())?;
+        let (conv_count, unc_count) = report_integrity_unavailable(
+            parse_logs(&log_paths_buf, &mut report, source_dir_context.as_deref()),
+            args.print_integrity_json,
+        )?;
         println!(
             "{} Total conversion events: {}",
             pick_symbol("📈", "[CHART]"),
@@ -2364,6 +3519,14 @@ fn main() -> Result<()> {
         println!("🔭 Uncertain loop cases: {unc_count}");
     }
 
+    report_integrity_unavailable(
+        foundation::batch_control::checkpoint().map_err(Into::into),
+        args.print_integrity_json,
+    )?;
+    report_integrity_unavailable(
+        fs::write(&output_report, &report).context(IntegrityUnavailableReason::Report),
+        args.print_integrity_json,
+    )?;
     if args.print_integrity_summary {
         if let Some(ref stats) = integrity_stats {
             let delta_text = integrity_count_status(stats);
@@ -2385,23 +3548,27 @@ fn main() -> Result<()> {
             if stats.tier2_recorded > 0 {
                 println!(
                     "   {:<34}{}",
-                    "Recorded tier-2 modern lossy:", stats.tier2_recorded
+                    "Original-format Photos receipts:", stats.tier2_recorded
                 );
                 println!(
                     "   {:<34}{}",
-                    "Verified tier-2 deleted:", stats.tier2_verified_deleted
+                    "Tier-2 recorded unlinks:", stats.tier2_verified_deleted
+                );
+                println!(
+                    "   {:<34}{}",
+                    "Tier-2 verified absent only:", stats.tier2_verified_absent_without_unlink
                 );
             }
             if stats.skipped_sources > 0 {
                 println!(
                     "   {:<34}{}",
-                    "Recorded skipped JPEGs:", stats.skipped_sources
+                    "Recorded skipped sources:", stats.skipped_sources
                 );
             }
             if stats.failed_sources > 0 {
                 println!(
                     "   {:<34}{}",
-                    "Recorded failed JPEGs:", stats.failed_sources
+                    "Recorded failed sources:", stats.failed_sources
                 );
             }
             if stats.source_remaining_files > 0 {
@@ -2430,6 +3597,12 @@ fn main() -> Result<()> {
                 stats.vid_pipeline_unverified
             );
             println!("   Extra:           {}", stats.extra);
+            if stats.photos_local_aae_retention {
+                println!(
+                    "   Local AAE companions retained: {} (Photos custody covers media only)",
+                    stats.verified_local_aae
+                );
+            }
             println!("   Type mismatch:   {}", stats.mismatched_types);
             println!("   Integrity Issues:{}", stats.integrity_failures);
             println!(
@@ -2461,9 +3634,12 @@ fn main() -> Result<()> {
     }
 
     if args.print_integrity_json {
-        let stats = integrity_stats
-            .as_ref()
-            .context("machine integrity summary requested without a completed integrity check")?;
+        let stats = report_integrity_unavailable(
+            integrity_stats
+                .as_ref()
+                .context(IntegrityUnavailableReason::DirectoryPair),
+            true,
+        )?;
         let summary = IntegritySummaryMachine {
             has_warnings: stats.has_warnings,
             issue_count: stats.integrity_failures,
@@ -2474,6 +3650,8 @@ fn main() -> Result<()> {
             source_remaining_count: stats.source_remaining_files,
             verified_deleted_count: stats.verified_deleted_sources,
             count_status: Some(integrity_count_status(stats)),
+            retained_local_aae: (stats.photos_local_aae_retention && !stats.has_warnings)
+                .then_some(stats.verified_local_aae),
         };
         println!(
             "{INTEGRITY_SUMMARY_JSON_PREFIX}{}",
@@ -2486,7 +3664,6 @@ fn main() -> Result<()> {
         pick_symbol("📊", "[STATS]"),
         output_report.display()
     );
-    fs::write(&output_report, &report)?;
     if let Some(stats) = integrity_stats
         && stats.has_warnings
     {
@@ -2504,6 +3681,232 @@ mod tests {
     use super::*;
     use foundation::ToolBuilder;
     use serial_test::serial;
+
+    #[test]
+    fn fast_img_admission_cli_requires_an_exact_source_and_excludes_encoder_paging() {
+        let admission = ["verify", "--fast-img-admission", "/fixture/work"];
+        assert!(Args::try_parse_from(admission).is_err());
+        let args = admission
+            .into_iter()
+            .chain(["--source-relative", "nested/素材.jpg"]);
+        assert_eq!(
+            Args::try_parse_from(args.clone())
+                .unwrap()
+                .source_relative
+                .as_deref(),
+            Some("nested/素材.jpg")
+        );
+        assert!(Args::try_parse_from(args.clone().chain(["--after-receipt", "start"])).is_err());
+        assert!(
+            Args::try_parse_from(args.chain(["--fast-img-jpeg-execution", "/fixture/work"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn source_evidence_cli_is_exact_and_separate_from_delivery_and_encoder_queries() {
+        let command = ["verify", "--fast-img-source-evidence", "/fixture/work"];
+        assert!(Args::try_parse_from(command).is_err());
+        let exact = command
+            .into_iter()
+            .chain(["--source-relative", "nested/photo.jpg"]);
+        assert_eq!(
+            Args::try_parse_from(exact.clone())
+                .unwrap()
+                .fast_img_source_evidence
+                .as_deref(),
+            Some(Path::new("/fixture/work")),
+        );
+        for other in [
+            ["--fast-img-admission", "/fixture/work"],
+            ["--fast-img-jpeg-execution", "/fixture/work"],
+            ["--verify", "/fixture/source"],
+            ["--after-receipt", "start"],
+        ] {
+            assert!(Args::try_parse_from(exact.clone().chain(other)).is_err());
+        }
+    }
+
+    #[test]
+    fn fast_img_jpeg_execution_cli_requires_exact_source_and_separate_mode() {
+        let args = [
+            "verify",
+            "--fast-img-jpeg-execution",
+            "/fixture/work",
+            "--source-relative",
+            "nested/photo.jpg",
+        ];
+        let parsed = Args::try_parse_from(args).unwrap();
+        assert_eq!(parsed.source_relative.as_deref(), Some("nested/photo.jpg"));
+        assert!(Args::try_parse_from(&args[..3]).is_err());
+        assert!(Args::try_parse_from(["verify", "--source-relative", "photo.jpg"]).is_err());
+        assert!(
+            Args::try_parse_from(args.into_iter().chain(["--verify", "/fixture/input"])).is_err()
+        );
+        let page =
+            Args::try_parse_from(args.into_iter().chain(["--after-receipt", "start"])).unwrap();
+        assert_eq!(page.after_receipt.as_deref(), Some("start"));
+        assert!(Args::try_parse_from(["verify", "--after-receipt", "start"]).is_err());
+    }
+
+    #[test]
+    fn fast_img_avif_execution_cli_requires_exact_source_and_separate_mode() {
+        let args = [
+            "verify",
+            "--fast-img-avif-execution",
+            "/fixture/work",
+            "--source-relative",
+            "nested/photo.png",
+        ];
+        let parsed = Args::try_parse_from(args).unwrap();
+        assert_eq!(
+            parsed.fast_img_avif_execution.as_deref(),
+            Some(Path::new("/fixture/work"))
+        );
+        assert!(Args::try_parse_from(&args[..3]).is_err());
+        assert!(Args::try_parse_from(args.into_iter().chain(["--after-receipt", "start"])).is_ok());
+        assert!(
+            Args::try_parse_from(
+                args.into_iter()
+                    .chain(["--fast-img-jpeg-execution", "/fixture/work"])
+            )
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from(args.into_iter().chain(["--fast-img-jpeg-scratch-list"])).is_err()
+        );
+    }
+
+    #[test]
+    fn fast_img_cleanup_inventory_cli_is_a_separate_read_only_mode() {
+        let base = [
+            "verify",
+            "--fast-img-cleanup-inventory",
+            "/fixture/working-copy",
+        ];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(
+            args.fast_img_cleanup_inventory.as_deref(),
+            Some(Path::new("/fixture/working-copy"))
+        );
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--verify", "/fixture/input"])).is_err()
+        );
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--output", "/fixture/report"])).is_err()
+        );
+        assert!(
+            Args::try_parse_from(
+                base.into_iter()
+                    .chain(["--fast-img-marker-json", "/fixture/other"])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fast_img_jpeg_scratch_cli_is_a_separate_read_only_mode() {
+        let base = [
+            "verify",
+            "--fast-img-jpeg-scratch",
+            "/fixture/private-search",
+        ];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(
+            args.fast_img_jpeg_scratch.as_deref(),
+            Some(Path::new("/fixture/private-search"))
+        );
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--verify", "/fixture/input"])).is_err()
+        );
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--output", "/fixture/report"])).is_err()
+        );
+        assert!(
+            Args::try_parse_from(
+                base.into_iter()
+                    .chain(["--fast-img-cleanup-inventory", "/fixture/other"])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fast_img_jpeg_scratch_list_cli_conflicts_with_other_queries() {
+        let base = ["verify", "--fast-img-jpeg-scratch-list"];
+        assert!(
+            Args::try_parse_from(base)
+                .unwrap()
+                .fast_img_jpeg_scratch_list
+        );
+        for conflicting in [
+            ["--fast-img-jpeg-scratch", "/fixture/scratch"],
+            ["--fast-img-cleanup-inventory", "/fixture/work"],
+            ["--output", "/fixture/report"],
+        ] {
+            assert!(Args::try_parse_from(base.into_iter().chain(conflicting)).is_err());
+        }
+    }
+
+    // Inventory fixtures model local files; live UUID/resource failures are tested separately.
+    fn delivery_inventory_fixture(
+        source: &Path,
+        output: &Path,
+        report: &mut String,
+        mode: &str,
+        strategy: &str,
+    ) -> Result<IntegrityStats> {
+        run_fast_img_delivery_check_with(source, output, report, mode, strategy, |_| Ok(()))
+    }
+
+    fn isolated_marker_test() -> bool {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var("MFB_VERIFY_MARKER_TEST").as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env("MFB_VERIFY_MARKER_TEST", name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    fn marker_test_state(root: &Path) -> foundation::common_utils::EnvGuard {
+        foundation::common_utils::EnvGuard::set(
+            "MFB_HOME_ROOT",
+            root.join("state").to_str().unwrap(),
+        )
+    }
+
+    fn write_marker_fixture(
+        path: &Path,
+        source: &Path,
+        partial: &serde_json::Value,
+    ) -> foundation::common_utils::EnvGuard {
+        let output = path.parent().unwrap();
+        let guard = marker_test_state(output.parent().unwrap());
+        let mut value =
+            serde_json::to_value(foundation::pipeline::verification::WorkingCopyMarker::new(
+                source.into(),
+                output.into(),
+                0,
+            ))
+            .unwrap();
+        for (name, field) in partial.as_object().unwrap() {
+            value[name] = field.clone();
+        }
+        let marker = serde_json::from_value(value).unwrap();
+        foundation::pipeline::verification::write_marker_atomic(&marker).unwrap();
+        guard
+    }
 
     #[test]
     fn machine_history_count_status_preserves_existing_verifier_labels() {
@@ -2617,12 +4020,20 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_fingerprint_uses_blake3_over_the_requested_prefix() {
-        let temp = tempfile::NamedTempFile::new().expect("temp file");
-        fs::write(temp.path(), b"abcdef").expect("write test payload");
-        let (digest, error) = file_content_blake3(temp.path(), 3);
-        assert_eq!(digest, Some(blake3::hash(b"abc").to_hex().to_string()));
+    fn duplicate_fingerprint_hashes_bytes_after_the_old_sampling_boundary() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let mut bytes = vec![17; 65_537];
+        fs::write(temp.path(), &bytes)?;
+        let (first, error) = file_content_blake3(temp.path());
         assert!(error.is_none());
+        bytes[65_536] = 18;
+        fs::write(temp.path(), &bytes)?;
+        let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
+        let (digest, error) = file_content_blake3(temp.path());
+        assert!(error.is_none());
+        assert_ne!(first, digest);
+        assert_eq!(digest, Some(blake3::hash(&bytes).to_hex().to_string()));
+        Ok(())
     }
 
     #[test]
@@ -2684,6 +4095,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\txmp_rel_hex\txmp_b
     }
 
     #[test]
+    #[serial]
     fn test_fast_img_restore_check_reports_metadata_attention_without_count_mismatch() {
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
@@ -2707,12 +4119,14 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\txmp_rel_hex\txmp_b
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
         assert_eq!(stats.integrity_failures, 1, "{report}");
         assert!(stats.has_warnings);
         assert_eq!(stats.missing, 0);
         assert_eq!(stats.extra, 0);
-        assert_eq!(integrity_count_status(&stats), "MATCH");
+        assert_eq!(stats.matched, 1);
+        assert!(integrity_count_status(&stats).starts_with("MISMATCH"));
         assert!(report.contains("camera.JXL: XMP conflict"));
         assert!(!report.contains("RESTORE INVARIANTS PASS"));
     }
@@ -2733,6 +4147,10 @@ source_rel_hex\toutput_rel_hex\tsource_jxl_blake3\treconstruction_jpeg_blake3\tr
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].source_blake3, "hash1");
         assert_eq!(records[0].output_blake3, "jpeg-hash");
+        let verification = records[0].verification.as_ref().unwrap();
+        assert_eq!(verification.verified_unix_seconds, 1);
+        assert_eq!(verification.mfb_version, "0.11.3");
+        assert_eq!(verification.djxl_version, "djxl 0.13.0");
         assert!(!records[0].source_deleted);
     }
 
@@ -2774,6 +4192,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_check_accepts_deleted_sources_and_jxl_only_output() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -2789,11 +4210,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             "skipped_sources": {},
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.source_files, 1);
@@ -2805,7 +4226,841 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
 
     #[test]
     #[serial]
+    fn hevc_mov_delivery_requires_original_bytes_and_proven_sidecar_absence() -> Result<()> {
+        use foundation::fast_img_store::{
+            FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
+            initialize_with_admission,
+        };
+        use foundation::pipeline::verification::{
+            FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            LibraryAssetRecord, WorkingCopyMarker, write_marker_atomic,
+        };
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("working");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let hash = blake3::hash(b"synthetic original").to_hex().to_string();
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 0)
+            .with_strategy("hevc-mov".into());
+        marker.processing_contract = Some(FastImgProcessingContract {
+            schema: 2,
+            tool_policy: foundation::runtime_config::ToolPolicy::Single,
+            fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
+            encoding: FastImgEncodingParameters::HevcMov,
+        });
+        marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+        let mut admission = FastImgSourceAdmission {
+            source_blake3: hash.clone(),
+            route: FastImgAdmissionRoute::Original,
+            xmp: Some(FastImgAdmissionSidecar::Absent),
+            aae: Some(FastImgAdmissionSidecar::Absent),
+        };
+        initialize_with_admission(
+            &mut marker,
+            &[("clip.other".into(), admission.clone())].into(),
+        )?;
+        marker.stage = FastImgStageName::CleanupComplete;
+        let asset = LibraryAssetRecord {
+            rel_path: "clip.other".into(),
+            blake3: hash,
+            photos_uuid: Some("synthetic-movie-uuid".into()),
+            sync_status: "photos_local".into(),
+            ..Default::default()
+        };
+        marker.tier2_imported_assets.push(asset.clone());
+        write_marker_atomic(&marker)?;
+        let mut read_photos = false;
+        let stats = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut String::new(),
+            "videos_only",
+            "hevc-mov",
+            |saved| {
+                read_photos = true;
+                anyhow::ensure!(
+                    saved.tier2_imported_assets.as_slice() == std::slice::from_ref(&asset)
+                );
+                Ok(())
+            },
+        )?;
+        assert!(read_photos && !stats.has_warnings);
+        assert_eq!((stats.source_files, stats.optimized_files), (1, 1));
+        assert_eq!(
+            stats.count_status_label.as_deref(),
+            Some("FAST_VID_HEVC_MOV_ORIGINAL_DELIVERY")
+        );
+        admission.xmp = None;
+        assert!(!admission.matches_fast_vid_receipt(FastVidOriginal::HevcMov, &asset));
+        marker.tier2_imported_assets[0].blake3 =
+            blake3::hash(b"another movie").to_hex().to_string();
+        assert!(verify_vid_original_admissions(&marker, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gif_delivery_binds_original_receipts_and_retained_failures_to_the_exact_scope() -> Result<()>
+    {
+        use foundation::fast_img_store::{
+            FastImgAdmissionRoute, FastImgSourceAdmission, initialize_with_admission,
+        };
+        use foundation::pipeline::verification::{
+            FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            LibraryAssetRecord, SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
+        };
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("mixed");
+        let output = root.join("working");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        let hash = blake3::hash(gif).to_hex().to_string();
+        fs::write(source.join("retained.gif"), gif)?;
+        fs::write(
+            source.join("unrelated.jpg"),
+            b"\xff\xd8\xff\xe0unrelated JPEG",
+        )?;
+        let mut marker =
+            WorkingCopyMarker::new(source.clone(), output.clone(), 0).with_strategy("gif".into());
+        marker.processing_contract = Some(FastImgProcessingContract {
+            schema: 1,
+            tool_policy: foundation::runtime_config::ToolPolicy::Single,
+            fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
+            encoding: FastImgEncodingParameters::Gif,
+        });
+        marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+        let plan = ["animation.mp4", "retained.gif"]
+            .into_iter()
+            .map(|path| {
+                (
+                    path.to_owned(),
+                    FastImgSourceAdmission {
+                        source_blake3: hash.clone(),
+                        route: FastImgAdmissionRoute::Original,
+                        xmp: Some(if path == "animation.mp4" {
+                            foundation::fast_img_store::FastImgAdmissionSidecar::Present {
+                                relative_path: "animation.xmp".into(),
+                                blake3: blake3::hash(b"sidecar").to_hex().to_string(),
+                            }
+                        } else {
+                            foundation::fast_img_store::FastImgAdmissionSidecar::Absent
+                        }),
+                        aae: None,
+                    },
+                )
+            })
+            .collect();
+        initialize_with_admission(&mut marker, &plan)?;
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.tier2_imported_assets.push(LibraryAssetRecord {
+            rel_path: "animation.mp4".into(),
+            blake3: hash.clone(),
+            library_blake3: Some(blake3::hash(b"delivered GIF").to_hex().to_string()),
+            xmp_sidecar_blake3: Some(blake3::hash(b"sidecar").to_hex().to_string()),
+            photos_uuid: Some("synthetic-uuid".into()),
+            sync_status: "photos_local".into(),
+            ..Default::default()
+        });
+        marker.tier2_failed_sources.insert(
+            "retained.gif".into(),
+            SkippedSourceEntry {
+                src: hash.clone(),
+                reason: "synthetic rejected import".into(),
+            },
+        );
+        write_marker_atomic(&marker)?;
+        let mut verified = false;
+        let mut report = String::new();
+        let stats = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "videos_only",
+            "gif",
+            |saved| {
+                verified = true;
+                anyhow::ensure!(saved.tier2_imported_assets == marker.tier2_imported_assets);
+                Ok(())
+            },
+        )?;
+        assert!(verified);
+        assert_eq!(
+            (
+                stats.source_files,
+                stats.optimized_files,
+                stats.failed_sources,
+                stats.source_remaining_files
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(
+            stats.count_status_label.as_deref(),
+            Some("FAST_VID_GIF_ORIGINAL_DELIVERY")
+        );
+        assert!(!stats.has_warnings);
+        assert!(report.contains("FAST-VID DELIVERY INVARIANTS PASS"));
+        assert!(!report.contains("JXL"));
+
+        fs::write(output.join("unclaimed.gif"), gif)?;
+        let residual =
+            delivery_inventory_fixture(&source, &output, &mut String::new(), "videos_only", "gif")?;
+        assert!(residual.has_warnings);
+        assert!(!residual.count_fully_explained);
+        fs::remove_file(output.join("unclaimed.gif"))?;
+
+        let mut mismatched = marker.clone();
+        mismatched.tier2_imported_assets[0].xmp_sidecar_blake3 =
+            Some(blake3::hash(b"other").to_hex().to_string());
+        write_marker_atomic(&mismatched)?;
+        assert!(verify_vid_original_admissions(&mismatched, None).is_err());
+        let saved_receipts = std::mem::take(&mut marker.tier2_imported_assets);
+        write_marker_atomic(&marker)?;
+        let missing =
+            delivery_inventory_fixture(&source, &output, &mut String::new(), "videos_only", "gif");
+        assert!(
+            matches!(missing, Err(error) if format!("{error:#}").contains("exact admitted bytes"))
+        );
+        marker.tier2_imported_assets = saved_receipts;
+        write_marker_atomic(&marker)?;
+
+        // A failed-only child owns only the retained GIF, even with successful siblings.
+        use foundation::fast_img_store::{
+            FailedRetryDeliveryIntent, FailedRetrySourceRoute, capture_failed_retry_admissions,
+            create_or_resume_failed_retry, inspect_failed_retry_parent_for_delivery,
+        };
+        let parent = inspect_failed_retry_parent_for_delivery(&output, true)?;
+        let mut admissions = capture_failed_retry_admissions(&parent)?;
+        assert_eq!(admissions.len(), 1);
+        admissions[0].route = Some(FailedRetrySourceRoute::Original);
+        let intent = FailedRetryDeliveryIntent::Photos {
+            library_path: marker.photos_library_path.clone(),
+            naming_policy: foundation::fast_img::photos_import_naming_policy_for(
+                &foundation::runtime_config::RuntimeConfig::default().photos,
+            ),
+        };
+        let mut child = create_or_resume_failed_retry(&parent, &admissions, &intent, None)?;
+        foundation::pipeline::verification::prepare_photos_working_copy_parent(
+            &source,
+            &child.working_copy,
+        )?;
+        fs::create_dir(&child.working_copy)?;
+        child.stage = FastImgStageName::CleanupComplete;
+        child.tier2_failed_sources = marker.tier2_failed_sources.clone();
+        write_marker_atomic(&child)?;
+        let child_stats = run_fast_img_delivery_check_for_scope(
+            &source.join("retained.gif"),
+            &child.working_copy,
+            &mut String::new(),
+            "videos_only",
+            "gif",
+            FastImgDeliveryScope::SelectedFile(&hash),
+            |_| anyhow::bail!("retained-only GIF retry must not query Photos"),
+        )?;
+        assert_eq!(
+            (
+                child_stats.source_files,
+                child_stats.failed_sources,
+                child_stats.source_remaining_files
+            ),
+            (1, 1, 1)
+        );
+        assert!(!child_stats.has_warnings);
+        assert_eq!(fs::read(source.join("retained.gif"))?, gif);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn fast_img_delivery_verifier_retains_unproved_outputs_and_counts_verified_aae_separately()
+    -> Result<()> {
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgStageName, LibraryAssetRecord, WorkingCopyMarker,
+            write_marker_atomic,
+        };
+
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("source_optimized");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let target = output.join("photo.JXL");
+        let source_aae = source.join("photo.AAE");
+        let output_aae = output.join("photo.AAE");
+        fs::write(&target, b"\xff\x0asynthetic")?;
+        fs::write(&source_aae, b"synthetic edit record")?;
+        fs::write(&output_aae, b"synthetic edit record")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.blake3_log.insert(
+            "photo.jpg".into(),
+            Blake3Entry {
+                src: blake3::hash(b"synthetic source").to_hex().to_string(),
+                out: calculate_blake3_hash(&target)?,
+                out_rel: Some("photo.JXL".into()),
+                library_asset: None,
+            },
+        );
+        write_marker_atomic(&marker)?;
+
+        let verify = |report: &mut String| {
+            delivery_inventory_fixture(&source, &output, report, "images_only", "jxl")
+        };
+        let local = verify(&mut String::new())?;
+        assert_eq!(local.verified_local_aae, 1);
+        assert_eq!(local.optimized_files, 1);
+        assert_eq!(local.extra, 0);
+        assert!(!local.has_warnings);
+
+        marker.photos_imported_assets.push(LibraryAssetRecord {
+            rel_path: "photo.jpg".into(),
+            photos_uuid: Some("synthetic-photos-uuid".into()),
+            blake3: calculate_blake3_hash(&target)?,
+            ..Default::default()
+        });
+        write_marker_atomic(&marker)?;
+        let mut report = String::new();
+        let mut checked_photos = false;
+        let photos = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            "jxl",
+            |_| {
+                checked_photos = true;
+                Ok(())
+            },
+        )?;
+        assert!(checked_photos);
+        assert!(photos.photos_local_aae_retention);
+        assert!(!photos.has_warnings);
+        assert_eq!(photos.optimized_files, 1);
+        assert_eq!(photos.extra, 0);
+        assert!(integrity_count_status(&photos).starts_with("MATCH"));
+        assert!(report.contains("Retaining local media and AAE companions"));
+
+        fs::write(&output_aae, b"changed edit record")?;
+        fs::write(output.join(".user"), b"private synthetic residual")?;
+        fs::write(output.join(".DS_Store"), b"\0\0\0\x01Bud1")?;
+        fs::create_dir(output.join("Private.photoslibrary"))?;
+        fs::write(output.join("Private.photoslibrary/ignored"), b"private")?;
+        let mut expected_extras = 3;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, output.join("linked.JXL"))?;
+            expected_extras += 1;
+        }
+        #[cfg(not(unix))]
+        let _ = &mut expected_extras;
+        let mut report = String::new();
+        let changed = verify(&mut report)?;
+        assert_eq!(changed.verified_local_aae, 0);
+        assert_eq!(changed.extra, expected_extras);
+        assert!(changed.has_warnings);
+        assert!(report.contains("unverified AAE companion"));
+        assert!(report.contains(".user"));
+        assert!(!report.contains("Private.photoslibrary/ignored"));
+        assert_eq!(fs::read(&output_aae)?, b"changed edit record");
+
+        fs::rename(&target, output.join("unowned.JXL"))?;
+        let mut report = String::new();
+        let substituted = verify(&mut report)?;
+        assert_eq!(substituted.optimized_files, 0);
+        assert_eq!(substituted.missing, 1);
+        assert_eq!(substituted.extra, expected_extras + 1);
+        assert!(report.contains("Recorded output unavailable: \"photo.JXL\""));
+        assert!(report.contains("no matching delivery checkpoint entry"));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn v14_delivery_requires_the_admitted_aae_even_if_both_copies_match() -> Result<()> {
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        use foundation::fast_img_store::{
+            FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
+            initialize_with_admission,
+        };
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgStageName, WorkingCopyMarker, write_marker_atomic,
+        };
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let source_aae = source.join("photo.AAE");
+        let output_aae = output.join("photo.AAE");
+        let target = output.join("photo.JXL");
+        fs::write(&source_aae, b"synthetic edit")?;
+        fs::write(&output_aae, b"synthetic edit")?;
+        fs::write(&target, b"\xff\x0asynthetic")?;
+        let source_hash = blake3::hash(b"original JPEG").to_hex().to_string();
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        initialize_with_admission(
+            &mut marker,
+            &BTreeMap::from([(
+                "photo.jpg".into(),
+                FastImgSourceAdmission {
+                    source_blake3: source_hash.clone(),
+                    route: FastImgAdmissionRoute::Primary,
+                    xmp: Some(FastImgAdmissionSidecar::Absent),
+                    aae: Some(FastImgAdmissionSidecar::Present {
+                        relative_path: "photo.AAE".into(),
+                        blake3: calculate_blake3_hash(&source_aae)?,
+                    }),
+                },
+            )]),
+        )?;
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.blake3_log.insert(
+            "photo.jpg".into(),
+            Blake3Entry {
+                src: source_hash,
+                out: calculate_blake3_hash(&target)?,
+                out_rel: Some("photo.JXL".into()),
+                library_asset: None,
+            },
+        );
+        write_marker_atomic(&marker)?;
+        let check = |report: &mut String| {
+            delivery_inventory_fixture(&source, &output, report, "images_only", "jxl")
+        };
+        assert_eq!(check(&mut String::new())?.verified_local_aae, 1);
+        fs::write(&source_aae, b"external edit")?;
+        fs::write(&output_aae, b"external edit")?;
+        let mut report = String::new();
+        let changed = check(&mut report)?;
+        assert!(changed.has_warnings && changed.verified_local_aae == 0);
+        assert!(report.contains("Recorded source AAE lacks a matching current local copy"));
+        fs::remove_file(&output_aae)?;
+        assert!(check(&mut String::new())?.has_warnings);
+        assert_eq!(fs::read(&source_aae)?, b"external edit");
+        Ok(())
+    }
+
+    #[test]
+    fn standard_equal_counts_with_mismatched_paths_do_not_report_match() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("source");
+        let output = fixture.path().join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        fs::write(source.join("one.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(output.join("different.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        let mut report = String::new();
+        let stats = run_integrity_check(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            &[],
+            None,
+            None,
+        )?;
+        assert_eq!((stats.source_files, stats.optimized_files), (1, 1));
+        assert_eq!(
+            (stats.missing, stats.extra, stats.integrity_failures),
+            (1, 1, 2)
+        );
+        assert!(stats.has_warnings);
+        assert!(!integrity_count_status(&stats).starts_with("MATCH"));
+        assert!(!report.contains("INTEGRITY CHECKS CLEAN"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_standard_verification_directory_cannot_confirm_empty_delivery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let output = root.path().join("missing-output");
+        fs::create_dir(&source)?;
+        let error = run_integrity_check(
+            &source,
+            &output,
+            &mut String::new(),
+            "images_only",
+            &[],
+            None,
+            None,
+        )
+        .err()
+        .context("missing output must make verification unavailable")?;
+        assert_eq!(
+            error.downcast_ref::<IntegrityUnavailableReason>(),
+            Some(&IntegrityUnavailableReason::DirectoryPair),
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn delivery_verifier_cancellation_during_custody_cannot_publish_pass() -> Result<()> {
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let control = root.path().join("control");
+        fs::write(&control, "running\nsynthetic-running")?;
+        let _control = foundation::common_utils::EnvGuard::set(
+            "MFB_BATCH_CONTROL_FILE",
+            control.to_str().context("test control path is not UTF-8")?,
+        );
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        fs::create_dir(&output)?;
+        let bytes = b"\xff\x0aencoded";
+        fs::write(output.join("a.JXL"), bytes)?;
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let partial = serde_json::json!({
+            "src_jpeg_count":1, "stage":"cleanup_complete",
+            "photos_imported_assets":[{
+                "rel_path":"a.JXL","blake3":hash,"sync_status":"photos_local",
+                "photos_uuid":"synthetic-uuid","quarantined":false,"library_blake3":null,
+                "xmp_sidecar_blake3":null
+            }],
+            "blake3_log":{"a.jpg":{"src":"source-hash","out":hash,
+                "out_rel":"a.JXL","library_asset":hash}}
+        });
+        let _state = write_marker_fixture(&output.join("fixture"), &source, &partial);
+        let mut report = String::new();
+        let error = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            "jxl",
+            |_| {
+                let next = control.with_extension("next");
+                fs::write(&next, "cancelled\nsynthetic-stop")?;
+                fs::rename(next, &control)?;
+                Ok(())
+            },
+        )
+        .err()
+        .context("interrupted verifier must not confirm delivery")?;
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Interrupted),
+        );
+        assert!(!report.contains("DELIVERY INVARIANTS PASS"));
+        assert_eq!(fs::read(output.join("a.JXL"))?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn delivery_check_refuses_stale_photos_receipts_before_claiming_current_integrity() {
+        if isolated_marker_test() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        fs::create_dir(&output).unwrap();
+        let bytes = b"\xff\x0aencoded";
+        fs::write(output.join("a.JXL"), bytes).unwrap();
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let partial = serde_json::json!({"working_copy":output,"src_jpeg_count":1,
+            "stage":"cleanup_complete", "photos_imported_assets":[{
+                "rel_path":"a.JXL","blake3":hash,"sync_status":"photos_local",
+                "photos_uuid":"old-uuid","quarantined":false,"library_blake3":null,
+                "xmp_sidecar_blake3":null}],
+            "blake3_log":{"a.jpg":{"src":"source-hash","out":hash,
+                "out_rel":"a.JXL","library_asset":hash}}});
+        let _state = write_marker_fixture(&output.join("fixture"), &source, &partial);
+        let mut report = String::new();
+        let mut calls = 0;
+        let result = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            "jxl",
+            |_| {
+                assert!(foundation::common_utils::verification_cache_disabled());
+                calls += 1;
+                anyhow::bail!("current Photos original no longer matches the recorded UUID")
+            },
+        );
+        let error = result.err().expect("stale Photos custody must fail");
+        assert_eq!(
+            error.downcast_ref::<IntegrityUnavailableReason>(),
+            Some(&IntegrityUnavailableReason::PhotosCustody)
+        );
+        assert_eq!(calls, 1);
+        assert!(!report.contains("DELIVERY INVARIANTS PASS"));
+        assert!(output.join("a.JXL").exists());
+        assert!(
+            run_fast_img_delivery_check(
+                &source,
+                &output,
+                &mut String::new(),
+                "images_only",
+                "jxl",
+                FastImgDeliveryScope::Directory
+            )
+            .is_err(),
+            "historical receipts without an actual library were accepted"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn selected_file_delivery_uses_only_exact_admission() -> Result<()> {
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        use foundation::fast_img_store::{
+            FastImgAdmissionRoute, FastImgSourceAdmission, initialize_with_admission,
+        };
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgStageName, WorkingCopyMarker, write_marker_atomic,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let selected = source.join("pixels.png");
+        let sibling = source.join("same-bytes.jpg");
+        let target = output.join("pixels.JXL");
+        let pixels = b"private synthetic source";
+        fs::write(&selected, pixels)?;
+        fs::write(&sibling, pixels)?;
+        fs::write(source.join("unrelated.jpg"), b"\xff\xd8\xff\xe0unselected")?;
+        fs::write(&target, b"\xff\x0asynthetic delivery")?;
+        let hash = calculate_blake3_hash(&selected)?;
+        let out_hash = calculate_blake3_hash(&target)?;
+        let entry = FastImgSourceAdmission {
+            source_blake3: hash.clone(),
+            route: FastImgAdmissionRoute::Primary,
+            xmp: None,
+            aae: None,
+        };
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        initialize_with_admission(
+            &mut marker,
+            &BTreeMap::from([("pixels.png".into(), entry.clone())]),
+        )?;
+        marker.encoded_count = 1;
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.blake3_log.insert(
+            "pixels.png".into(),
+            Blake3Entry {
+                src: hash.clone(),
+                out: out_hash.clone(),
+                out_rel: Some("pixels.JXL".into()),
+                library_asset: Some(out_hash.clone()),
+            },
+        );
+        marker.photos_imported_assets.push(serde_json::from_value(serde_json::json!({
+            "rel_path":"pixels.JXL","blake3":out_hash,"sync_status":"photos_local","photos_uuid":"synthetic-uuid",
+            "quarantined":false,"library_blake3":out_hash,
+        }))?);
+        write_marker_atomic(&marker)?;
+        fs::remove_file(&selected)?;
+        let check = |file: &Path, digest: &str, custody: bool| {
+            run_fast_img_delivery_check_for_scope(
+                file,
+                &output,
+                &mut String::new(),
+                "images_only",
+                "jxl",
+                FastImgDeliveryScope::SelectedFile(digest),
+                |saved| {
+                    assert!(foundation::common_utils::verification_cache_disabled());
+                    assert_eq!(
+                        saved.photos_imported_assets[0].photos_uuid.as_deref(),
+                        Some("synthetic-uuid")
+                    );
+                    anyhow::ensure!(custody, "synthetic custody unavailable");
+                    Ok(())
+                },
+            )
+        };
+        let result = check(&selected, &hash, true)?;
+        assert!(!result.has_warnings);
+        assert_eq!(result.optimized_files, 1);
+        assert_eq!(result.source, selected.to_string_lossy());
+        assert!(check(&selected, &hash, false).is_err());
+        assert!(check(&sibling, &hash, true).is_err());
+        assert!(check(&selected, &out_hash, true).is_err());
+        fs::write(&selected, b"replacement")?;
+        assert!(check(&selected, &hash, true).is_err());
+        fs::remove_file(&selected)?;
+        fs::write(&target, b"\xff\x0adifferent pixels")?;
+        assert!(check(&selected, &hash, true).is_err());
+        assert_eq!(fs::read(&sibling)?, pixels);
+        let unrelated = root.join("multi-optimized");
+        let mut multi = WorkingCopyMarker::new(source, unrelated, 2);
+        initialize_with_admission(
+            &mut multi,
+            &BTreeMap::from([
+                ("pixels.png".into(), entry.clone()),
+                ("same-bytes.jpg".into(), entry),
+            ]),
+        )?;
+        assert!(
+            foundation::fast_img_store::verify_single_source_scope(&multi, &selected, &hash)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn photos_cleanup_recovery_requires_fresh_custody_for_absent_local_copies() -> Result<()> {
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgStageName, Gate1Checks, Gate2Checks, Gate3Checks,
+            WorkingCopyMarker, write_marker_atomic,
+        };
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("output");
+        let existing = output.join("b.JXL");
+        fs::create_dir(&output)?;
+        fs::write(&existing, b"\xff\x0averified synthetic JXL")?;
+        let hash = calculate_blake3_hash(&existing)?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 2);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.gate1_checks = Gate1Checks {
+            count: true.into(),
+            blake3: true.into(),
+            metadata: true.into(),
+            size: true.into(),
+            orient: true.into(),
+            decode: true.into(),
+        };
+        marker.gate2_checks = Gate2Checks {
+            count: true.into(),
+            blake3_sample: true.into(),
+            no_error: true.into(),
+        };
+        marker.gate3_checks = Gate3Checks {
+            count_x3: true.into(),
+            sync: true.into(),
+            quarantine: true.into(),
+            chain: true.into(),
+        };
+        marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+        for (index, stem) in ["a", "b"].into_iter().enumerate() {
+            let relative = format!("{stem}.JXL");
+            marker.blake3_log.insert(
+                format!("{stem}.jpg"),
+                Blake3Entry {
+                    src: blake3::hash(stem.as_bytes()).to_hex().to_string(),
+                    out: hash.clone(),
+                    out_rel: Some(relative.clone()),
+                    library_asset: Some(hash.clone()),
+                },
+            );
+            marker
+                .photos_imported_assets
+                .push(serde_json::from_value(serde_json::json!({
+                    "rel_path": relative, "blake3": hash, "sync_status": "photos_local",
+                    "photos_uuid": format!("synthetic-{index}"), "quarantined": false,
+                    "library_blake3": hash,
+                }))?);
+        }
+        write_marker_atomic(&marker)?;
+        let mut report = String::new();
+        let standard = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            "jxl",
+            |_| unreachable!(),
+        )?;
+        assert!(standard.has_warnings && standard.missing == 1);
+        let digest = dev::infra::drag_drop::fast_img_cleanup_checkpoint_digest(&marker)?;
+        let check = |report: &mut String, good_custody| {
+            run_fast_img_delivery_check_for_scope(
+                &source,
+                &output,
+                report,
+                "images_only",
+                "jxl",
+                FastImgDeliveryScope::PhotosCleanupRecovery(&digest),
+                |verified| {
+                    assert!(foundation::common_utils::verification_cache_disabled());
+                    assert_eq!(verified.photos_imported_assets.len(), 2);
+                    anyhow::ensure!(good_custody, "synthetic Photos original missing");
+                    Ok(())
+                },
+            )
+        };
+        report.clear();
+        assert!(check(&mut report, false).is_err());
+        assert!(!report.contains("DELIVERY INVARIANTS PASS"));
+        report.clear();
+        let recovery = check(&mut report, true)?;
+        assert!(!recovery.has_warnings);
+        assert_eq!(
+            (
+                recovery.optimized_files,
+                recovery.missing,
+                recovery.verified_deleted_sources
+            ),
+            (1, 0, 0)
+        );
+        assert!(report.contains("Recorded local outputs absent now: 1"));
+        assert!(!report.contains("were successfully deleted"));
+
+        fs::write(output.join("a.JXL"), b"unknown replacement")?;
+        report.clear();
+        let wrong_format = check(&mut report, true)?;
+        assert!(wrong_format.has_warnings && wrong_format.missing == 1);
+        fs::remove_file(output.join("a.JXL"))?;
+        fs::create_dir(&source)?;
+        assert!(check(&mut String::new(), true).is_err());
+        assert_eq!(fs::read(existing)?, b"\xff\x0averified synthetic JXL");
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
     fn test_fast_img_meme_delivery_rejects_recorded_static_source_left_behind() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -2837,15 +5092,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             "skipped_sources": {},
             "failed_sources": {}
         });
-        fs::write(
-            optimized.join("fastmode_img_marker.json"),
-            serde_json::to_string(&marker_data).unwrap(),
-        )
-        .unwrap();
+        let _state = write_marker_fixture(&optimized.join("fixture"), &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "avif")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "avif")
                 .unwrap();
 
         assert_eq!(stats.source_remaining_files, 1);
@@ -2857,31 +5108,32 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_marker_lookup_reads_state_root_marker() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let state_root = tempdir.path().join("mfb_state");
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
-        let marker_dir = state_root.join("fast_img").join("markers");
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(&optimized).unwrap();
-        fs::create_dir_all(&marker_dir).unwrap();
 
-        unsafe { std::env::set_var("MFB_HOME_ROOT", &state_root) };
-        let marker_path = marker_dir.join("run.json");
-        let marker_data = serde_json::json!({
-            "working_copy": optimized.to_string_lossy().to_string(),
-            "src_jpeg_count": 1,
-            "stage": "gate1_failed",
-            "blake3_log": {},
-            "skipped_sources": {},
-            "failed_sources": {}
-        });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state =
+            foundation::common_utils::EnvGuard::set("MFB_HOME_ROOT", state_root.to_str().unwrap());
+        let mut marker = foundation::pipeline::verification::WorkingCopyMarker::new(
+            source,
+            optimized.clone(),
+            1,
+        );
+        marker.stage = foundation::pipeline::verification::FastImgStageName::Gate1Failed;
+        foundation::pipeline::verification::write_marker_atomic(&marker).unwrap();
 
         let (marker, found_path, marker_error) = load_fast_img_marker_for_optimized(&optimized);
 
-        unsafe { std::env::remove_var("MFB_HOME_ROOT") };
-        assert_eq!(found_path, Some(marker_path));
+        assert_eq!(
+            found_path,
+            Some(foundation::fast_img_store::database_path().unwrap())
+        );
         assert!(
             marker_error.is_none(),
             "unexpected marker error: {marker_error:?}"
@@ -2898,6 +5150,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_accepts_recorded_skipped_sources_remaining() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -2919,11 +5174,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             },
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.source_files, 2);
@@ -2937,6 +5192,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_accepts_all_sources_skipped_with_no_jxl_outputs() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -2957,11 +5215,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             },
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.source_files, 1);
@@ -2975,6 +5233,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_accepts_recorded_failed_sources_remaining() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -2982,38 +5243,315 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         fs::create_dir_all(&optimized).unwrap();
 
         fs::write(source.join("djxl_failed.jpg"), b"\xff\xd8\xff\xe0jpeg").unwrap();
+        fs::write(source.join("retained.JXL"), b"\xff\x0aretained").unwrap();
         fs::write(optimized.join("converted.JXL"), b"\xff\x0aencoded").unwrap();
 
         let marker_path = optimized.join("fastmode_img_marker.json");
         let marker_data = serde_json::json!({
             "working_copy": optimized.to_string_lossy().to_string(),
-            "src_jpeg_count": 2,
+            "src_jpeg_count": 3,
             "skipped_sources": {},
             "failed_sources": {
                 "djxl_failed.jpg": {
                     "src": "failed-source-blake3",
                     "reason": "pixel-diff: djxl exited non-zero decoding output.JXL"
+                },
+                "retained.JXL": {
+                    "src": "jxl-source-blake3",
+                    "reason": "existing JXL exact reconstruction failed"
                 }
             }
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
-        assert_eq!(stats.source_files, 2);
+        assert_eq!(stats.source_files, 3);
         assert_eq!(stats.optimized_files, 1);
-        assert_eq!(stats.source_remaining_files, 1);
-        assert_eq!(stats.failed_sources, 1);
+        assert_eq!(stats.source_remaining_files, 2);
+        assert_eq!(stats.failed_sources, 2);
         assert_eq!(stats.integrity_failures, 0);
     }
 
     #[test]
     #[serial]
+    fn routed_original_only_child_verifies_retained_failure_and_detects_companion_drift()
+    -> Result<()> {
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        use foundation::fast_img_store::{
+            FailedRetryDeliveryIntent, FailedRetrySourceRoute, capture_failed_retry_admissions,
+            create_or_resume_failed_retry, inspect_failed_retry_parent,
+        };
+        use foundation::pipeline::verification::{
+            FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
+        };
+        let temporary = tempfile::tempdir()?;
+        let _state = marker_test_state(temporary.path());
+        let root = temporary.path().canonicalize()?;
+        let source = root.join("source");
+        fs::create_dir(&source)?;
+        let media = source.join("retained.heic");
+        fs::write(&media, b"synthetic original-format source")?;
+        let failure = SkippedSourceEntry {
+            src: calculate_blake3_hash(&media)?,
+            reason: "synthetic pre-submission rejection".into(),
+        };
+        let mut parent = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
+        parent.stage = FastImgStageName::CleanupComplete;
+        parent.processing_contract = Some(FastImgProcessingContract {
+            schema: 1,
+            tool_policy: foundation::runtime_config::ToolPolicy::Single,
+            fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
+            encoding: FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                jpeg_effort: 11,
+                jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
+                archive: false,
+                allow_expert_options: false,
+            },
+        });
+        parent
+            .failed_sources
+            .insert("retained.heic".into(), failure.clone());
+        write_marker_atomic(&parent)?;
+        let reference = inspect_failed_retry_parent(&parent.working_copy)?;
+        let mut admissions = capture_failed_retry_admissions(&reference)?;
+        admissions[0].route = Some(FailedRetrySourceRoute::Original);
+        let naming_policy = foundation::fast_img::photos_import_naming_policy_for(
+            &foundation::runtime_config::RuntimeConfig::default().photos,
+        );
+        let mut child = create_or_resume_failed_retry(
+            &reference,
+            &admissions,
+            &FailedRetryDeliveryIntent::Photos {
+                library_path: None,
+                naming_policy,
+            },
+            None,
+        )?;
+        foundation::pipeline::verification::prepare_photos_working_copy_parent(
+            &source,
+            &child.working_copy,
+        )?;
+        fs::create_dir(&child.working_copy)?;
+        let check = |report: &mut String| {
+            delivery_inventory_fixture(&source, &child.working_copy, report, "images_only", "jxl")
+        };
+        let mut report = String::new();
+        let pending = check(&mut report)?;
+        assert!(
+            pending.has_warnings
+                && report.contains("no confirmed delivery or retained failure proof")
+        );
+
+        child.stage = FastImgStageName::CleanupComplete;
+        child
+            .tier2_failed_sources
+            .insert("retained.heic".into(), failure);
+        write_marker_atomic(&child)?;
+        let mut report = String::new();
+        let settled = check(&mut report)?;
+        assert!(!settled.has_warnings);
+        assert_eq!(
+            (
+                settled.source_files,
+                settled.optimized_files,
+                settled.failed_sources,
+                settled.source_remaining_files
+            ),
+            (1, 0, 1, 1)
+        );
+        fs::write(source.join("retained.xmp"), b"unexpected companion")?;
+        let mut report = String::new();
+        assert!(check(&mut report)?.has_warnings);
+        assert!(report.contains("companion presence changed"));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_failed_child_delivery_verifies_only_its_bound_sources_and_all_owned_outputs() {
+        if isolated_marker_test() {
+            return;
+        }
+        use foundation::fast_img_store::{
+            capture_failed_retry_admissions, create_or_resume_failed_retry,
+            inspect_failed_retry_parent,
+        };
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let _state = marker_test_state(temporary.path());
+        let source = temporary.path().join("Album");
+        fs::create_dir(&source).unwrap();
+        let source = source.canonicalize().unwrap();
+        let parent_output = source.parent().unwrap().join("Album_optimized");
+        for name in ["retry.jpg", "still-failed.jpg", "parent-skipped.jpg"] {
+            fs::write(source.join(name), b"\xff\xd8\xff\xe0synthetic jpeg").unwrap();
+        }
+        let source_hash = calculate_blake3_hash(&source.join("retry.jpg")).unwrap();
+        let mut parent = WorkingCopyMarker::new(source.clone(), parent_output, 3);
+        parent.stage = FastImgStageName::CleanupComplete;
+        let defaults = foundation::runtime_config::RuntimeConfig::default();
+        parent.processing_contract = Some(FastImgProcessingContract {
+            schema: 1,
+            tool_policy: defaults.tools.policy,
+            fallback_policy: defaults.img.fallback_policy,
+            encoding: FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                jpeg_effort: 11,
+                jpeg_effort_search: defaults.img.jpeg_effort_search,
+                archive: false,
+                allow_expert_options: false,
+            },
+        });
+        for name in ["retry.jpg", "still-failed.jpg"] {
+            parent.failed_sources.insert(
+                name.into(),
+                SkippedSourceEntry {
+                    src: source_hash.clone(),
+                    reason: "synthetic parent failure".into(),
+                },
+            );
+        }
+        parent.skipped_sources.insert(
+            "parent-skipped.jpg".into(),
+            SkippedSourceEntry {
+                src: source_hash.clone(),
+                reason: "parent policy retained this media".into(),
+            },
+        );
+        write_marker_atomic(&parent).unwrap();
+        let parent_ref = inspect_failed_retry_parent(&parent.working_copy).unwrap();
+        let admissions = capture_failed_retry_admissions(&parent_ref).unwrap();
+        let manifest_path = source.parent().unwrap().join("synthetic-tool-state");
+        fs::write(&manifest_path, b"synthetic current tool-state fixture").unwrap();
+        let tools = foundation::fast_img_store::FailedRetryToolAuthority {
+            identity: calculate_blake3_hash(&manifest_path).unwrap(),
+            manifest_path,
+        };
+        let mut child = create_or_resume_failed_retry(
+            &parent_ref,
+            &admissions,
+            &foundation::fast_img_store::FailedRetryDeliveryIntent::Local,
+            Some(&tools),
+        )
+        .unwrap();
+        fs::create_dir(&child.working_copy).unwrap();
+        let output = child.working_copy.join("retry.JXL");
+        fs::write(&output, b"\xff\x0asynthetic output").unwrap();
+        child.blake3_log.insert(
+            "retry.jpg".into(),
+            Blake3Entry {
+                src: source_hash.clone(),
+                out: calculate_blake3_hash(&output).unwrap(),
+                out_rel: Some("retry.JXL".into()),
+                library_asset: None,
+            },
+        );
+        child.failed_sources.insert(
+            "still-failed.jpg".into(),
+            SkippedSourceEntry {
+                src: source_hash,
+                reason: "retained failure in this child".into(),
+            },
+        );
+        child.stage = FastImgStageName::CleanupComplete;
+        child.encoded_count = 1;
+        write_marker_atomic(&child).unwrap();
+        fs::remove_file(source.join("retry.jpg")).unwrap();
+        fs::write(
+            source.join("new-unselected.jpg"),
+            b"\xff\xd8\xff\xe0new jpeg",
+        )
+        .unwrap();
+        let check = |source: &Path| {
+            delivery_inventory_fixture(
+                source,
+                &child.working_copy,
+                &mut String::new(),
+                "images_only",
+                "jxl",
+            )
+        };
+        let stats = check(&source).unwrap();
+        assert_eq!(
+            (
+                stats.source_files,
+                stats.optimized_files,
+                stats.failed_sources
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(stats.source_remaining_files, 1);
+        assert_eq!(
+            stats.integrity_failures, 0,
+            "parent-retained and newly-added media are outside this child"
+        );
+        assert!(
+            source.join("parent-skipped.jpg").is_file()
+                && source.join("new-unselected.jpg").is_file()
+        );
+
+        fs::write(
+            source.join("retry.jpg"),
+            b"\xff\xd8\xff\xe0source reappeared",
+        )
+        .unwrap();
+        assert!(
+            check(&source).unwrap().integrity_failures > 0,
+            "a selected successful source left behind must still fail"
+        );
+        fs::remove_file(source.join("retry.jpg")).unwrap();
+        fs::remove_file(source.join("still-failed.jpg")).unwrap();
+        assert!(
+            check(&source).unwrap().integrity_failures > 0,
+            "a selected failed source must remain present"
+        );
+        fs::write(
+            source.join("still-failed.jpg"),
+            b"\xff\xd8\xff\xe0synthetic jpeg",
+        )
+        .unwrap();
+        fs::write(child.working_copy.join("unowned.txt"), b"unowned bytes").unwrap();
+        assert!(
+            check(&source).unwrap().integrity_failures > 0,
+            "unknown child output must not be filtered by the source workset"
+        );
+        fs::remove_file(child.working_copy.join("unowned.txt")).unwrap();
+        let other_source = temporary.path().join("other-source");
+        fs::create_dir(&other_source).unwrap();
+        assert!(
+            check(&other_source).is_err(),
+            "child scope cannot be rebound to another source"
+        );
+        let conn = rusqlite::Connection::open(foundation::fast_img_store::database_path().unwrap())
+            .unwrap();
+        conn.execute("UPDATE fast_img_retry_sources SET admitted_source_blake3=?1 WHERE source_rel='retry.jpg'",
+            ["0".repeat(64)]).unwrap();
+        assert!(
+            check(&source).is_err(),
+            "a changed manifest must not become a source filter"
+        );
+        assert!(output.is_file() && source.join("parent-skipped.jpg").is_file());
+    }
+
+    #[test]
+    #[serial]
     fn test_fast_img_delivery_check_rejects_missing_marker_proof() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
+        let _state = marker_test_state(tempdir.path());
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
         fs::create_dir_all(&source).unwrap();
@@ -3023,7 +5561,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.source_files, 0);
@@ -3034,6 +5572,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_check_rejects_remaining_true_jpeg_and_non_jxl_output() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3050,11 +5591,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             "skipped_sources": {},
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.source_files, 1);
@@ -3087,6 +5628,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_rejects_spoofed_jxl_extension() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3102,11 +5646,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             "skipped_sources": {},
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.optimized_files, 0);
@@ -3135,15 +5679,16 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 1);
-        assert_eq!(stats.optimized_files, 1);
-        assert_eq!(stats.matched, 1);
+        assert_eq!(stats.optimized_files, 0);
+        assert_eq!(stats.matched, 0);
         assert_eq!(stats.count_delta, 0);
         assert_eq!(stats.integrity_failures, 1);
         assert!(stats.has_warnings);
-        assert_eq!(integrity_count_status(&stats), "MATCH");
+        assert!(integrity_count_status(&stats).starts_with("MISMATCH"));
         assert!(report.contains(
             "restored JPEG has no valid reconstruction manifest proof: nested/camera.jpeg"
         ));
@@ -3160,8 +5705,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         )
         .unwrap();
         report.clear();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
-        assert_eq!(stats.integrity_failures, 1);
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
+        assert_eq!(stats.integrity_failures, 2);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.matched, 0);
         assert!(stats.has_warnings);
         assert!(report.contains(
             "restored JPEG has no valid reconstruction manifest proof: nested/camera.jpeg"
@@ -3194,7 +5742,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 1);
         assert_eq!(stats.source_remaining_files, 0);
@@ -3203,6 +5751,54 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert_eq!(stats.matched, 1);
         assert_eq!(stats.integrity_failures, 0);
         assert!(!stats.has_warnings);
+        assert!(report.contains("\"nested/camera.JXL\": unknown (legacy manifest)"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_fast_img_restore_check_rechecks_selected_deleted_source_and_current_jpeg_bytes()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let selected = source.join("a.JXL");
+        let restored = temp.path().join("restored");
+        fs::create_dir(&source)?;
+        fs::create_dir(&restored)?;
+        fs::write(source.join("sibling.JXL"), b"\xff\x0aother-source")?;
+        fs::write(
+            restored.join("sibling.jpg"),
+            b"\xff\xd8\xff\xe0other-output",
+        )?;
+
+        let output = restored.join("a.jpg");
+        fs::write(&output, b"\xff\xd8\xff\xe0expected")?;
+        let digest = calculate_blake3_hash(&output)?;
+        fs::write(
+            restored.join(".mfb_restore_jpeg_manifest.tsv"),
+            format!(
+                "source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted\n\
+                 612e4a584c\t612e6a7067\tsource-hash\t{digest}\ttrue\n"
+            ),
+        )?;
+
+        let mut report = String::new();
+        let stats = run_fast_img_restore_check(&selected, &restored, &mut report, "jxl", true)?;
+        assert!(!stats.has_warnings, "{report}");
+        assert_eq!(stats.source_files, 1);
+        assert_eq!(stats.verified_deleted_sources, 1);
+        assert_eq!(stats.optimized_files, 1);
+        assert_eq!(integrity_count_status(&stats), "MATCH");
+
+        fs::write(&output, b"\xff\xd8\xff\xe0tampered")?;
+        report.clear();
+        let stats = run_fast_img_restore_check(&selected, &restored, &mut report, "jxl", true)?;
+        assert!(stats.has_warnings, "{report}");
+        assert_eq!(stats.verified_deleted_sources, 0);
+        assert_eq!(stats.optimized_files, 0);
+        assert_eq!(stats.matched, 0);
+        assert!(integrity_count_status(&stats).starts_with("MISMATCH"));
+        assert!(report.contains("restored JPEG failed its current BLAKE3 proof"));
+        Ok(())
     }
 
     #[test]
@@ -3216,7 +5812,8 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert!(!source.exists());
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert!(stats.has_warnings);
         assert_eq!(stats.restore_manifest_errors, 2);
@@ -3238,7 +5835,8 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         fs::write(restored.join("camera.jpeg"), b"\xff\xd8\xff\xe0true-jpeg").unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
         assert!(stats.has_warnings);
         assert_eq!(stats.source_probe_errors, 1, "{report}");
         assert_eq!(stats.optimized_probe_errors, 1, "{report}");
@@ -3280,7 +5878,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 1);
         assert_eq!(stats.source_remaining_files, 1);
@@ -3309,12 +5907,15 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let pixels = source.join("pixels.ppm");
         let retained = source.join("pixels-only.JXL");
         fs::write(&pixels, b"P6\n1 1\n255\n\x28\x32\x3c").unwrap();
-        let encoded = std::process::Command::new(foundation::constants::TOOL_CJXL)
-            .arg(&pixels)
-            .arg(&retained)
-            .arg("--distance=0")
-            .output()
-            .unwrap();
+        let encoded = std::process::Command::new(
+            foundation::common_utils::resolve_tool_path(foundation::constants::TOOL_CJXL)
+                .expect("available cjxl must have a resolved executable path"),
+        )
+        .arg(&pixels)
+        .arg(&retained)
+        .arg("--distance=0")
+        .output()
+        .unwrap();
         fs::remove_file(&pixels).unwrap();
         assert!(
             encoded.status.success(),
@@ -3336,7 +5937,8 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 2);
         assert_eq!(stats.optimized_files, 1);
@@ -3344,6 +5946,19 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert_eq!(stats.integrity_failures, 0, "{report}");
         assert!(!stats.has_warnings);
         assert!(report.contains("Safely retained JXLs without exact JPEG reconstruction (1)"));
+        assert_eq!(stats.skipped_sources, 1);
+
+        fs::remove_file(restored_jpeg).unwrap();
+        fs::remove_file(restored.join(".mfb_restore_jpeg_manifest.tsv")).unwrap();
+        report.clear();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
+        assert_eq!(stats.optimized_files, 0);
+        assert_eq!(stats.matched, 0);
+        assert_eq!(stats.skipped_sources, 1);
+        assert!(!stats.has_warnings, "{report}");
+        assert_eq!(integrity_count_status(&stats), "NO JPEG OUTPUTS");
+        assert!(!report.contains("RESTORE INVARIANTS PASS"));
     }
 
     #[test]
@@ -3379,7 +5994,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 1);
         assert!(stats.integrity_failures >= 1);
@@ -3419,7 +6034,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert!(stats.integrity_failures >= 1);
         assert!(stats.has_warnings);
@@ -3453,7 +6068,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         .unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert!(stats.integrity_failures >= 1);
         assert!(stats.has_warnings);
@@ -3473,7 +6088,8 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         fs::write(restored.join("wrong.png"), b"\x89PNG\r\n\x1a\nnot-jpeg").unwrap();
 
         let mut report = String::new();
-        let stats = run_fast_img_restore_check(&source, &restored, &mut report, "jxl").unwrap();
+        let stats =
+            run_fast_img_restore_check(&source, &restored, &mut report, "jxl", false).unwrap();
 
         assert_eq!(stats.source_files, 2);
         assert_eq!(stats.optimized_files, 0);
@@ -3520,6 +6136,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     #[test]
     #[serial]
     fn test_fast_img_delivery_records_media_probe_errors() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3549,11 +6168,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             "skipped_sources": {},
             "failed_sources": {}
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         #[cfg(unix)]
@@ -3580,7 +6199,98 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
 
     #[test]
     #[serial]
-    fn test_fast_img_delivery_check_accepts_tier2_modern_lossy_assets() {
+    fn ordinary_journaled_original_delivery_rechecks_absence_of_xmp_after_photos() -> Result<()> {
+        use foundation::fast_img::{SourceUnlinkEvent, SourceUnlinkKind, Tier2CleanupObserver};
+        use foundation::fast_img_store::Tier2CleanupJournal;
+        use foundation::pipeline::verification::{
+            FastImgStageName, LibraryAssetRecord, WorkingCopyMarker, write_marker_atomic,
+        };
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("source_optimized");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let media = source.join("original.webp");
+        let xmp = source.join("original.xmp");
+        fs::write(&media, b"synthetic original")?;
+        fs::write(&xmp, b"<xmp/>")?;
+        let hash = calculate_blake3_hash(&media)?;
+        let xmp_hash = calculate_blake3_hash(&xmp)?;
+        let asset = LibraryAssetRecord {
+            rel_path: "original.webp".into(),
+            blake3: hash.clone(),
+            photos_uuid: Some("synthetic-original-uuid".into()),
+            library_blake3: Some(
+                blake3::hash(b"synthetic merged original")
+                    .to_hex()
+                    .to_string(),
+            ),
+            xmp_sidecar_blake3: Some(xmp_hash.clone()),
+            ..Default::default()
+        };
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 0);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.tier2_in_progress = true;
+        marker.tier2_cleanup_journal = true;
+        marker.tier2_imported_assets.push(asset.clone());
+        marker.photos_library_path = Some(root.join("Synthetic.photoslibrary"));
+        write_marker_atomic(&marker)?;
+        {
+            use SourceUnlinkEvent::{Intent, Ready, Removed};
+            use SourceUnlinkKind::{Media, Xmp};
+            let mut journal = Tier2CleanupJournal::open(&marker)?;
+            journal.observe(&asset, Intent, Xmp, &xmp, &xmp_hash)?;
+            journal.observe(&asset, Intent, Media, &media, &hash)?;
+            journal.observe(&asset, Ready, Media, &media, &hash)?;
+            fs::remove_file(&media)?;
+            journal.observe(&asset, Removed, Media, &media, &hash)?;
+            fs::remove_file(&xmp)?;
+            journal.observe(&asset, Removed, Xmp, &xmp, &xmp_hash)?;
+        }
+        assert_eq!(
+            foundation::fast_img_store::count_recorded_tier2_unlinks(&marker)?,
+            1
+        );
+        marker.tier2_in_progress = false;
+        write_marker_atomic(&marker)?;
+        let clean =
+            delivery_inventory_fixture(&source, &output, &mut String::new(), "images_only", "jxl")?;
+        assert!(!clean.has_warnings);
+        assert_eq!(clean.tier2_verified_deleted, 1);
+        assert_eq!(clean.tier2_verified_absent_without_unlink, 0);
+
+        let mut report = String::new();
+        let error = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut report,
+            "images_only",
+            "jxl",
+            |_| {
+                fs::write(&xmp, b"<xmp/>")?;
+                Ok(())
+            },
+        )
+        .err()
+        .expect("restored XMP must fail final delivery verification");
+        assert!(format!("{error:#}").contains("XMP changed or reappeared"));
+        assert!(!report.contains("FAST-IMG DELIVERY INVARIANTS PASS"));
+        assert_eq!(fs::read(&xmp)?, b"<xmp/>");
+        assert!(output.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_fast_img_delivery_check_distinguishes_legacy_absence_from_recorded_tier2_unlinks() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3591,6 +6301,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let marker_data = serde_json::json!({
             "working_copy": optimized.to_string_lossy().to_string(),
             "src_jpeg_count": 0,
+            "stage": "cleanup_complete",
             "skipped_sources": {},
             "failed_sources": {},
             "tier2_imported_assets": [
@@ -3603,24 +6314,75 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
                 }
             ]
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.tier2_recorded, 1);
-        assert_eq!(stats.tier2_verified_deleted, 1);
+        assert_eq!(stats.tier2_verified_deleted, 0);
+        assert_eq!(stats.tier2_verified_absent_without_unlink, 1);
         assert_eq!(stats.integrity_failures, 0);
         assert!(!stats.has_warnings);
-        assert!(report.contains("Recorded tier-2 lossy files: 1"));
-        assert!(report.contains("Verified tier-2 deleted:     1"));
+        assert!(report.contains("Recorded original-format Photos receipts: 1"));
+        assert!(report.contains("Tier-2 sources with verified absence and no recorded unlink: 1"));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing.webp", source.join("photo.webp")).unwrap();
+            let stats = delivery_inventory_fixture(
+                &source,
+                &optimized,
+                &mut String::new(),
+                "images_only",
+                "jxl",
+            )
+            .unwrap();
+            assert!(stats.has_warnings);
+            assert!(!stats.count_matches_with_handoff);
+            assert_eq!(
+                (
+                    stats.tier2_verified_deleted,
+                    stats.tier2_verified_absent_without_unlink
+                ),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_fast_img_delivery_check_refuses_pending_tier2_with_no_receipts() {
+        if isolated_marker_test() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("input");
+        let output = root.path().join("output");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&output).unwrap();
+        let _state = write_marker_fixture(
+            &output.join("fastmode_img_marker.json"),
+            &source,
+            &serde_json::json!({"stage": "cleanup_complete", "tier2_in_progress": true}),
+        );
+
+        let mut report = String::new();
+        let stats = delivery_inventory_fixture(&source, &output, &mut report, "images_only", "jxl")
+            .unwrap();
+        assert!(stats.has_warnings);
+        assert!(!stats.count_matches_with_handoff);
+        assert!(report.contains("Tier-2 original delivery or source cleanup remains pending"));
     }
 
     #[test]
     #[serial]
     fn test_fast_img_delivery_check_rejects_tier2_missing_proof() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3643,23 +6405,26 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
                 }
             ]
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.tier2_recorded, 1);
         assert_eq!(stats.tier2_verified_deleted, 0);
         assert!(stats.integrity_failures >= 1);
         assert!(stats.has_warnings);
-        assert!(report.contains("deleted without Photos/iCloud proof"));
+        assert!(report.contains("absent without a Photos UUID receipt"));
     }
 
     #[test]
     #[serial]
     fn test_fast_img_delivery_check_rejects_tier2_unexpected_remaining() {
+        if isolated_marker_test() {
+            return;
+        }
         let tempdir = tempfile::tempdir().unwrap();
         let source = tempdir.path().join("Album");
         let optimized = tempdir.path().join("Album_optimized");
@@ -3684,11 +6449,11 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
                 }
             ]
         });
-        fs::write(&marker_path, serde_json::to_string(&marker_data).unwrap()).unwrap();
+        let _state = write_marker_fixture(&marker_path, &source, &marker_data);
 
         let mut report = String::new();
         let stats =
-            run_fast_img_delivery_check(&source, &optimized, &mut report, "images_only", "jxl")
+            delivery_inventory_fixture(&source, &optimized, &mut report, "images_only", "jxl")
                 .unwrap();
 
         assert_eq!(stats.tier2_recorded, 1);

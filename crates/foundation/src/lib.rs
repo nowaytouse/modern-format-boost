@@ -1,4 +1,5 @@
-#![feature(core_intrinsics, portable_simd, specialization)]
+#![feature(core_intrinsics, portable_simd)]
+#![cfg_attr(windows, feature(windows_by_handle))]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 // Legacy media analyzers exceed pedantic `too_many_lines` (100); workspace keeps this allow
 // until refactors split loop_intent / image_detection. New code in img/vid must stay under 100 LOC.
@@ -377,11 +378,11 @@ pub use ffprobe::{
 };
 pub use metadata::{
     MetadataCopyCheck, MetadataDeliveryReport, MetadataLayerOutcome, MetadataOutputPolicy,
-    OutputMetadataAudit, apply_file_timestamps_for_delivery, apply_saved_timestamps_to_dst, copy,
-    preserve, preserve_directory, preserve_directory_with_log, preserve_for_delivery, preserve_pro,
-    restore_delivery_directory_metadata, restore_directory_timestamps,
-    restore_timestamps_from_source_to_output, save_directory_timestamps,
-    verify_exact_metadata_copy, verify_output_embedded_metadata,
+    OutputMetadataAudit, apply_delivery_directory_metadata, apply_file_timestamps_for_delivery,
+    apply_saved_timestamps_to_dst, copy, preserve, preserve_directory, preserve_directory_with_log,
+    preserve_for_delivery, preserve_pro, restore_delivery_directory_metadata,
+    restore_directory_timestamps, restore_timestamps_from_source_to_output,
+    save_directory_timestamps, verify_exact_metadata_copy, verify_output_embedded_metadata,
 };
 pub use progress::{
     Batch, CoarseProgressBar, DetailedCoarseProgressBar, Explore, ExploreLogger, FixedBottom,
@@ -550,7 +551,8 @@ pub use image::fast_img::{
     prune_empty_source_dirs_for_tier2_assets, safe_delete_modern_lossy_static_source,
 };
 pub use image::modern_lossy_static::{
-    ModernLossyStaticCandidate, ModernLossyStaticScan, scan_modern_lossy_static_candidates,
+    ModernLossyStaticCandidate, ModernLossyStaticScan, probe_fast_img_lossless_static,
+    scan_fast_img_static_candidates, scan_modern_lossy_static_candidates,
 };
 pub use image::png_validation::{PNG_LOSSLESS_JXL_EFFORT, is_true_png, png_heuristic_enabled};
 pub use live_photo::is_live as is_live_photo;
