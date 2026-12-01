@@ -216,21 +216,21 @@ validates the relevant standard/Fast IMG and VID profiles, including adaptive
 batch bounds, before persisting. Configuration query failures stay visible.
 Overrides are saved in native GUI preferences,
 passed as explicit launcher options, and only forwarded to the matching media
-pipeline. Reset This Tab removes that tab's overrides, not the other tab or
+pipeline. Reset Current Settings removes that tab's overrides, not the other tab or
 the runtime JSON. Invalid saved overrides and unreadable explicit files fail
 visibly instead of silently reverting to defaults. JSON schema validation
 remains owned by the shared Rust model. Tool executable paths remain available through JSON or
-direct `img --tool` overrides.
+the private worker’s tool overrides.
 
 The launcher accepts `--img-config`, `--img-fallback-policy`,
 `--img-jpeg-effort`, `--img-jpeg-effort-search`, `--img-jxl-effort`, `--img-jxl-distance`,
-`--img-jxl-effort-search`, `--img-quality-search`, `--img-quality-heuristic=true|false`,
+`--img-jxl-effort-search`, `--img-quality-search`,
 `--img-allow-database=true|false`, `--img-tool-policy`, `--img-error-mode`, `--vid-config`, `--vid-codec`, and
 `--vid-error-mode`, plus `--vid-force-ms-ssim-long=true|false`. Error modes are `log-and-continue` and `fail-fast`; overrides
 are forwarded as typed worker `--error-mode` flags, including PTY launches, without
 mutating the launcher's global environment. For standard runs the launcher resolves
 the relevant IMG/VID configuration files before routing, so parent continuation
-uses each pipeline's inherited or explicitly overridden policy. Encoding options are not sent to verification,
+uses each pipeline's inherited or explicitly overridden policy. Legacy requests for `img.quality_heuristic = true` resolve to `false` in Pemia. Encoding options are not sent to verification,
 restore or maintenance tools.
 The launcher also accepts the shared `--photos-*` options and
 `--preserve-folder-structure` for Fast IMG only. `img` and the launcher use the
@@ -561,8 +561,8 @@ remain subject to macOS behavior.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. |
-| `img.allow_database` | `false` | Permits the optional image-quality database stack. Quality inference must also be enabled. Does not suppress Photos custody verification or explicit database maintenance commands. |
-| `img.quality_heuristic` | `false` | Enables existing optional quality inference. A heuristic does not replace delivery proof. |
+| `img.allow_database` | `false` | Controls optional database access. Quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
+| `img.quality_heuristic` | `false` | Frozen. The resolver converts previously saved `true` values to `false`. Delivery uses measured candidates and verification. |
 | `img.jpeg_effort` | `11` | Upper E2–E11 bound for adaptive reversible JPEG comparison. |
 | `img.jxl_distance` | `null` | Optional maximum D for policy-eligible pixel exploration. |
 | `img.jxl_effort` | `null` | Optional E2–E10 ceiling for pixel effort exploration; default E10. |
