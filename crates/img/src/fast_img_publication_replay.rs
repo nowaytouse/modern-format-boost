@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use foundation::batch::AdmittedImageFile;
 use foundation::fast_img_store::{
-    FailedRetryContext, FailedRetrySourceRoute, PendingPublication, failed_retry_context,
-    pending_publications, verify_failed_retry_admission,
+    FailedRetryContext, FailedRetrySourceRoute, PendingPublication, pending_publications,
+    verify_failed_retry_admission,
 };
 use foundation::pipeline::verification::{
     validate_no_symlink_components, verify_regular_file_blake3,
@@ -22,13 +22,16 @@ use super::{
     clippy::redundant_pub_crate,
     reason = "This CLI entry point requires restricted visibility under unreachable_pub"
 )]
-pub(super) fn recover(context: &mut FastImgEncodeContext<'_>) -> Result<()> {
+pub(super) fn recover(
+    context: &mut FastImgEncodeContext<'_>,
+    admissions: Option<&foundation::fast_img_store::FastImgAdmissionPlan>,
+    failed_retry: Option<&FailedRetryContext>,
+) -> Result<()> {
     let pending = pending_publications(context.marker)?;
     if pending.is_empty() {
         return Ok(());
     }
     let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
-    let failed_retry = failed_retry_context(context.working_copy)?;
     let mut summary = FastImgEncodeResultSummary {
         encoded: context
             .marker
@@ -40,12 +43,14 @@ pub(super) fn recover(context: &mut FastImgEncodeContext<'_>) -> Result<()> {
     };
     for record in &pending {
         foundation::batch_control::checkpoint()?;
-        recover_one(context, record, failed_retry.as_ref(), &mut summary).with_context(|| {
-            format!(
-                "recover interrupted Fast IMG publication for {}",
-                record.source_rel
-            )
-        })?;
+        recover_one(context, record, failed_retry, &mut summary, admissions).with_context(
+            || {
+                format!(
+                    "recover interrupted Fast IMG publication for {}",
+                    record.source_rel
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -55,6 +60,7 @@ fn recover_one(
     record: &PendingPublication,
     failed_retry: Option<&FailedRetryContext>,
     summary: &mut FastImgEncodeResultSummary,
+    admissions: Option<&foundation::fast_img_store::FastImgAdmissionPlan>,
 ) -> Result<()> {
     let rel = &record.source_rel;
     ensure!(
@@ -99,7 +105,16 @@ fn recover_one(
         }
         _ => false,
     };
-    let (proof, attempt) = match fast_img_publication::publish(marker, record) {
+    let expected_aae = foundation::fast_img_store::admitted_primary_aae(
+        rel,
+        admissions,
+        failed_retry.map(FailedRetryContext::admissions),
+    )?;
+    let (proof, attempt) = match fast_img_publication::publish(
+        marker,
+        record,
+        expected_aae.as_ref(),
+    ) {
         Ok(result) => result,
         Err(error)
             if !settled

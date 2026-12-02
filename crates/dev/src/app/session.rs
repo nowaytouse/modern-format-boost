@@ -918,7 +918,8 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
         "ignored": count(2, stats.ignored),
         "failed": count(3, stats.failed),
         "unprocessed": stats.unprocessed.filter(|_| active && inventory_valid),
-        "exit_code": active.then_some(stats.exit_code),
+        // A signal has no OS exit code. Its identity belongs to the process receipt.
+        "exit_code": (active && stats.exit_code >= 0).then_some(stats.exit_code),
     })
 }
 

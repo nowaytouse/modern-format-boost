@@ -137,6 +137,43 @@ impl FastImgSourceAdmission {
 /// Admissions are keyed by exact, normalized relative path.
 pub type FastImgAdmissionPlan = BTreeMap<String, FastImgSourceAdmission>;
 
+/// AAE custody recorded for a primary output, including a failed-only child.
+///
+/// # Errors
+/// Refuses a source missing from a supplied plan or contradictory observations.
+pub fn admitted_primary_aae(
+    source: &str,
+    full: Option<&FastImgAdmissionPlan>,
+    retry: Option<&BTreeMap<String, super::FailedRetryAdmission>>,
+) -> Result<Option<FastImgAdmissionSidecar>> {
+    let full = full
+        .map(|plan| plan.get(source).context("Source outside primary admission"))
+        .transpose()?
+        .and_then(|entry| entry.aae.as_ref());
+    let retry = retry
+        .map(|plan| {
+            plan.get(source)
+                .context("Source outside failed-only admission")
+        })
+        .transpose()?
+        .map(|entry| match &entry.aae {
+            super::FailedRetrySidecar::Absent => FastImgAdmissionSidecar::Absent,
+            super::FailedRetrySidecar::Present {
+                relative_path,
+                blake3,
+                ..
+            } => FastImgAdmissionSidecar::Present {
+                relative_path: relative_path.clone(),
+                blake3: blake3.clone(),
+            },
+        });
+    ensure!(
+        full.zip(retry.as_ref()).is_none_or(|(a, b)| a == b),
+        "Conflicting primary AAE admissions"
+    );
+    Ok(retry.or_else(|| full.cloned()))
+}
+
 fn validate_plan(marker: &WorkingCopyMarker, plan: &FastImgAdmissionPlan) -> Result<String> {
     let mut primary_count = 0;
     let mut xmp_count = 0;
@@ -539,7 +576,8 @@ mod tests {
         let saved_digest = marker.admission_plan_blake3.clone();
         let conn = open_store_connection()?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -601,7 +639,8 @@ mod tests {
         let digest = marker.admission_plan_blake3.clone();
         let conn = open_store_connection()?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;

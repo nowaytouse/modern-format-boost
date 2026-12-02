@@ -93,6 +93,35 @@ pub(crate) fn check_open_file_identity(
     Ok(())
 }
 
+/// Remove an observed empty directory through its parent handle.
+///
+/// # Errors
+/// Returns an error for a changed identity, non-empty directory, or I/O failure.
+#[cfg(unix)]
+pub fn remove_observed_empty_directory(
+    path: &Path,
+    expected: &fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("directory has no name"))?;
+    let parent = open_directory_nofollow(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("directory has no parent"))?,
+    )?;
+    let directory = open_entry_nofollow(&parent, name, true)?;
+    check_open_file_identity(expected, &directory.metadata()?)?;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: parent is an open directory; name is a single NUL-terminated component.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Remove a recorded Fast IMG output after rechecking its complete BLAKE3.
 ///
 /// # Errors

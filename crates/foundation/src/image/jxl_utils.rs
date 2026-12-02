@@ -143,19 +143,54 @@ fn run_exact_jpeg_reconstruction_with_mode(
     if mode == DjxlReconstructionMode::ExplicitFlag {
         command.arg("--reconstruct_jpeg");
     }
+    let hard = crate::process_runner::image_process_hard_timeout();
+    let idle = Duration::from_secs(120);
+    let observed = if timings.capture {
+        let path = Path::new(command.get_program());
+        if !path.is_absolute() {
+            return Err("final JPEG decoder was not resolved to an absolute path".into());
+        }
+        let identity = crate::common_utils::tool_identity(path).map_err(|e| e.to_string())?;
+        let digest = crate::common_utils::calculate_blake3_hash(path).map_err(|e| e.to_string())?;
+        Some((identity, digest))
+    } else {
+        None
+    };
     let started = Instant::now();
     let process = crate::process_runner::ManagedProcess::spawn_captured(&mut command);
     timings.spawn += started.elapsed();
     let started = Instant::now();
-    let output = process.and_then(|process| {
-        process.wait_liveness_timeout_for_short_task(
-            Duration::from_secs(120),
-            crate::process_runner::image_process_hard_timeout(),
-            context,
-        )
-    });
+    let output = process
+        .and_then(|process| process.wait_liveness_timeout_for_short_task(idle, hard, context));
     timings.wait += started.elapsed();
     let output = output.map_err(|error| format!("{context} failed: {error}"))?;
+    if let Some((identity, digest)) = observed {
+        let path = Path::new(command.get_program());
+        if crate::common_utils::tool_identity(path).map_err(|e| e.to_string())? != identity {
+            return Err("final JPEG decoder changed during execution".into());
+        }
+        if output.status.success() {
+            let utf8 = |arg: &std::ffi::OsStr| {
+                arg.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "decoder invocation is not UTF-8".to_owned())
+            };
+            timings.invocation = Some(crate::fast_img_store::JpegDecoderInvocation {
+                executable: utf8(command.get_program())?,
+                executable_blake3: digest,
+                argv: command
+                    .get_args()
+                    .map(utf8)
+                    .collect::<Result<Vec<_>, _>>()?,
+                idle_timeout_seconds: idle.as_secs(),
+                hard_timeout_seconds: hard.as_secs(),
+                exit_code: output
+                    .status
+                    .code()
+                    .ok_or("decoder returned no exit code")?,
+            });
+        }
+    }
     Ok(std::process::Output {
         status: output.status,
         stdout: output.stdout.into_bytes(),
@@ -167,6 +202,8 @@ fn run_exact_jpeg_reconstruction_with_mode(
 pub(crate) struct JpegReconstructionTimings {
     pub spawn: Duration,
     pub wait: Duration,
+    pub capture: bool,
+    pub invocation: Option<crate::fast_img_store::JpegDecoderInvocation>,
 }
 
 fn run_strict_jpeg_reconstruction(
@@ -248,7 +285,10 @@ pub(crate) fn run_exact_jpeg_reconstruction_profiled(
     context: &str,
     timings: &mut JpegReconstructionTimings,
 ) -> Result<std::process::Output, String> {
-    let (result, mode) = run_strict_jpeg_reconstruction(input, output, context, timings)?;
+    timings.invocation = None;
+    let result = run_strict_jpeg_reconstruction(input, output, context, timings);
+    let invocation = timings.invocation.take();
+    let (result, mode) = result?;
     if !djxl_completed_exact_jpeg_reconstruction(&result) {
         let diagnostic = djxl_diagnostic(&result);
         let reason = if djxl_used_pixel_to_jpeg_fallback(&diagnostic) {
@@ -277,6 +317,7 @@ pub(crate) fn run_exact_jpeg_reconstruction_profiled(
             return Err(format!("{context}: reconstructed JPEG is empty"));
         }
     }
+    timings.invocation = invocation;
     Ok(result)
 }
 
@@ -449,26 +490,6 @@ pub fn extract_icc_profile(src: &Path) -> Option<tempfile::NamedTempFile> {
         return None;
     }
 
-    let temp_icc = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "jxl_icc_extract",
-        None,
-        Some(".icc"),
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::media_conversion_gate::delivery_jxl_path_audit(
-                "delivery_jxl",
-                src,
-                format!(
-                    "JXL METADATA AUDIT: Failed to create temporary file for ICC extraction from \
-                     '{}' | System Error: {}",
-                    src.display(),
-                    e
-                ),
-            );
-            return None;
-        }
-    };
     let mut command = crate::image_builders::ExiftoolBuilder::new()
         .input(src)
         .extract_icc_profile()
@@ -515,13 +536,35 @@ pub fn extract_icc_profile(src: &Path) -> Option<tempfile::NamedTempFile> {
     }
 
     if output.stdout.is_empty() {
-        crate::media_conversion_gate::delivery_jxl_path_audit(
-            "delivery_jxl",
-            src,
-            "ExifTool returned no ICC payload; no profile was extracted",
-        );
+        if !output.stderr.iter().all(u8::is_ascii_whitespace) {
+            crate::media_conversion_gate::delivery_jxl_path_audit(
+                "delivery_jxl",
+                src,
+                "ICC extraction returned no profile and reported a diagnostic",
+            );
+        }
         return None;
     }
+    let temp_icc = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+        "jxl_icc_extract",
+        None,
+        Some(".icc"),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::media_conversion_gate::delivery_jxl_path_audit(
+                "delivery_jxl",
+                src,
+                format!(
+                    "JXL METADATA AUDIT: Failed to create temporary file for ICC extraction from \
+                     '{}' | System Error: {}",
+                    src.display(),
+                    e
+                ),
+            );
+            return None;
+        }
+    };
     if let Err(e) = std::fs::write(temp_icc.path(), &output.stdout) {
         crate::media_conversion_gate::delivery_jxl_path_audit(
             "delivery_jxl",
@@ -1695,6 +1738,50 @@ mod tests {
                 "accepted non-completion diagnostic: {diagnostic}"
             );
         }
+    }
+
+    #[test]
+    fn final_decode_records_real_invocation_and_clears_it_on_failure() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("synthetic.jxl");
+        let output = temp.path().join("reconstruction.jpg");
+        std::fs::write(
+            &input,
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture"),
+        )?;
+        let mut timings = JpegReconstructionTimings {
+            capture: true,
+            ..Default::default()
+        };
+        run_exact_jpeg_reconstruction_profiled(&input, &output, "test final decode", &mut timings)
+            .map_err(anyhow::Error::msg)?;
+        let decoder = timings
+            .invocation
+            .as_ref()
+            .context("missing decoder invocation")?;
+        assert_eq!(decoder.argv[0], crate::safe_path_arg(&input));
+        assert_eq!(decoder.argv[1], crate::safe_path_arg(&output));
+        assert!(decoder.argv.len() == 2 || decoder.argv[2..] == ["--reconstruct_jpeg"]);
+        assert_eq!(
+            decoder.executable_blake3,
+            crate::common_utils::calculate_blake3_hash(Path::new(&decoder.executable))?
+        );
+        assert_eq!(
+            std::fs::read(&output)?,
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jpg.fixture").as_slice()
+        );
+        std::fs::write(&input, b"invalid JXL")?;
+        assert!(
+            run_exact_jpeg_reconstruction_profiled(
+                &input,
+                &output,
+                "test failed final decode",
+                &mut timings
+            )
+            .is_err()
+        );
+        assert!(timings.invocation.is_none());
+        Ok(())
     }
 
     #[test]

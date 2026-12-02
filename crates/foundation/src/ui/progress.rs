@@ -110,6 +110,7 @@ pub(crate) enum GateActivityKind {
     PhotosCustody,
     PhotosSidecars,
     PhotosRelationships,
+    SourceCleanup,
 }
 
 pub(crate) struct GateActivity {
@@ -164,6 +165,59 @@ impl GateActivity {
                 "failed to write gate activity event");
         }
     }
+}
+
+/// Report only fresh output proofs bound to their admitted source. A passed
+/// check concerns these proofs alone; subsequent cleanup has its own receipts.
+pub fn with_source_cleanup_proof_progress<T>(
+    total: usize,
+    verify: impl FnOnce(&(dyn Fn() + Sync)) -> T,
+) -> T {
+    let activity = GateActivity::new(GateActivityKind::SourceCleanup);
+    if total == 0 || activity.stage_id.is_none() {
+        return verify(&|| {});
+    }
+    emit_log_phase(LogPhase::Verification);
+    track_output_proofs(total, verify, |processed, state| {
+        activity.emit(
+            "output_proof",
+            usize::from(state != GateActivityState::Running),
+            1,
+            state,
+            Some(GateFileProgress { processed, total }),
+        );
+    })
+}
+
+fn track_output_proofs<T>(
+    total: usize,
+    verify: impl FnOnce(&(dyn Fn() + Sync)) -> T,
+    emit: impl Fn(usize, GateActivityState) + Sync,
+) -> T {
+    use GateActivityState::{Failed, Passed, Running};
+
+    emit(0, Running);
+    let state = Mutex::new((0_usize, Instant::now()));
+    let result = verify(&|| {
+        let mut locked = crate::media_conversion_gate::mutex_guard_or_recover(
+            "source_cleanup_proof_progress",
+            state.lock(),
+        );
+        let (matched, last_emit) = &mut *locked;
+        *matched += 1;
+        if last_emit.elapsed() >= Duration::from_millis(250) {
+            emit(*matched, Running);
+            *last_emit = Instant::now();
+        }
+        drop(locked);
+    });
+    let matched = crate::media_conversion_gate::mutex_guard_or_recover(
+        "source_cleanup_proof_finish",
+        state.lock(),
+    )
+    .0;
+    emit(matched, if matched == total { Passed } else { Failed });
+    result
 }
 
 /// Run the existing final sidecar check with session-scoped activity.
@@ -2348,6 +2402,36 @@ impl Default for GlobalProgressManager {
 mod tests {
     use super::*;
     use console::measure_text_width;
+
+    #[test]
+    fn cleanup_proof_progress_counts_only_the_files_that_matched() {
+        use GateActivityState::{Failed, Passed, Running};
+
+        for (valid, expected) in [([true, false], (1, Failed)), ([true, true], (2, Passed))] {
+            let events = Mutex::new(Vec::new());
+            let actual = track_output_proofs(
+                2,
+                |matched| {
+                    std::thread::scope(|scope| {
+                        for succeeded in valid {
+                            scope.spawn(move || {
+                                if succeeded {
+                                    matched();
+                                }
+                            });
+                        }
+                    });
+                    valid
+                },
+                |count, state| events.lock().unwrap().push((count, state)),
+            );
+            assert_eq!(actual, valid);
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.first(), Some(&(0, Running)));
+            assert_eq!(events.last(), Some(&expected));
+            assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        }
+    }
 
     #[test]
     fn photos_operation_progress_counts_unique_checkpointed_pending_assets() -> anyhow::Result<()> {

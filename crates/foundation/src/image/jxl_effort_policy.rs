@@ -207,9 +207,15 @@ pub fn run_jpeg_full_effort_search_for_worker<T>(
     verify_reconstruction: impl FnMut(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<(T, u8)> {
     let mut run = run;
+    let original_output = match std::fs::symlink_metadata(output) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     run_jpeg_full_effort_search_for_worker_observed(
         input,
         output,
+        original_output.as_ref(),
         attempt,
         |effort, path, _| run(effort, path),
         successful,
@@ -231,6 +237,7 @@ pub struct JpegFullEffortDigests {
 pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
     input: &std::path::Path,
     output: &std::path::Path,
+    reserved_output: Option<&std::fs::Metadata>,
     attempt: Option<&crate::fast_img_store::JpegExecutionAttempt>,
     mut run: impl FnMut(u8, &std::path::Path, &str) -> anyhow::Result<T>,
     successful: impl Fn(&T) -> bool,
@@ -248,35 +255,25 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
         );
     }
     let identity = crate::common_utils::calculate_blake3_hash(input)?;
-    let scratch = tempfile::Builder::new()
-        .prefix("mfb-jpeg-full-effort-")
-        .tempdir_in(output.parent().context("JPEG full effort output parent")?)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(
-        scratch.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
+    let mut scratch =
+        scratch::ActiveSearch::new(input, output, reserved_output, &identity, attempt)?;
+    // The generated scratch basename identifies concurrent searches without logging source identity.
+    let _span = tracing::debug_span!(target: "mfb.algorithm", "jpeg_full_effort_search",
+        search_id = %scratch.path().file_name().unwrap_or_default().to_string_lossy()
+    )
+    .entered();
     let result = (|| {
-        if let Some(attempt) = attempt {
-            scratch::reserve(
-                scratch.path(),
-                &identity,
-                attempt.run_id.as_deref(),
-                &attempt.invocation_id,
-            )
-            .context("record JPEG effort scratch owner before encoding")?;
-        }
         crate::log_detail!(&format!(
             "JPEG full effort execution order: {JPEG_FULL_EFFORT_ORDER:?}; every effort remains required; ties prefer lower effort"
         ));
-        let mut best = None;
+        let mut best: Option<(T, u8, u64, std::path::PathBuf, String)> = None;
         for effort in JPEG_FULL_EFFORT_ORDER {
             // Pausing here would retain the file guard needed by the outer pause acknowledgment.
             anyhow::ensure!(
                 !crate::batch_control::is_cancelled()?,
                 "JPEG full effort search cancelled; no candidate selected"
             );
-            let candidate = scratch.path().join(format!("e{effort}.jxl"));
+            let candidate = scratch.prepare(effort)?;
             let started = std::time::Instant::now();
             let observation = run(effort, &candidate, &identity)
                 .with_context(|| format!("JPEG full effort search incomplete at e{effort}"))?;
@@ -284,6 +281,8 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 successful(&observation),
                 "JPEG full effort search incomplete: e{effort} encoding failed"
             );
+            // A failed callback cannot identify the writer of a partial or newly arrived file.
+            scratch.observe(&candidate)?;
             let metadata = std::fs::symlink_metadata(&candidate)
                 .with_context(|| format!("JPEG full effort search incomplete: e{effort} output"))?;
             anyhow::ensure!(
@@ -320,15 +319,18 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                     "JPEG full effort search incomplete: input changed during e{effort} verification"
                 );
                 if let Some((_, _, _, previous, _)) = best.take() {
-                    std::fs::remove_file(previous)
+                    scratch
+                        .remove(&previous)
                         .context("remove superseded JPEG effort candidate")?;
                 }
                 best = Some((observation, effort, size, candidate, candidate_hash));
             } else {
-                std::fs::remove_file(candidate).context("remove larger JPEG effort candidate")?;
+                scratch
+                    .remove(&candidate)
+                    .context("remove larger JPEG effort candidate")?;
             }
             crate::log_detail!(&format!(
-                "JPEG full effort candidate e{effort}: file={size}B, reconstruction_verified={contender}, elapsed_ms={}",
+                "JPEG full effort candidate e{effort}: file={size}B, reconstruction_verified={contender}, candidate_total_ms={}",
                 started.elapsed().as_millis()
             ));
         }
@@ -349,7 +351,9 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 && crate::common_utils::calculate_blake3_hash(&candidate)? == verified_hash,
             "JPEG full effort search incomplete: verified winner changed before selection"
         );
-        std::fs::rename(candidate, output).context("publish complete JPEG effort search winner")?;
+        scratch
+            .publish(&candidate)
+            .context("publish complete JPEG effort search winner")?;
         crate::log_detail!(&format!(
             "JPEG full effort selected e{effort}: file={size}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true; final delivery verification remains required"
         ));
@@ -693,10 +697,12 @@ mod tests {
                 "{cause} must not publish a partial minimum"
             );
             assert_eq!(std::fs::read(&output)?, b"previous staging");
+            let retained = cfg!(any(target_os = "macos", target_os = "linux"))
+                && matches!(cause, "failed" | "directory" | "candidate" | "winner");
             assert_eq!(
                 std::fs::read_dir(root.path())?.count(),
-                2,
-                "{cause}: owned scratch leaked"
+                2 + usize::from(retained),
+                "{cause}: keep changed or unknown entries, clean up proven candidates"
             );
         }
         let root = tempfile::tempdir()?;

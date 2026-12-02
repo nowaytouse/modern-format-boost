@@ -330,9 +330,18 @@ impl PlannedSourceArgs {
     /// # Errors
     /// Rejects claims on unsupported commands or inputs that no longer match.
     pub fn verify_for_input(&self, input: Option<&Path>) -> Result<()> {
+        self.verified_hash_for_input(input).map(|_| ())
+    }
+
+    /// Return the admitted content identity for later file-level observations.
+    ///
+    /// # Errors
+    /// Rejects unsupported, stale or unreadable source and sidecar claims.
+    pub fn verified_hash_for_input(&self, input: Option<&Path>) -> Result<Option<String>> {
         if let Some(encoded) = &self.planned_source {
             let input = input.context("planned source requires a standard single-file run")?;
-            PlannedSource::verify(encoded, input)?;
+            let source = PlannedSource::parse(encoded)?;
+            source.verify_observation(input)?;
             if let Some(encoded) = &self.planned_xmp {
                 let claim = PlannedXmp::parse(encoded)?;
                 if let (Some(path), PlannedXmp::Present(expected)) =
@@ -346,8 +355,9 @@ impl PlannedSourceArgs {
                     })?;
                 }
             }
+            return Ok(Some(source.content_blake3));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -420,7 +430,10 @@ mod tests {
             planned_source: Some(PlannedSource::encode(&observed)?),
             planned_xmp: Some(encode_single_source_xmp(&input)?),
         };
-        args.verify_for_input(Some(&input))?;
+        assert_eq!(
+            args.verified_hash_for_input(Some(&input))?,
+            Some(observed.content_blake3())
+        );
         std::fs::write(&sidecar, b"<xmp>first</xmp>")?;
         assert!(args.verify_for_input(Some(&input)).is_err());
 

@@ -41,6 +41,12 @@ private struct PreflightPlan: Decodable {
     let relationships: [PreflightRelationship]
     let storage: PreflightStorage
     let storage_scope: String?
+    let disk_admission: PreflightDiskAdmission?
+}
+
+private struct PreflightDiskAdmission: Decodable {
+    let status: String
+    let minimum_free_bytes: UInt64?
 }
 
 struct PreflightStorage: Decodable {
@@ -71,7 +77,13 @@ private struct PreflightWorker: Decodable {
     let executable_check: String
 }
 
+private struct PreflightHostMemory: Decodable {
+    let available_bytes: UInt64
+    let total_bytes: UInt64
+}
+
 private struct PreflightSnapshot: Decodable {
+    let host_memory: PreflightHostMemory?
     let schema_version: Int
     let scope: String
     let read_only: Bool
@@ -119,12 +131,19 @@ private struct PreflightSnapshot: Decodable {
             try require(false, "report shape")
             throw NSError(domain: "MFBPreflight", code: 1)
         }
-        try require((3...6).contains(schema), "unsupported preflight schema")
+        try require((3...8).contains(schema), "unsupported preflight schema")
         var reportKeys = ["schema_version", "scope", "read_only", "execution_started", "plans", "workers"]
         if schema >= 6 {
-            reportKeys += ["launcher_minimum_free_bytes", "scratch_storage"]
+            reportKeys.append("scratch_storage")
+            if schema < 8 { reportKeys.append("launcher_minimum_free_bytes") }
             if let scratch = object["scratch_storage"] as? [String: Any] {
                 try keys(scratch, ["status", "directory", "available_bytes", "diagnostic"])
+            }
+        }
+        if schema >= 7 {
+            reportKeys.append("host_memory")
+            if let memory = object["host_memory"] as? [String: Any] {
+                try keys(memory, ["available_bytes", "total_bytes"])
             }
         }
         try keys(object, reportKeys)
@@ -134,6 +153,16 @@ private struct PreflightSnapshot: Decodable {
                 "selected_images", "selected_videos", "filtered_media", "sidecars", "other_files",
                 "selected_media_bytes", "entries", "relationships", "storage"]
             if schema >= 6 { planKeys.append("storage_scope") }
+            if schema >= 8 {
+                planKeys.append("disk_admission")
+                guard let admission = plan["disk_admission"] as? [String: Any],
+                    let status = admission["status"] as? String else {
+                    try require(false, "volume admission shape")
+                    continue
+                }
+                try require(["required", "unknown", "not_required"].contains(status), "volume admission status")
+                try keys(admission, status == "required" ? ["status", "minimum_free_bytes"] : ["status"])
+            }
             try keys(plan, planKeys)
             guard let storage = plan["storage"] as? [String: Any] else {
                 try require(false, "storage observation shape")
@@ -168,12 +197,34 @@ private struct PreflightSnapshot: Decodable {
         if let output = plan.output_requested {
             try require(output.hasPrefix("/") && !output.contains("\0"), "output path")
         }
+        if let memory = snapshot.host_memory {
+            try require(memory.total_bytes > 0 && memory.available_bytes <= memory.total_bytes
+                && (plan.selected_images > 0 || plan.selected_videos > 0), "host memory observation")
+        }
         try require(plan.storage.valid, "invalid storage evidence")
         if schema >= 6 {
             try require(!(plan.in_place_requested && plan.output_requested != nil), "conflicting output mode")
             let expectedScope = plan.output_requested == nil ? "input" : "output"
             try require(plan.storage_scope == expectedScope, "storage scope")
-            if plan.selected_images > 0 || plan.selected_videos > 0 {
+            let selected = plan.selected_images > 0 || plan.selected_videos > 0
+            if schema >= 8 {
+                try require(selected ? snapshot.scratch_storage?.valid == true : snapshot.scratch_storage == nil,
+                    "scratch evidence")
+                let admission = plan.disk_admission
+                switch admission?.status {
+                case "required":
+                    let (minimum, overflow) = plan.selected_media_bytes.addingReportingOverflow(2_147_483_648)
+                    try require(!overflow && admission?.minimum_free_bytes == minimum && plan.storage.status == "observed"
+                        && (selected || expectedScope == "output"), "volume admission minimum")
+                case "not_required":
+                    try require(!selected, "missing volume admission")
+                case "unknown":
+                    // An inaccessible conditional copy target can leave the gate unknown even if its parent is readable.
+                    try require(!selected || plan.storage.status == "unknown", "unexplained unknown volume admission")
+                default:
+                    try require(false, "volume admission")
+                }
+            } else if selected {
                 let (minimum, overflow) = plan.selected_media_bytes.addingReportingOverflow(2_147_483_648)
                 try require(!overflow && snapshot.launcher_minimum_free_bytes == minimum
                     && snapshot.scratch_storage?.valid == true, "resource admission evidence")
@@ -370,7 +421,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         storage.font = .systemFont(ofSize: 12)
         storage.isSelectable = true
         storage.lineBreakMode = .byTruncatingMiddle
-        storage.maximumNumberOfLines = 2
+        storage.maximumNumberOfLines = 3
         storage.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         search.placeholderString = text("Path, route, action or reason", "搜索路径、类型、动作或原因", "パス・種類・処理・理由を検索")
         search.setAccessibilityLabel(search.placeholderString)
@@ -484,7 +535,9 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         workers.setAccessibilityLabel(workers.stringValue)
         workers.isHidden = snapshot.workers.isEmpty
         displayStorage(plan.storage, scope: plan.storage_scope,
-            minimum: snapshot.launcher_minimum_free_bytes, scratch: snapshot.scratch_storage)
+            minimum: plan.disk_admission?.minimum_free_bytes ?? snapshot.launcher_minimum_free_bytes,
+            gateStatus: plan.disk_admission?.status, scratch: snapshot.scratch_storage,
+            memory: snapshot.host_memory, showMemory: snapshot.schema_version >= 7 && (plan.selected_images > 0 || plan.selected_videos > 0))
         search.isEnabled = true
         applyFilter()
         showWindow(nil)
@@ -492,7 +545,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     private func displayStorage(_ observation: PreflightStorage, scope: String?, minimum: UInt64?,
-                                scratch: PreflightStorage?) {
+                                gateStatus: String?, scratch: PreflightStorage?, memory: PreflightHostMemory?, showMemory: Bool) {
         func capacity(_ observation: PreflightStorage) -> String {
             guard let available = observation.available_bytes else {
                 return text("unknown", "未知", "不明")
@@ -531,10 +584,22 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             lines[0] += " · " + outcome + " (" + readableBytes(minimum) + ")"
             details.append(text("Launcher minimum", "启动最低要求", "起動時の最低空き容量") + " · " + String(minimum) + " bytes")
         }
+        if gateStatus == "unknown" {
+            lines.append(text("Destination volume minimum is unknown", "目标卷的启动门槛未知", "出力先ボリュームの起動条件は不明です"))
+        }
+        if gateStatus == "not_required" {
+            lines.append(text("No destination write planned", "此输入无需写入目标卷", "この入力は出力先への書き込み予定なし"))
+        }
         if let scratch {
             lines.append(text("MFB scratch filesystem available", "MFB 临时目录所在文件系统可用", "MFB作業領域の空き容量")
                 + " · " + capacity(scratch))
             details.append(detail(scratch))
+        }
+        if showMemory {
+            let available = memory.map { readableBytes($0.available_bytes) + " / " + readableBytes($0.total_bytes) }
+                ?? text("unknown", "未知", "不明")
+            lines.append(text("System memory available / total", "系统内存可用量／总量", "システムメモリの空き／合計") + " · " + available)
+            details.append(text("Encoder peak memory is unknown.", "编码器峰值内存需求未知。", "エンコーダのピークメモリ使用量は不明です。"))
         }
         storage.stringValue = lines.joined(separator: "\n")
         storage.toolTip = (details + [limits]).joined(separator: "\n")
@@ -878,6 +943,32 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         resources["launcher_minimum_free_bytes"] = UInt64(2_147_483_656)
         resources["scratch_storage"] = observed
         check("bound capacity and exact launcher threshold", resources, accepted: true)
+        var memoryReport = resources
+        memoryReport["schema_version"] = 7
+        memoryReport["host_memory"] = ["available_bytes": 0, "total_bytes": 4096]
+        check("known zero available memory", memoryReport, accepted: true)
+        var volumeReport = memoryReport
+        volumeReport["schema_version"] = 8
+        volumeReport.removeValue(forKey: "launcher_minimum_free_bytes")
+        var volumePlan = resourcePlan
+        volumePlan["disk_admission"] = ["status": "required", "minimum_free_bytes": UInt64(2_147_483_656)] as [String: Any]
+        volumeReport["plans"] = [volumePlan]
+        check("volume-scoped minimum", volumeReport, accepted: true)
+        volumePlan["disk_admission"] = ["status": "required", "minimum_free_bytes": UInt64(2_147_483_655)] as [String: Any]
+        volumeReport["plans"] = [volumePlan]
+        check("understated volume minimum", volumeReport)
+        volumePlan["disk_admission"] = ["status": "not_required"]
+        volumeReport["plans"] = [volumePlan]
+        check("selected media require volume admission", volumeReport)
+        volumePlan["disk_admission"] = ["status": "unknown"]
+        volumePlan["storage"] = ["status": "unknown", "directory": NSNull(), "available_bytes": NSNull(),
+            "diagnostic": "synthetic unbound volume"] as [String: Any]
+        volumeReport["plans"] = [volumePlan]
+        check("unknown volume identity", volumeReport, accepted: true)
+        memoryReport["host_memory"] = NSNull()
+        check("unavailable memory probe", memoryReport, accepted: true)
+        memoryReport["host_memory"] = ["available_bytes": 4097, "total_bytes": 4096]
+        check("inconsistent host memory", memoryReport)
         var invalidResources = resources
         invalidResources["launcher_minimum_free_bytes"] = UInt64(2_147_483_655)
         check("understated launch threshold", invalidResources)

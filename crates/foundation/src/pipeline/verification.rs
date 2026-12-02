@@ -913,24 +913,38 @@ impl Gate3Deep {
             .iter()
             .filter(|asset| asset.sync_status == "uploaded")
             .count();
-        on_check("quarantine", None);
-        let quarantine_failures = library
-            .imported_assets
-            .iter()
-            .filter(|asset| asset.quarantined)
-            .map(|asset| ctx.working_copy.join(&asset.rel_path))
-            .collect::<Vec<_>>();
-        on_check("chain", None);
         let total = logged_outputs.len();
-        let report_attempts = count_x3
+        let count_chains = count_x3
             && total == ctx.expected_count
             && total > 0
             && ctx.blake3_log.values().all(|entry| entry.out_rel.is_some());
-        let progress = |processed| crate::ui::progress::GateFileProgress { processed, total };
+        let count_receipts = count_chains && logged_outputs.keys().eq(library_index.keys());
         let mut last_report = std::time::Instant::now();
-        if report_attempts {
-            on_check("chain", Some(progress(0)));
+        let mut report = |check, count_files, processed| {
+            if processed == 0 {
+                on_check(check, None);
+            }
+            if count_files
+                && (processed == 0
+                    || processed == total
+                    || last_report.elapsed() >= std::time::Duration::from_millis(250))
+            {
+                on_check(
+                    check,
+                    Some(crate::ui::progress::GateFileProgress { processed, total }),
+                );
+                last_report = std::time::Instant::now();
+            }
+        };
+        report("quarantine", count_receipts, 0);
+        let mut quarantine_failures = Vec::new();
+        for (index, asset) in library.imported_assets.iter().enumerate() {
+            if asset.quarantined {
+                quarantine_failures.push(ctx.working_copy.join(&asset.rel_path));
+            }
+            report("quarantine", count_receipts, index + 1);
         }
+        report("chain", count_chains, 0);
         let mut chain_failures = Vec::new();
         for (index, (out_rel, entry)) in logged_outputs.iter().enumerate() {
             if !library_index.get(out_rel).is_some_and(|asset| {
@@ -939,14 +953,7 @@ impl Gate3Deep {
             }) {
                 chain_failures.push(ctx.working_copy.join(out_rel));
             }
-            let processed = index + 1;
-            if report_attempts
-                && (processed == total
-                    || last_report.elapsed() >= std::time::Duration::from_millis(250))
-            {
-                on_check("chain", Some(progress(processed)));
-                last_report = std::time::Instant::now();
-            }
+            report("chain", count_chains, index + 1);
         }
         chain_failures.extend(
             library_index
@@ -1019,14 +1026,14 @@ impl Gate2Final {
         emit("import_receipts", 0, GateActivityState::Running, None);
         let mut checks = Gate2Import.run(ctx).checks;
         let mut attempted = 1;
-        let mut chain_progress = None;
+        let mut progress_by_check = BTreeMap::new();
         checks.extend(
             Gate3Deep::run_inventory(
                 ctx,
                 || local_output_inventory(ctx, true),
                 |check, files| {
                     if let Some(files) = files {
-                        chain_progress = Some(files);
+                        progress_by_check.insert(check, files);
                         emit(
                             check,
                             attempted - 1,
@@ -1051,18 +1058,14 @@ impl Gate2Final {
                 blocker,
                 attempted,
                 GateActivityState::Failed,
-                if blocker == "chain" {
-                    chain_progress
-                } else {
-                    None
-                },
+                progress_by_check.get(blocker).copied(),
             );
         } else {
             emit(
                 "chain",
                 attempted,
                 GateActivityState::Passed,
-                chain_progress,
+                progress_by_check.get("chain").copied(),
             );
         }
         result
@@ -4017,26 +4020,25 @@ mod tests {
             (result, events)
         };
         let (passed, events) = trace(&ctx);
-        let all_checks = [
-            ("import_receipts", 0, Running, None),
-            ("count_x3", 1, Running, None),
-            ("sync", 2, Running, None),
-            ("quarantine", 3, Running, None),
-            ("chain", 4, Running, None),
-        ];
         let attempt = |processed| {
             Some(crate::ui::progress::GateFileProgress {
                 processed,
                 total: 1,
             })
         };
-        let chain_attempts = [
+        let running = [
+            ("import_receipts", 0, Running, None),
+            ("count_x3", 1, Running, None),
+            ("sync", 2, Running, None),
+            ("quarantine", 3, Running, None),
+            ("quarantine", 3, Running, attempt(0)),
+            ("quarantine", 3, Running, attempt(1)),
+            ("chain", 4, Running, None),
             ("chain", 4, Running, attempt(0)),
             ("chain", 4, Running, attempt(1)),
         ];
-        assert_eq!(&events[..5], &all_checks);
-        assert_eq!(&events[5..7], &chain_attempts);
-        assert_eq!(events[7..], [("chain", 5, Passed, attempt(1))]);
+        assert_eq!(&events[..9], &running);
+        assert_eq!(events[9..], [("chain", 5, Passed, attempt(1))]);
         assert!(super::Gate2Final.run(&ctx).passed);
         assert!(passed.passed);
         assert!(root.path().join("unowned.JXL").is_file());
@@ -4059,9 +4061,9 @@ mod tests {
             } else {
                 "import_receipts"
             };
-            assert_eq!(&events[..5], &all_checks);
-            assert_eq!(&events[5..7], &chain_attempts);
-            assert_eq!(events[7..], [(blocker, 5, Failed, None)]);
+            assert_eq!(&events[..9], &running);
+            let files = if deep_failure { attempt(1) } else { None };
+            assert_eq!(events[9..], [(blocker, 5, Failed, files)]);
             assert!(!failed.passed);
             assert_eq!(failed.checks.len(), 7);
             marker.apply_final_gate2(&failed);
@@ -4076,7 +4078,25 @@ mod tests {
             .library_asset = None;
         let (failed, events) = trace(&broken_chain);
         assert!(!failed.passed);
-        assert_eq!(events[7..], [("chain", 5, Failed, attempt(1))]);
+        assert_eq!(events[9..], [("chain", 5, Failed, attempt(1))]);
+
+        let mut wrong_path = ctx.clone();
+        wrong_path.library_handle.as_mut().unwrap().imported_assets[0].rel_path =
+            "other.JXL".into();
+        let (failed, events) = trace(&wrong_path);
+        assert!(!failed.passed);
+        assert!(
+            events
+                .iter()
+                .all(|(check, _, _, files)| *check != "quarantine" || files.is_none()),
+            "equal counts cannot bind a different receipt path"
+        );
+        let mut duplicate = ctx.clone();
+        let receipts = &mut duplicate.library_handle.as_mut().unwrap().imported_assets;
+        receipts.push(receipts[0].clone());
+        let (failed, events) = trace(&duplicate);
+        assert!(!failed.passed);
+        assert!(events.iter().all(|(_, _, _, files)| files.is_none()));
 
         let mut legacy = ctx.clone();
         legacy.blake3_log.get_mut("a.jpg").unwrap().out_rel = None;
@@ -4086,7 +4106,7 @@ mod tests {
         std::fs::remove_file(root.path().join("a.JXL")).unwrap();
         let (failed, events) = trace(&ctx);
         assert!(!failed.passed);
-        assert_eq!(&events[..2], &all_checks[..2]);
+        assert_eq!(&events[..2], &running[..2]);
         assert_eq!(events[2..], [("count_x3", 2, Failed, None)]);
     }
 
@@ -4521,6 +4541,9 @@ pub struct PhotosSubmissionHistory {
     pub schema: u8,
     pub complete_from_creation: bool,
     pub intents: Vec<PhotosSubmissionIntent>,
+    /// Positions in the append-only history with a positive pre-submission refusal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) confirmed_unsent: BTreeSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -4623,6 +4646,13 @@ impl PhotosSubmissionHistory {
                 "unsupported Photos submission history schema {}; expected 1",
                 self.schema
             ));
+        }
+        if self.confirmed_unsent.iter().any(|&index| {
+            !self.intents.get(index).is_some_and(|intent| {
+                matches!(intent.backend, PhotosSubmissionBackend::Applescript { .. })
+            })
+        }) {
+            return Err("Unsent Photos proof must identify a saved AppleScript request".into());
         }
         let mut requests = BTreeMap::new();
         let mut entries = BTreeSet::new();
@@ -4762,6 +4792,10 @@ pub struct WorkingCopyMarker {
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
+    /// Positive local-delivery intent recorded at initial admission. Historical
+    /// checkpoints without this field may predate either delivery route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_delivery_requested: bool,
     pub error: Option<String>,
     /// Fast-img strategy: "jxl" (default) or "avif" (Meme Mode表情包模式).
     #[serde(default = "default_strategy")]
@@ -4832,7 +4866,11 @@ fn default_strategy() -> String {
     "jxl".to_string()
 }
 
-pub(crate) fn validate_marker_relative_path(kind: &str, rel: &str) -> Result<(), String> {
+/// Validate a path that will be interpreted relative to a Fast IMG task root.
+///
+/// # Errors
+/// Rejects empty, non-normalized, absolute or escaping paths.
+pub fn validate_marker_relative_path(kind: &str, rel: &str) -> Result<(), String> {
     let path = Path::new(rel);
     if rel.is_empty()
         || rel.contains('\0')
@@ -4943,9 +4981,11 @@ impl WorkingCopyMarker {
                 schema: 1,
                 complete_from_creation: true,
                 intents: Vec::new(),
+                confirmed_unsent: BTreeSet::new(),
             }),
             photos_library_path: None,
             photos_import_naming_policy: None,
+            local_delivery_requested: false,
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,
@@ -4985,6 +5025,27 @@ impl WorkingCopyMarker {
         self.photos_submission_history.as_ref()
     }
 
+    pub(crate) fn confirm_photos_submission_unsent(
+        &mut self,
+        intent: &PhotosSubmissionIntent,
+    ) -> Result<usize, String> {
+        let history = self
+            .photos_submission_history
+            .as_mut()
+            .ok_or("Missing Photos history")?;
+        let index = history
+            .intents
+            .iter()
+            .position(|saved| saved == intent)
+            .ok_or("Unsent Photos request has no matching reservation")?;
+        if !matches!(intent.backend, PhotosSubmissionBackend::Applescript { .. })
+            || !history.confirmed_unsent.insert(index)
+        {
+            return Err("Expected one newly refused AppleScript request".into());
+        }
+        Ok(index)
+    }
+
     /// Record a batch before submitting it to Photos. Repeating an identical
     /// request entry is idempotent; any changed identity or evidence is rejected.
     /// This does not confer delivery or source-cleanup eligibility.
@@ -5005,6 +5066,7 @@ impl WorkingCopyMarker {
                     schema: 1,
                     complete_from_creation: false,
                     intents: Vec::new(),
+                    confirmed_unsent: BTreeSet::new(),
                 });
         history.validate()?;
         let mut entries = BTreeMap::new();

@@ -551,7 +551,10 @@ impl HistoryOutputWriter {
 
 /// Commit one structured history event. Never fall back to a second history store.
 pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Result<()> {
-    ensure!(!session_id.is_empty(), "history session identity is empty");
+    append_history_events(log_dir, session_id, std::iter::once(Ok(event)))
+}
+
+fn validate_history_event(event: &str) -> Result<()> {
     let (name, payload) = event
         .split_once('=')
         .context("history event has no payload")?;
@@ -560,6 +563,8 @@ pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Re
             name,
             "MFB_HISTORY_CONTEXT"
                 | "MFB_HISTORY_INPUT_PLAN"
+                | "MFB_HISTORY_FILE_PLAN"
+                | "MFB_HISTORY_FILE_QUEUE_STOP"
                 | foundation::batch::history_source_set::HISTORY_SOURCE_SET_EVENT
                 | "MFB_HISTORY_CONFIG"
                 | "MFB_HISTORY_INVOCATION"
@@ -581,10 +586,29 @@ pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Re
     );
     let payload: serde_json::Value = serde_json::from_str(payload)?;
     ensure!(
-        payload["schema_version"] == 1,
+        payload["schema_version"] == 1
+            || (payload["schema_version"] == 2
+                && matches!(
+                    name,
+                    "MFB_HISTORY_FILE_PLAN" | "MFB_HISTORY_FILE_QUEUE_STOP"
+                )),
         "unsupported history payload version"
     );
+    Ok(())
+}
 
+/// Append a complete ordered group. A failed later item rolls back all preceding rows.
+pub(crate) fn append_history_events<S: AsRef<str>>(
+    log_dir: &Path,
+    session_id: &str,
+    events: impl IntoIterator<Item = Result<S>>,
+) -> Result<()> {
+    ensure!(!session_id.is_empty(), "history session identity is empty");
+    let mut events = events.into_iter();
+    let Some(first) = events.next().transpose()? else {
+        return Ok(());
+    };
+    validate_history_event(first.as_ref())?;
     let _lease = acquire_history_session_lease(log_dir, session_id)?;
     let mut connection = open_history_write(log_dir)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -595,10 +619,16 @@ pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Re
          ON CONFLICT(session_id) DO UPDATE SET updated_at=excluded.updated_at",
         params![session_id, timestamp],
     )?;
-    transaction.execute(
-        "INSERT INTO history_events(session_id, ts, event) VALUES (?1, ?2, ?3)",
-        params![session_id, timestamp, event],
-    )?;
+    {
+        let mut insert = transaction
+            .prepare("INSERT INTO history_events(session_id, ts, event) VALUES (?1, ?2, ?3)")?;
+        insert.execute(params![session_id, timestamp, first.as_ref()])?;
+        for event in events {
+            let event = event?;
+            validate_history_event(event.as_ref())?;
+            insert.execute(params![session_id, timestamp, event.as_ref()])?;
+        }
+    }
     transaction.commit().context("commit processing history")
 }
 

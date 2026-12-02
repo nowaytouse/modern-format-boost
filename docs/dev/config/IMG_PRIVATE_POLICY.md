@@ -328,6 +328,16 @@ focus changes.
 
 ## Search Semantics
 
+Static TIFF size checks use the primary raster’s strip or tile extents. The
+reader checks both TIFF byte orders, classic TIFF and BigTIFF, the expected
+chunk geometry, file bounds, and overlap with the directory or metadata.
+Uncompressed chunks must match the raster dimensions. Self-contained JPEG
+chunks use the standalone JPEG payload rule, excluding APP and COM segments.
+Unsupported layouts, shared JPEG tables, and auxiliary directories have no
+proven payload size. An ordinary original copied on fallback retains its
+embedded bytes. A separately discovered XMP sidecar can still enrich the
+copy through the existing merge path.
+
 Pixel E exploration compares verified pure-media payloads at a common quality.
 It uses the configured effort ceiling and prefers lower E when payloads tie.
 JPEG `adaptive` E comparison independently proves exact reconstruction for every
@@ -494,6 +504,18 @@ child using the real batch-control protocol. Six existing distance/probe/final
 rejection regressions also passed. These probe tests do not establish the
 remaining strict D>0 acceptance contract or Photos acceptance.
 
+### Local distance search on synthetic pixel inputs (2026-12-02)
+
+With cjxl/djxl 0.14.0 (5c01630a, Apple Silicon), the positive-distance
+codestream size rose from 2,331 to 2,338 bytes on a smooth ramp at E3 and
+from 14,806 to 14,809 bytes on a tile pattern at E7 as D rose from 0.050 to
+0.051. Repeating each coordinate produced byte-identical codestreams.
+Three generated 128 × 96 RGB images (ramp, tiles and seeded texture) were
+encoded at E3 and E7 with one thread, D0 and 15 positive distances from
+0.001 to 0.999. All 114 codestreams decoded; the six D0 decodes reproduced
+every input sample. This measures the codec curve. Search and delivery
+still require actual measurements at the chosen coordinates.
+
 ### Full JPEG Search Order Comparison (2026-10-18)
 
 Compared the ascending implementation from `6675cccd` with the reference-first
@@ -550,6 +572,25 @@ order, 20 in descending order, and 9 in the project's reference-first order.
 These counts compare the same measured candidate files. This experiment
 excludes project metadata enrichment, final delivery checks, and Photos,
 so it does not measure end-to-end speed or justify changing the search order.
+
+### Signed worker measurements on synthetic JPEGs (2026-12-02)
+
+The signed Pemia 0.13.0 macOS IMG worker ran the local reversible JPEG route on an Apple M4 with 10 CPU cores, 16 GiB RAM and macOS 27.3 (26C5056a). The encoder and independent decoder were libjxl 0.14.0, revision `5c01630a`. Each search ran all eleven effort levels with the same reconstruction, metadata and local delivery checks. JPEG reconstruction uses no pixel distance setting. Two warmed scheduling profiles ran in tight, balanced, balanced, tight order. The encoder received one thread in tight and two in balanced.
+
+Single-file times are elapsed seconds from worker start to exit, two runs per profile. Peak memory is the highest observed sum of worker and descendant RSS in MiB, sampled about every 10 ms. Shared pages can appear in multiple processes. Candidate cost uses the worker's elapsed time including metadata handling and any contender reconstruction. Source and delivered sizes below are bytes.
+
+| Synthetic input | Source → JXL | Tight seconds | Balanced seconds | Peak MiB tight / balanced | Bytes E9 saved over best E1–E8 | E10+E11 share of candidate time |
+|---|---:|---:|---:|---:|---:|---:|
+| 320×192 smooth gradient | 1,371 → 457 | 1.91 both runs | 1.91–2.08 | 120 / 120 | 6 | 22% |
+| 1600×1024 textured gray | 87,333 → 75,260 | 2.49 both runs | 2.46–2.63 | 120 / 124 | 353 | 40% |
+| 960×640 fractal with a 321-byte XMP sidecar | 146,407 → 119,949 | 3.21–3.28 | 3.28–3.29 | 121 / 120 | 86 | 60% |
+| 1024×640 UltraHDR with an MPF gain map | 683,614 → 592,222 | 3.79–3.85 | 3.56–3.60 | 126 / 126 | 1,309 | 42% |
+| 2048×1536 seeded RGB noise, JPEG quality 94 | 6,031,616 → 5,493,496 | 16.71–30.55 | 17.58–28.09 | 399 / 393 | 16,012 | 52% |
+
+The first four files also ran together in a fresh directory per trial. Tight finished in 5.87 and 6.10 seconds with two concurrent `cjxl` processes observed and peak RSS of 226 and 232 MiB. Balanced finished in 4.77 and 4.57 seconds with four concurrent encoders and peaks of 401 and 428 MiB. The directory delivered 787,888 bytes from 918,725 JPEG bytes in both profiles. The high-entropy single-file trials overlapped a rise in the one-minute system load average from 2.9 to 11.9 across the series, which limits the timing comparison for that file.
+
+Across 24 measured worker invocations, 36 searches produced 396 completed candidates and 36 byte-identical independent JPEG reconstructions. E9 won on all five fixtures. The textured gray fixture tied at E9, E10 and E11. On the other four, E10 and E11 produced larger complete files. Each source produced the same delivered JXL SHA-256 across all its runs. Independent checks matched all eight embedded XMP packets to the sidecar and found a native `jhgm` gain-map box in all eight UltraHDR outputs. These local measurements retain full search and provide evidence for evaluating the memory cost of file-level concurrency. Photos and other platform builds remain outside this measurement.
+
 ## Standard IMG AVIF Fallback
 
 The standard extreme AVIF fallback can retain one direct, pixel-verified

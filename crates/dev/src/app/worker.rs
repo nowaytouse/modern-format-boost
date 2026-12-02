@@ -206,6 +206,24 @@ pub struct LaunchCommand {
     pub args: Vec<String>,
     pub env_overrides: Vec<(String, Option<String>)>,
     pub sources: Vec<foundation::batch::DiscoveredSource>,
+    standard_target: Option<RequestedStandardTarget>,
+    planned_invocation: Option<PlannedInvocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct RequestedStandardTarget {
+    output_directory: Option<PathBuf>,
+    base_directory: Option<PathBuf>,
+    in_place: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlannedInvocation {
+    run_id: String,
+    invocation_id: String,
+    arguments_sha256: String,
+    queue_index: usize,
+    queue_total: usize,
 }
 
 impl LaunchCommand {
@@ -214,6 +232,99 @@ impl LaunchCommand {
         self.sources = sources;
         self
     }
+
+    pub fn bind_standard_target(
+        &mut self,
+        output: Option<&Path>,
+        base: Option<&Path>,
+        in_place: bool,
+    ) {
+        self.standard_target = Some(RequestedStandardTarget {
+            output_directory: output.map(Path::to_owned),
+            base_directory: base.map(Path::to_owned),
+            in_place,
+        });
+    }
+}
+
+fn next_invocation_id(stamp: &str) -> Result<String> {
+    let sequence = INVOCATION_SEQUENCE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| anyhow::anyhow!("worker invocation sequence exhausted"))?;
+    Ok(format!(
+        "{}-{}-{sequence}",
+        std::process::id(),
+        blake3::hash(stamp.as_bytes()).to_hex()
+    ))
+}
+
+/// Persist all selected standard media sources before any worker is admitted, including
+/// sources that a later cancellation or fail-fast exit may leave unattempted.
+pub fn persist_standard_file_plans(
+    commands: &mut [Vec<LaunchCommand>],
+    session: &dyn WorkerSession,
+) -> Result<()> {
+    let queue_total = commands
+        .iter()
+        .flatten()
+        .filter(|command| matches!(command.pipeline_label(), "IMG" | "VID"))
+        .count();
+    let events = commands
+        .iter_mut()
+        .flatten()
+        .filter(|command| matches!(command.pipeline_label(), "IMG" | "VID"))
+        .enumerate()
+        .map(|(index, command)| command.reserve_file_plan(session, index, queue_total));
+    crate::infra::history_store::append_history_events(session.log_dir(), session.stamp(), events)
+        .context("commit standard media file plans before worker admission")
+}
+
+/// Record only the suffix still owned by the scheduler after it stops dispatching.
+/// An item already handed to a worker cannot be certified here, even if no PID was recorded.
+pub fn record_undispatched_file_plans(
+    remaining: impl Iterator<Item = LaunchCommand>,
+    session: &dyn WorkerSession,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut pending = remaining.filter_map(|command| command.planned_invocation);
+    let Some(first) = pending.next() else {
+        return Ok(());
+    };
+    let first_index = first.queue_index;
+    let total = first.queue_total;
+    let mut digest = Sha256::new();
+    let mut next = first_index;
+    for plan in std::iter::once(first).chain(pending) {
+        anyhow::ensure!(
+            Some(plan.run_id.as_str()) == session.run_id()
+                && plan.queue_total == total
+                && plan.queue_index == next
+                && next < total,
+            "undispatched media suffix is not the planned queue"
+        );
+        for field in [&plan.invocation_id, &plan.arguments_sha256] {
+            digest.update(field.as_bytes());
+            digest.update([0]);
+        }
+        next += 1;
+    }
+    anyhow::ensure!(next == total, "undispatched media suffix is incomplete");
+    session.append_history_event("MFB_HISTORY_FILE_QUEUE_STOP", serde_json::json!({
+        "schema_version": 2, "scope": "undispatched_standard_media_tail", "run_id": session.run_id(),
+        "first_index": first_index, "queue_total": total, "tail_sha256": sha256_hex(digest),
+    }))
+}
+
+fn sha256_hex(digest: sha2::Sha256) -> String {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
 }
 
 #[derive(Serialize)]
@@ -285,6 +396,8 @@ pub struct LaunchInvocation<'a> {
     pub program_requested: &'a str,
     pub program_path: Option<PathBuf>,
     pub arguments: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_arguments_sha256: Option<&'a str>,
     pub binary: BinaryObservation,
 }
 
@@ -477,6 +590,89 @@ pub fn collect_config_leaf_paths(
 }
 
 impl LaunchCommand {
+    fn arguments_sha256(&self) -> String {
+        // Match CryptoKit's cold reader without depending on either JSON serializer.
+        // Process arguments cannot contain NUL. Terminate even the last or empty argument.
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for argument in &self.args {
+            digest.update(argument.as_bytes());
+            digest.update([0]);
+        }
+        sha256_hex(digest)
+    }
+
+    fn reserve_file_plan(
+        &mut self,
+        session: &dyn WorkerSession,
+        queue_index: usize,
+        queue_total: usize,
+    ) -> Result<String> {
+        use foundation::batch::planned_source::PlannedSource;
+        let run_id = session
+            .run_id()
+            .context("standard media plan has no run identity")?;
+        let target = self
+            .standard_target
+            .as_ref()
+            .context("standard media plan has no destination request")?;
+        let [source] = self.sources.as_slice() else {
+            bail!("standard media plan requires one scanned source")
+        };
+        let input = self
+            .args
+            .get(1)
+            .context("standard media plan has no input argument")?;
+        anyhow::ensure!(
+            self.args.first().is_some_and(|action| action == "run")
+                && Path::new(input).as_os_str() == source.path().as_os_str()
+                && self.planned_invocation.is_none(),
+            "invalid or repeated standard media plan"
+        );
+        // Use the exact witness sent to the worker. No media read or second scan here.
+        let encoded = self
+            .args
+            .windows(2)
+            .rfind(|pair| pair[0] == "--planned-source")
+            .context("standard media plan has no source evidence")?;
+        anyhow::ensure!(
+            encoded[1] == PlannedSource::encode(source)?,
+            "standard media worker argument differs from its scanned source"
+        );
+        let proof: PlannedSource = serde_json::from_str(&encoded[1])?;
+        let invocation_id = next_invocation_id(session.stamp())?;
+        let arguments_sha256 = self.arguments_sha256();
+        let relative = !source.path().is_absolute()
+            || [
+                target.output_directory.as_deref(),
+                target.base_directory.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(Path::is_relative);
+        let (pipeline, action) = match self.pipeline_label() {
+            "IMG" => ("img", crate::infra::preflight_plan::SUBMIT_IMG),
+            "VID" => ("vid", crate::infra::preflight_plan::SUBMIT_VID),
+            _ => bail!("standard media plan requires an image or video worker"),
+        };
+        let receipt = serde_json::json!({
+            "schema_version": 2, "run_id": run_id, "invocation_id": invocation_id,
+            "pipeline": pipeline, "action": action,
+            "input_argument": input, "source": proof, "target": target,
+            "queue_index": queue_index, "queue_total": queue_total,
+            "working_directory": relative.then(std::env::current_dir).transpose()?,
+            "arguments_sha256": arguments_sha256,
+        });
+        self.planned_invocation = Some(PlannedInvocation {
+            run_id: run_id.to_owned(),
+            invocation_id,
+            arguments_sha256,
+            queue_index,
+            queue_total,
+        });
+        Ok(format!("MFB_HISTORY_FILE_PLAN={receipt}"))
+    }
+
     pub fn invocation(&self, session: &dyn WorkerSession) -> Result<LaunchInvocation<'_>> {
         anyhow::ensure!(
             session.run_id().is_none_or(|id| !id.is_empty()
@@ -521,18 +717,19 @@ impl LaunchCommand {
                 },
             ),
         };
-        let sequence = INVOCATION_SEQUENCE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| anyhow::anyhow!("worker invocation sequence exhausted"))?;
+        let invocation_id = if let Some(plan) = &self.planned_invocation {
+            anyhow::ensure!(
+                Some(plan.run_id.as_str()) == session.run_id()
+                    && self.arguments_sha256() == plan.arguments_sha256,
+                "worker request no longer matches its persisted file plan"
+            );
+            plan.invocation_id.clone()
+        } else {
+            next_invocation_id(session.stamp())?
+        };
         Ok(LaunchInvocation {
             schema_version: 1,
-            invocation_id: format!(
-                "{}-{}-{sequence}",
-                std::process::id(),
-                blake3::hash(session.stamp().as_bytes()).to_hex()
-            ),
+            invocation_id,
             run_id: session.run_id().map(str::to_owned),
             pipeline: match self.pipeline_label() {
                 "IMG" => "img",
@@ -543,6 +740,10 @@ impl LaunchCommand {
             program_requested: program,
             program_path,
             arguments: &self.args,
+            plan_arguments_sha256: self
+                .planned_invocation
+                .as_ref()
+                .map(|p| p.arguments_sha256.as_str()),
             binary,
         })
     }
@@ -632,6 +833,8 @@ impl LaunchCommand {
             args: iter.collect(),
             env_overrides: Vec::new(),
             sources: Vec::new(),
+            planned_invocation: None,
+            standard_target: None,
         })
     }
 
@@ -680,6 +883,10 @@ impl LaunchCommand {
         if dry_run {
             return Ok(ProcessorStats::default());
         }
+        anyhow::ensure!(
+            self.planned_invocation.is_none() || session.is_some(),
+            "a persisted file plan requires its original application session"
+        );
         let expected_pipeline = match self.pipeline_label() {
             "IMG" => "img",
             "VID" => "vid",
@@ -1146,6 +1353,19 @@ impl LaunchCommand {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn img_plan_argument_fingerprint_matches_the_native_reader() {
+        let command = super::LaunchCommand::from_argv(
+            ["img", "", "--output", "界面/é", "e\u{301}"]
+                .map(str::to_owned)
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            command.arguments_sha256(),
+            "a6dfea5d50f359bd01a8f1471d521574e9ac74cbc71dfdbf19e82f6709d348a0"
+        );
+    }
     use super::*;
 
     struct TestSession {

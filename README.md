@@ -12,6 +12,8 @@ Open **Pemia.app**, select a file or folder and choose a media operation. **IMG*
 
 Choose the delivery profile on the home screen or in Settings. Apple Archive supports optional Apple Photos delivery. Distribution targets local or web delivery with AV1 video and AVIF animation. FluxDown uses a separate [real-time worker](integrations/media-router/) with its own input and receipt contract.
 
+Choose **Meme mode (AVIF)** directly from the operation menu to make static images for sharing. It clears removable EXIF, XMP and IPTC metadata. The Photos checkbox selects the destination independently of the default delivery profile. After successful delivery verification, Pemia removes the corresponding local source.
+
 A successful conversion must meet its verification and size requirements. An original already suitable for delivery can keep its original bytes. A verified local IMG delivery can remove its corresponding source. Photos delivery and source cleanup have separate receipts. If verification is incomplete, consult the processing history before retrying.
 
 ## Logs and settings

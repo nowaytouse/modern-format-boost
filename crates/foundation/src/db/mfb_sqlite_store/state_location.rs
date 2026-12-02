@@ -16,9 +16,23 @@ const BACKUP: &str = "mfb_store.sqlite";
 const CANDIDATE: &str = "candidate.sqlite";
 const RETIRED_VERSION: i32 = i32::MAX;
 const RELOCATION_KEY: &str = "core_state_location_v1";
+pub(super) const INITIAL_AUTHORITY: &str = ".core-state-origin.json";
+const INITIAL_KEY_PREFIX: &str = "core_state_origin_v1:";
 const DIAGNOSTIC_SNAPSHOT: &str = "core-state-recovery.sqlite";
 const DIAGNOSTIC_RECEIPT: &str = ".core-state-diagnostic-recovery.json";
 const MAX_RECORD: usize = 4096;
+
+/// The recorded Core database is absent. The path is intentionally omitted from diagnostics.
+#[derive(Debug)]
+pub struct MissingCoreDatabase;
+
+impl std::fmt::Display for MissingCoreDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Previously initialized Core database is missing; state was not recreated")
+    }
+}
+
+impl std::error::Error for MissingCoreDatabase {}
 
 #[derive(Debug, Serialize)]
 pub struct FormalStateMigrationReceipt {
@@ -122,7 +136,7 @@ impl StatePaths {
     }
 }
 
-fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
+fn read_private_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     use std::io::Read;
     let Some(observed) = StoreFileIdentity::inspect(path, false)? else {
         return Ok(None);
@@ -137,7 +151,7 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
     let mut file = options.open(path)?.take(u64::try_from(MAX_RECORD + 1)?);
     ensure!(
         file.get_ref().metadata()?.is_file(),
-        "Core relocation record is not a regular file"
+        "Core authority record is not a regular file"
     );
     #[cfg(unix)]
     {
@@ -147,21 +161,43 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
             metadata.dev() == observed.device
                 && metadata.ino() == observed.inode
                 && metadata.nlink() == 1,
-            "Core relocation record changed before it was opened"
+            "Core authority record changed before it was opened"
         );
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_RECORD,
-        "Core relocation record exceeds its size limit"
+        "Core authority record exceeds its size limit"
     );
     ensure!(
         StoreFileIdentity::inspect(path, false)?.as_ref() == Some(&observed),
-        "Core relocation record changed while reading"
+        "Core authority record changed while reading"
     );
-    let record: RelocationRecord =
-        serde_json::from_slice(&bytes).context("Read Core relocation record")?;
+    Ok(Some(
+        serde_json::from_slice(&bytes).context("Read Core state authority record")?,
+    ))
+}
+
+fn publish_private_record(path: &Path, record: &impl Serialize) -> Result<bool> {
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("Core record has no parent")?)?;
+    serde_json::to_writer(&mut file, record)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => {
+            crate::io_utils::sync_parent_directory(path)?;
+            Ok(true)
+        }
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
+    let Some(record): Option<RelocationRecord> = read_private_record(path)? else {
+        return Ok(None);
+    };
     ensure!(
         record.schema_version == 1
             && record.id > 0
@@ -171,6 +207,154 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
         "Unsupported or invalid Core relocation record; state retained"
     );
     Ok(Some(record))
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialRecord {
+    schema_version: u8,
+    binding: String,
+    nonce: i64,
+}
+
+// The root record survives loss of the state or cache directory. Its counterpart
+// in the database detects a valid but unrelated SQLite file even if an inode is reused.
+pub(super) struct InitialAuthority {
+    receipt: PathBuf,
+    saved: Option<InitialRecord>,
+    pub(super) require_existing: bool,
+}
+
+fn initial_binding(path: &Path) -> Result<String> {
+    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(file.canonical.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        hash.update(&file.device.to_le_bytes());
+        hash.update(&file.inode.to_le_bytes());
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+impl InitialAuthority {
+    fn load(root: &Path, database: &Path, database_present: bool) -> Result<Self> {
+        let receipt = root.join(INITIAL_AUTHORITY);
+        let saved: Option<InitialRecord> = read_private_record(&receipt)?;
+        if let Some(record) = &saved {
+            ensure!(
+                record.schema_version == 1
+                    && record.nonce > 0
+                    && valid_digest(&record.binding)
+                    && initial_binding(database)? == record.binding,
+                "Invalid Core initialization authority or replaced database; state retained"
+            );
+        }
+        let require_existing = database_present || saved.is_some();
+        Ok(Self {
+            receipt,
+            saved,
+            require_existing,
+        })
+    }
+
+    fn database_record(conn: &Connection) -> Result<Option<InitialRecord>> {
+        let mut statement = conn.prepare(
+            "SELECT key,value FROM store_metadata WHERE key GLOB 'core_state_origin_v1:*' LIMIT 2",
+        )?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let key: String = row.get(0)?;
+        let nonce: i64 = row.get(1)?;
+        let binding = key
+            .strip_prefix(INITIAL_KEY_PREFIX)
+            .context("Invalid Core origin key")?;
+        ensure!(
+            rows.next()?.is_none() && valid_digest(binding) && nonce > 0,
+            "Conflicting Core database initialization evidence; state retained"
+        );
+        Ok(Some(InitialRecord {
+            schema_version: 1,
+            binding: binding.to_owned(),
+            nonce,
+        }))
+    }
+
+    pub(super) fn verify(&self, path: &Path, conn: &Connection) -> Result<()> {
+        if self.saved.is_none() && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_metadata')",
+            [], |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let stored = Self::database_record(conn)?;
+        if let Some(expected) = &self.saved {
+            ensure!(
+                stored.as_ref() == Some(expected),
+                "Core database does not match its saved initialization authority; state retained"
+            );
+        } else if let Some(record) = stored {
+            ensure!(
+                initial_binding(path)? == record.binding,
+                "Detached Core database belongs to another location; state retained"
+            );
+        }
+        Ok(())
+    }
+
+    // Complete this before granting the first writer. A process interrupted
+    // after the SQLite commit can republish only the same file-bound identity.
+    pub(super) fn register(&self, path: &Path, conn: &mut Connection) -> Result<()> {
+        if self.saved.is_some() {
+            return Ok(());
+        }
+        let binding = initial_binding(path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let record = if let Some(existing) = Self::database_record(&tx)? {
+            ensure!(
+                existing.binding == binding,
+                "Core initialization database changed"
+            );
+            existing
+        } else {
+            let nonce: i64 =
+                tx.query_row("SELECT (random() & 4611686018427387903) + 1", [], |r| {
+                    r.get(0)
+                })?;
+            tx.execute(
+                "INSERT INTO store_metadata(key,value) VALUES(?1,?2)",
+                rusqlite::params![format!("{INITIAL_KEY_PREFIX}{binding}"), nonce],
+            )?;
+            InitialRecord {
+                schema_version: 1,
+                binding,
+                nonce,
+            }
+        };
+        tx.commit()?;
+        ensure!(
+            record.binding == initial_binding(path)?,
+            "Core database moved during initialization"
+        );
+        let current = StorePathBinding::new(path)?
+            .open(false, false)?
+            .context("Core database disappeared before initialization was published")?;
+        ensure!(
+            Self::database_record(&current)?.as_ref() == Some(&record),
+            "Core database identity changed before initialization was published"
+        );
+        crate::io_utils::sync_parent_directory(path)?;
+        if !publish_private_record(&self.receipt, &record)? {
+            ensure!(
+                read_private_record::<InitialRecord>(&self.receipt)?.as_ref() == Some(&record),
+                "Conflicting concurrent Core initialization; state retained"
+            );
+            crate::io_utils::sync_parent_directory(&self.receipt)?;
+        }
+        Ok(())
+    }
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -252,7 +436,7 @@ fn check_active(paths: &StatePaths, active: &RelocationRecord, legacy_present: b
 /// # Errors
 /// Rejects unfinished relocations, incompatible locators and ambiguous/unsafe state paths.
 pub fn formal_store_path_at(root: &Path) -> Result<PathBuf> {
-    Ok(resolve(root)?.0)
+    Ok(resolve(root)?.path)
 }
 
 /// Recheck that maintenance opened the current Core authority.
@@ -263,22 +447,37 @@ pub fn verify_formal_store_connection(
     path: &Path,
     connection: &Connection,
 ) -> Result<()> {
-    let (current, id) = resolve(root)?;
+    let location = resolve(root)?;
     ensure!(
-        current == path,
+        location.path == path,
         "Core database location changed during maintenance; retry the operation"
     );
-    validate_opened(connection, id)
+    validate_opened(connection, location.relocation_id)?;
+    if let Some(origin) = location.origin {
+        origin.verify(path, connection)?;
+    }
+    Ok(())
 }
 
-pub(super) fn resolve(root: &Path) -> Result<(PathBuf, Option<i64>)> {
+pub(super) struct StoreLocation {
+    pub(super) path: PathBuf,
+    pub(super) relocation_id: Option<i64>,
+    pub(super) origin: Option<InitialAuthority>,
+}
+
+pub(super) fn resolve(root: &Path) -> Result<StoreLocation> {
     let paths = StatePaths::at(root)?;
     let active = paths.active_relocation()?;
     let legacy_present = database_present(&paths.legacy)?;
     let destination_present = database_present(&paths.destination)?;
     if let Some(active) = active {
+        ensure!(destination_present, MissingCoreDatabase);
         check_active(&paths, &active, legacy_present)?;
-        return Ok((paths.destination, Some(active.id)));
+        return Ok(StoreLocation {
+            path: paths.destination,
+            relocation_id: Some(active.id),
+            origin: None,
+        });
     }
     if let Some(pending) = read_record(&paths.state_directory.join(PENDING))? {
         let legacy = StorePathBinding::new(&paths.legacy)?
@@ -291,20 +490,32 @@ pub(super) fn resolve(root: &Path) -> Result<(PathBuf, Option<i64>)> {
                 && retirement_id(&legacy)?.is_none(),
             "Core state relocation is incomplete; rerun the explicit Core migration before processing"
         );
-        return Ok((paths.legacy, None));
+        let origin = InitialAuthority::load(root, &paths.legacy, true)?;
+        return Ok(StoreLocation {
+            path: paths.legacy,
+            relocation_id: None,
+            origin: Some(origin),
+        });
     }
     ensure!(
         !(legacy_present && destination_present),
         "Both Core state locations exist without a verified relocation locator"
     );
-    if legacy_present {
-        return Ok((paths.legacy, None));
-    }
-    ensure!(
-        !paths.state_directory.join(BACKUPS).try_exists()?,
-        "Core relocation authority is missing; verify the protected backup before continuing"
-    );
-    Ok((paths.destination, None))
+    let database = if legacy_present {
+        paths.legacy
+    } else {
+        ensure!(
+            !paths.state_directory.join(BACKUPS).try_exists()?,
+            "Core relocation authority is missing; verify the protected backup before continuing"
+        );
+        paths.destination
+    };
+    let origin = InitialAuthority::load(root, &database, legacy_present || destination_present)?;
+    Ok(StoreLocation {
+        path: database,
+        relocation_id: None,
+        origin: Some(origin),
+    })
 }
 
 pub(super) fn validate_opened(conn: &Connection, id: Option<i64>) -> Result<()> {
@@ -395,15 +606,11 @@ mod migration {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     fn write_record(path: &Path, record: &RelocationRecord) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(
-            path.parent()
-                .context("Missing relocation record directory")?,
-        )?;
-        serde_json::to_writer(&mut file, record)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|err| err.error)?;
-        crate::io_utils::sync_parent_directory(path)?;
-        Ok(())
+        if super::publish_private_record(path, record)? {
+            Ok(())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
+        }
     }
 
     fn digest(path: &Path) -> Result<String> {
@@ -935,6 +1142,7 @@ mod migration {
         let mut legacy = StorePathBinding::new(&paths.legacy)?
             .open(true, false)?
             .context("No legacy Core state to migrate")?;
+        super::InitialAuthority::load(root, &paths.legacy, true)?.verify(&paths.legacy, &legacy)?;
         let source_identity = file_id(&paths.legacy)?;
         legacy.pragma_update(None, "synchronous", "FULL")?;
         let tx = legacy
@@ -1378,6 +1586,10 @@ pub(super) fn create_private_state_directory(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    require_private_state_directory(path)
+}
+
+pub(super) fn require_private_state_directory(path: &Path) -> Result<()> {
     let metadata = StoreFileIdentity::inspect_metadata(path, true)?
         .context("Core state directory disappeared")?;
     #[cfg(unix)]

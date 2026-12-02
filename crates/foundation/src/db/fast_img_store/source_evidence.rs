@@ -35,6 +35,8 @@ pub struct SourceEvidence {
     pub photos_submissions: Vec<SubmissionEvidence>,
     pub cleanup_journal: Option<&'static str>,
     pub cleanup: Vec<CleanupEvidence>,
+    /// Latest recorded successful byte reconstruction at a cleanup intent, not an unlink result.
+    pub latest_final_jpeg_decode: Option<super::final_decode::FinalDecodeReceipt>,
 }
 
 #[derive(Debug, Serialize)]
@@ -252,6 +254,13 @@ pub fn read_source_evidence(working_copy: &Path, source: &str) -> io::Result<Sou
                 "unknown"
             };
             let primary_result = primary_result::current(conn, &key, source, revision, &marker)?;
+            let latest_final_jpeg_decode = if inspect_store_schema_version(conn)?
+                .is_some_and(|v| v >= crate::mfb_sqlite_store::FAST_IMG_FINAL_DECODE_SCHEMA_VERSION)
+            {
+                super::final_decode::latest(conn, &key, &marker, source)?
+            } else {
+                None
+            };
             Ok(SourceEvidence {
                 schema_version: 1,
                 scope: "historical_fast_img_source",
@@ -272,6 +281,7 @@ pub fn read_source_evidence(working_copy: &Path, source: &str) -> io::Result<Sou
                 tool_snapshot_identity: marker.tool_snapshot_identity.clone(),
                 outcome,
                 primary_result,
+                latest_final_jpeg_decode,
                 photos_library_path: marker.photos_library_path.clone(),
                 photos_receipt: primary_asset.or(original).cloned(),
                 photos_submission_history_complete: history

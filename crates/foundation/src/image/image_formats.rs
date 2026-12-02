@@ -1250,6 +1250,9 @@ pub mod jxl {
 }
 
 pub mod tiff_family {
+    mod payload;
+    pub use payload::measure_encoded_bytes;
+
     use crate::unified_error::{ImgQualityError, Result};
     use serde_json::Value;
     use std::io::{Read, Seek, SeekFrom};
@@ -1301,7 +1304,7 @@ pub mod tiff_family {
     /// Traverse the classic TIFF or `BigTIFF` main-IFD chain and report whether
     /// it contains `wanted_tag`.
     pub(crate) fn contains_ifd_tag(path: &Path, wanted_tag: u16) -> Result<bool> {
-        probe_ifds(path, Some(wanted_tag))
+        probe_ifds(&mut std::fs::File::open(path)?, Some(wanted_tag), None)
     }
 
     /// Whether TIFF requires original-container archival.
@@ -1309,13 +1312,16 @@ pub mod tiff_family {
     /// Only a single gray/RGB raster with optional straight alpha is eligible.
     /// Unknown/private image tags are retained, not guessed to be metadata.
     pub fn requires_original_archive(path: &Path) -> Result<bool> {
-        probe_ifds(path, None)
+        probe_ifds(&mut std::fs::File::open(path)?, None, None)
     }
 
     // Some(tag) keeps the existing provenance/RAW lookup; None audits the
     // primary raster contract using the same bounded TIFF/BigTIFF traversal.
-    fn probe_ifds(path: &Path, wanted_tag: Option<u16>) -> Result<bool> {
-        let mut file = std::fs::File::open(path)?;
+    fn probe_ifds(
+        file: &mut std::fs::File,
+        wanted_tag: Option<u16>,
+        mut payload: Option<&mut payload::Layout>,
+    ) -> Result<bool> {
         let file_len = file.metadata()?.len();
         let mut header = [0_u8; 8];
         file.read_exact(&mut header)?;
@@ -1346,7 +1352,7 @@ pub mod tiff_family {
                             .to_string(),
                     ));
                 }
-                (true, read_tiff_u64(&mut file, little_endian)?)
+                (true, read_tiff_u64(file, little_endian)?)
             }
             _ => {
                 return Err(ImgQualityError::AnalysisError(
@@ -1384,9 +1390,9 @@ pub mod tiff_family {
             }
             file.seek(SeekFrom::Start(ifd_offset))?;
             let entry_count = if big_tiff {
-                read_tiff_u64(&mut file, little_endian)?
+                read_tiff_u64(file, little_endian)?
             } else {
-                u64::from(read_tiff_u16(&mut file, little_endian)?)
+                u64::from(read_tiff_u16(file, little_endian)?)
             };
             let table_size = entry_count
                 .checked_mul(entry_size)
@@ -1406,11 +1412,20 @@ pub mod tiff_family {
                     "TIFF: truncated IFD while probing protected provenance".to_string(),
                 ));
             }
+            if let Some(layout) = payload.as_deref_mut() {
+                if entry_count > 4096 {
+                    return Err(ImgQualityError::AnalysisError(
+                        "TIFF raster descriptor limit exceeded".into(),
+                    ));
+                }
+                layout.reserve_structure(0, if big_tiff { 16 } else { 8 });
+                layout.reserve_structure(ifd_offset, ifd_offset + table_size);
+            }
             let mut archive_tags = std::collections::HashSet::new();
             for index in 0..entry_count {
                 let entry_offset = ifd_offset + count_size + index * entry_size;
                 file.seek(SeekFrom::Start(entry_offset))?;
-                let tag = read_tiff_u16(&mut file, little_endian)?;
+                let tag = read_tiff_u16(file, little_endian)?;
                 if let Some(wanted) = wanted_tag {
                     if tag == wanted {
                         return Ok(true);
@@ -1422,13 +1437,22 @@ pub mod tiff_family {
                         "TIFF: duplicate archive descriptor".into(),
                     ));
                 }
+                if let Some(layout) = payload.as_deref_mut() {
+                    let position = file.stream_position()?;
+                    layout
+                        .observe(file, tag, little_endian, big_tiff, file_len)
+                        .map_err(|error| {
+                            ImgQualityError::AnalysisError(format!("TIFF payload: {error}"))
+                        })?;
+                    file.seek(SeekFrom::Start(position))?;
+                }
                 match tag {
                     258 | 262 | 277 | 297 | 338 | 339 => {
-                        let field_type = read_tiff_u16(&mut file, little_endian)?;
+                        let field_type = read_tiff_u16(file, little_endian)?;
                         let count = if big_tiff {
-                            read_tiff_u64(&mut file, little_endian)?
+                            read_tiff_u64(file, little_endian)?
                         } else {
-                            u64::from(read_tiff_u32(&mut file, little_endian)?)
+                            u64::from(read_tiff_u32(file, little_endian)?)
                         };
                         if field_type != 3 || !(1..=4).contains(&count) {
                             return Ok(true);
@@ -1436,9 +1460,9 @@ pub mod tiff_family {
                         let inline_size = if big_tiff { 8 } else { 4 };
                         if count * 2 > inline_size {
                             let offset = if big_tiff {
-                                read_tiff_u64(&mut file, little_endian)?
+                                read_tiff_u64(file, little_endian)?
                             } else {
-                                u64::from(read_tiff_u32(&mut file, little_endian)?)
+                                u64::from(read_tiff_u32(file, little_endian)?)
                             };
                             if offset
                                 .checked_add(count * 2)
@@ -1451,7 +1475,7 @@ pub mod tiff_family {
                             file.seek(SeekFrom::Start(offset))?;
                         }
                         let values = (0..count)
-                            .map(|_| read_tiff_u16(&mut file, little_endian))
+                            .map(|_| read_tiff_u16(file, little_endian))
                             .collect::<Result<Vec<_>>>()?;
                         match tag {
                             258 => bits = values,
@@ -1495,9 +1519,9 @@ pub mod tiff_family {
             let next_offset = ifd_offset + count_size + entry_count * entry_size;
             file.seek(SeekFrom::Start(next_offset))?;
             ifd_offset = if big_tiff {
-                read_tiff_u64(&mut file, little_endian)?
+                read_tiff_u64(file, little_endian)?
             } else {
-                u64::from(read_tiff_u32(&mut file, little_endian)?)
+                u64::from(read_tiff_u32(file, little_endian)?)
             };
         }
         if wanted_tag.is_some() {
@@ -2004,6 +2028,20 @@ mod tests {
                 let mut file = NamedTempFile::new().unwrap();
                 file.write_all(&fixture(&base, false)).unwrap();
                 assert!(!tiff_family::requires_original_archive(file.path()).unwrap());
+                let mut raster = [
+                    (256, 3),
+                    (257, 1),
+                    (258, 8),
+                    (259, 1),
+                    (262, 1),
+                    (273, 0),
+                    (279, 3),
+                ];
+                raster[5].1 = u16::try_from(fixture(&raster, false).len()).unwrap();
+                let mut bytes = fixture(&raster, false);
+                bytes.extend([1, 2, 3, 0]);
+                std::fs::write(file.path(), bytes).unwrap();
+                assert_eq!(tiff_family::measure_encoded_bytes(file.path()).unwrap(), 3);
                 for (tag, value) in [(262, 5), (339, 2), (330, 8), (65000, 1), (52545, 1)] {
                     let mut tags = base.to_vec();
                     tags.retain(|(existing, _)| *existing != tag);

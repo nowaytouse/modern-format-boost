@@ -257,7 +257,8 @@ fn original_gif_quarantine_evidence_upgrades_v16_without_inventing_or_losing_pro
 
     let conn = open_store_connection()?;
     conn.execute_batch(
-        "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+        "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
         UPDATE store_metadata SET value=16 WHERE key='schema_version';
         CREATE TRIGGER reject_gif_proof BEFORE UPDATE ON store_metadata

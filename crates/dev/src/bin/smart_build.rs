@@ -1587,24 +1587,48 @@ fn sync_native_app_bundle_resources(project_root: &Path, resources_dir: &Path) -
 }
 
 fn ensure_app_bundle_idle(project_root: &Path, app_bundle: &Path) -> Result<()> {
-    let system = sysinfo::System::new_all().context("initialize running application inventory")?;
     let app_bundle = app_bundle
         .canonicalize()
         .unwrap_or_else(|_| app_bundle.to_path_buf());
-    for process in system.processes().values() {
-        let name = process.name().to_string_lossy();
-        let command = process_cmd_joined_lower(process);
-        if process_path_is_under_project(process.exe(), &app_bundle)
-            || (matches!(name.as_ref(), "Pemia" | "mfb-photos-import")
-                && process_belongs_to_project(process, project_root, &command))
-        {
-            anyhow::bail!(
-                "close the project App and let its helpers exit before refreshing {}",
-                app_bundle.display()
-            );
+    let gui = app_bundle.join("Contents/MacOS/Pemia");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut requested = std::collections::HashSet::new();
+    loop {
+        let system = sysinfo::System::new_all().context("inspect running App and helpers")?;
+        let mut running = false;
+        for (pid, process) in system.processes() {
+            if process.exe() == Some(gui.as_path()) {
+                running = true;
+                if requested.insert(*pid) {
+                    let status = Command::new("/usr/bin/notifyutil")
+                        .args(["-p", &format!("org.pemia.smart-build.quit-if-idle.{pid}")])
+                        .status()
+                        .context("request idle App exit")?;
+                    anyhow::ensure!(status.success(), "could not request idle App exit");
+                }
+            } else if process_path_is_under_project(process.exe(), &app_bundle)
+                || (process.name() == "mfb-photos-import"
+                    && process_belongs_to_project(
+                        process,
+                        project_root,
+                        &process_cmd_joined_lower(process),
+                    ))
+            {
+                anyhow::bail!(
+                    "App helper still active; refresh deferred: {}",
+                    process.name().to_string_lossy()
+                );
+            }
         }
+        if !running {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "App is busy or does not support idle exit; refresh deferred"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    Ok(())
 }
 
 fn verify_app_bundle_signature(bundle: &Path) -> Result<()> {
@@ -2346,114 +2370,11 @@ fn process_belongs_to_project(
         || command_mentions_project(cmd_joined, project_root)
 }
 
-fn process_name_matches_project_tool(name: &str, cmd_joined: &str) -> bool {
-    let target_names = [
-        "img",
-        "vid",
-        "verify",
-        "cache_cleaner",
-        "database_manager",
-        "collect_optimized",
-        "merge_xmp",
-        "icloud_import",
-        "drag_and_drop_processor",
-    ];
-    let _ = cmd_joined;
-    target_names.contains(&name)
-}
-
-fn should_terminate_process_identity(
-    name: &str,
-    cmd_joined: &str,
-    belongs_to_project: bool,
-) -> bool {
-    if name == "Pemia" || name.contains("Pemia") {
-        return true;
-    }
-    belongs_to_project && process_name_matches_project_tool(name, cmd_joined)
-}
-
-fn should_terminate_running_instance(process: &sysinfo::Process, project_root: &Path) -> bool {
-    let name = process.name().to_string_lossy();
-    let cmd_joined = process_cmd_joined_lower(process);
-    should_terminate_process_identity(
-        &name,
-        &cmd_joined,
-        process_belongs_to_project(process, project_root, &cmd_joined),
-    )
-}
-
-fn terminate_running_instances(style: &Style, project_root: &Path) -> Result<()> {
-    println!(
-        "{}{}{} Checking and terminating project-scoped running applications and terminal processes...{}",
-        style.yellow,
-        style.bold,
-        pick_symbol("⚠️", "[PROCESS]"),
-        style.reset
-    );
-
-    let mut s = sysinfo::System::new_all().context("initialize running application inventory")?;
-    s.refresh_all();
-    let project_root = project_root
-        .canonicalize()
-        .unwrap_or_else(|_err| project_root.to_path_buf());
-
-    let mut terminated_pids = Vec::new();
-    let current_pid = std::process::id();
-
-    for (pid, process) in s.processes() {
-        let pid_str = pid.to_string();
-        let pid_val = pid_str.parse::<u32>().unwrap_or_default();
-        if pid_val == current_pid {
-            continue;
-        }
-
-        if should_terminate_running_instance(process, &project_root) {
-            let name = process.name().to_string_lossy();
-            println!(
-                "   {} Interrupted running process: {} (PID {})",
-                pick_symbol("⊖", "[-]"),
-                name,
-                pid_str
-            );
-            process.kill_with(sysinfo::Signal::Term);
-            terminated_pids.push(*pid);
-        }
-    }
-
-    if !terminated_pids.is_empty() {
-        // Wait a bit for processes to exit gracefully
-        std::thread::sleep(std::time::Duration::from_millis(800));
-
-        // Refresh and force kill if still alive
-        s.refresh_all();
-        for pid in terminated_pids {
-            if let Some(process) = s.process(pid) {
-                let name = process.name().to_string_lossy();
-                println!(
-                    "   {} Force terminating remaining process: {} (PID {})",
-                    pick_symbol("💥", "[!]"),
-                    name,
-                    pid
-                );
-                process.kill_with(sysinfo::Signal::Kill);
-            }
-        }
-    }
-
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let mut args = Args::parse();
     let _ = setup_logger("mfb.smart_build");
     let project_root = get_project_root()?;
     let style = Style::current();
-
-    // Interrupt running GUI app and child binaries if forcing full build
-    if args.all && args.force {
-        terminate_running_instances(&style, &project_root)?;
-    }
 
     // Keep patch cycles incremental; callers who need a clean rebuild opt into --force.
     if args.patch {
@@ -3463,21 +3384,6 @@ mod tests {
         )?;
         assert!(gui_needs_rebuild(root));
         Ok(())
-    }
-
-    #[test]
-    fn test_project_process_detection_requires_project_scope_for_generic_tools() {
-        let project_root = Path::new("/work/modern_format_boost");
-
-        assert!(!should_terminate_process_identity(
-            "node",
-            "/work/modern_format_boost/scripts/unrelated.js",
-            command_mentions_project(
-                "/work/modern_format_boost/scripts/unrelated.js",
-                project_root
-            ),
-        ));
-        assert!(!should_terminate_process_identity("img", "", false));
     }
 
     #[test]

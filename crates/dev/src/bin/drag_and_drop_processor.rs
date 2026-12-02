@@ -30,7 +30,8 @@ use dev::infra::ui_tokens::pick_symbol;
 use dev::infra::watch_mode::{is_watch_trigger_ext, watch_directory_with_debounce};
 
 use dev::infra::system_checks::{
-    check_system_resources, minimum_free_disk_bytes, probe_system_snapshot,
+    check_destination_volumes, check_system_resources, minimum_free_disk_bytes,
+    needs_destination_gate, output_resource_check_dir, probe_system_snapshot,
 };
 use dev::media::scope::format_bytes;
 
@@ -986,7 +987,7 @@ impl ResultMedia {
 }
 
 fn run_scheduled_workers(
-    commands: Vec<LaunchCommand>,
+    commands: impl IntoIterator<Item = LaunchCommand>,
     args: &Args,
     session: Option<&AppSession>,
     started: Instant,
@@ -1453,41 +1454,9 @@ fn merge_verification_outcome(
     Ok(())
 }
 
-fn output_resource_check_dir(output: &Path) -> Result<PathBuf> {
-    let mut candidate = output;
-    loop {
-        if candidate.as_os_str().is_empty() {
-            candidate = Path::new(".");
-        }
-        match fs::symlink_metadata(candidate) {
-            Ok(_) => {
-                let metadata = fs::metadata(candidate).with_context(|| {
-                    format!("resolve output resource directory {}", candidate.display())
-                })?;
-                anyhow::ensure!(
-                    metadata.is_dir(),
-                    "output resource path is not a directory: {}",
-                    candidate.display()
-                );
-                return Ok(candidate.to_path_buf());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                candidate = candidate.parent().with_context(|| {
-                    format!("no existing directory for output {}", output.display())
-                })?;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect output resource path {}", candidate.display())
-                });
-            }
-        }
-    }
-}
-
 fn standard_resource_directory(input: &Path, output: Option<&Path>) -> Result<PathBuf> {
     if let Some(output) = output {
-        return output_resource_check_dir(output);
+        return Ok(fs::canonicalize(output_resource_check_dir(output)?)?);
     }
     let canonical = fs::canonicalize(input)
         .with_context(|| format!("resolve input resource path {}", input.display()))?;
@@ -1508,7 +1477,9 @@ fn plan_routed_pipeline_commands(
     fail_fast: bool,
 ) -> Result<Vec<LaunchCommand>> {
     let commands = plan_routed_pipeline_commands_unbound(args, project_root, scan, fail_fast)?;
-    bind_scanned_sources(commands, scan)
+    let bound = bind_scanned_sources(commands, scan)?;
+    scan.verify_directories()?;
+    Ok(bound)
 }
 
 fn bind_scanned_sources(
@@ -1601,7 +1572,7 @@ fn plan_routed_pipeline_commands_unbound(
     let output = args
         .output
         .clone()
-        .unwrap_or_else(|| adjacent_output_dir(args));
+        .or_else(|| (!args.in_place).then(|| adjacent_output_dir(args)));
     let mut commands = Vec::new();
     let run_images = matches!(args.mode, LaunchMode::Auto | LaunchMode::Images)
         && scan.img_count > 0
@@ -1613,7 +1584,7 @@ fn plan_routed_pipeline_commands_unbound(
         for rel in &scan.routed_images {
             let mut file_args = args.clone();
             file_args.inputs = vec![target.join(rel)];
-            file_args.output = Some(output.clone());
+            file_args.output.clone_from(&output);
             file_args.base_dir = Some(target.clone());
             commands.push(rust_run_command(
                 project_root,
@@ -1627,7 +1598,7 @@ fn plan_routed_pipeline_commands_unbound(
         for rel in &scan.routed_videos {
             let mut file_args = args.clone();
             file_args.inputs = vec![target.join(rel)];
-            file_args.output = Some(output.clone());
+            file_args.output.clone_from(&output);
             file_args.base_dir = Some(target.clone());
             commands.push(rust_run_command(
                 project_root,
@@ -1640,18 +1611,38 @@ fn plan_routed_pipeline_commands_unbound(
     Ok(commands)
 }
 
+enum AdjacentVerification {
+    Verified,
+    NoOutputRequired,
+    MissingOutput,
+}
+
 fn run_post_adjacent_steps(
     args: &Args,
     project_root: &Path,
     session: &AppSession,
     scan: &ContentScan,
     summary: &mut PipelineSummary,
-) -> Result<bool> {
+) -> Result<AdjacentVerification> {
     foundation::batch_control::checkpoint()?;
     let target = args.inputs.first().context("input required")?;
     let output = adjacent_output_dir(args);
-    if !output.is_dir() {
-        return Ok(false);
+    let selected = scan.img_count > 0 || scan.vid_count > 0;
+    if output_resource_check_dir(&output)? != output {
+        return Ok(if selected {
+            AdjacentVerification::MissingOutput
+        } else {
+            AdjacentVerification::NoOutputRequired
+        });
+    }
+    // A previously absent output can appear between admission and this conditional sync.
+    if !selected {
+        let (_, free) = dev::infra::system_checks::volume_capacity(&fs::canonicalize(&output)?)?;
+        dev::infra::system_checks::require_disk_capacity(
+            &output,
+            free,
+            minimum_free_disk_bytes(0)?,
+        )?;
     }
     finalize_handoff_preservation(target, &output, session)?;
     sync_non_media_files(
@@ -1684,7 +1675,7 @@ fn run_post_adjacent_steps(
     )?;
     session.record_history_verification(&verify, target, &output, None)?;
     merge_verification_outcome(summary, &verify)?;
-    Ok(true)
+    Ok(AdjacentVerification::Verified)
 }
 
 fn finish_standard_workers(
@@ -1716,7 +1707,8 @@ fn finish_standard_workers(
                 continue;
             }
             match run_post_adjacent_steps(plan, project_root, session, scan, summary) {
-                Ok(verified) => incomplete |= !verified,
+                Ok(AdjacentVerification::MissingOutput) => incomplete = true,
+                Ok(AdjacentVerification::Verified | AdjacentVerification::NoOutputRequired) => {}
                 Err(error) => {
                     incomplete = true;
                     if drag_drop_error_should_abort(error_mode, &error) {
@@ -2744,13 +2736,19 @@ fn rust_run_command(
         }
         _ => {}
     }
-    Ok(
-        LaunchCommand::from_argv(command)?.with_error_mode(match bin {
-            "img" => args.img_error_mode,
-            "vid" => args.vid_error_mode,
-            _ => None,
-        }),
-    )
+    let mut launch = LaunchCommand::from_argv(command)?.with_error_mode(match bin {
+        "img" => args.img_error_mode,
+        "vid" => args.vid_error_mode,
+        _ => None,
+    });
+    if matches!(bin, "img" | "vid") {
+        launch.bind_standard_target(
+            args.output.as_deref(),
+            args.base_dir.as_deref(),
+            args.in_place,
+        );
+    }
+    Ok(launch)
 }
 
 fn plan_auto_file(project_root: &Path, args: &Args, input: &Path) -> Result<LaunchCommand> {
@@ -3126,7 +3124,16 @@ fn run_with_history(
         session,
         || {
             Ok(RunContext {
-                inputs: args.inputs.clone(),
+                // The multi-input plan records an absolute selected root for each worker.
+                // Use the same identities in its enclosing run, including relative selections.
+                inputs: if mode_uses_standard_pipeline(&args.mode) && args.inputs.len() > 1 {
+                    args.inputs
+                        .iter()
+                        .map(std::path::absolute)
+                        .collect::<io::Result<_>>()?
+                } else {
+                    args.inputs.clone()
+                },
                 output: args.output.clone(),
                 backup: args.backup.clone(),
                 mode: if args.mode == LaunchMode::FastVid {
@@ -3188,6 +3195,11 @@ fn run_drag_drop_inner(
     let (image_error_mode, video_error_mode) = standard_error_modes(args)?;
 
     if let Some(marker) = fast_img_cleanup_recovery_for_run(args)? {
+        // Explicit cleanup recovery is already scoped to the saved delivery;
+        // unlike ordinary Continue it takes no current naming preferences.
+        if !args.recover_photos_cleanup {
+            foundation::fast_img::validate_saved_delivery(&marker, &failed_retry_delivery(args)?)?;
+        }
         let session =
             session.context("Fast IMG cleanup recovery requires an application session")?;
         let mut summary = PipelineSummary::default();
@@ -3260,15 +3272,19 @@ fn run_drag_drop_inner(
         verify_database_mandatory(&root)?;
     }
 
-    if let (Some(scan), false) = (&scan, args.dry_run) {
-        if scan.img_count > 0 || scan.vid_count > 0 {
-            let minimum = minimum_free_disk_bytes(scan.media_total_size)?;
-            for plan in plans {
-                let output = plan.output.as_deref().filter(|_| !plan.in_place);
-                let directory = standard_resource_directory(&plan.inputs[0], output)?;
-                check_system_resources(&directory, minimum)?;
+    if !scans.is_empty() && !args.dry_run {
+        let mut demands = Vec::new();
+        for (plan, scan) in plans.iter().zip(&scans) {
+            let input = &plan.inputs[0];
+            let output = plan.output.as_deref().filter(|_| !plan.in_place);
+            if needs_destination_gate(scan.img_count > 0 || scan.vid_count > 0, input, output)? {
+                demands.push((
+                    standard_resource_directory(input, output)?,
+                    scan.media_total_size,
+                ));
             }
         }
+        check_destination_volumes(&demands)?;
     } else if !args.dry_run
         && !args.inputs.is_empty()
         && !args.uses_checkpoint()
@@ -3279,7 +3295,7 @@ fn run_drag_drop_inner(
 
     let error_mode = BatchErrorMode::current();
     let fail_fast = routing_fail_fast(args, image_error_mode, video_error_mode);
-    let command_groups = if !scans.is_empty() {
+    let mut command_groups = if !scans.is_empty() {
         plans
             .iter()
             .zip(&scans)
@@ -3291,6 +3307,12 @@ fn run_drag_drop_inner(
             .map(|plan| plan_cli_invocations(plan, &root, session))
             .collect::<Result<Vec<_>>>()?
     };
+
+    if !scans.is_empty()
+        && let Some(session) = session
+    {
+        dev::app::worker::persist_standard_file_plans(&mut command_groups, session)?;
+    }
 
     if !args.retry
         && !args.resume
@@ -3600,17 +3622,35 @@ fn run_drag_drop_inner(
     } else {
         let mut completed_workers = Vec::with_capacity(command_groups.len());
         let scheduled = (|| {
-            for (index, commands) in command_groups.into_iter().enumerate() {
+            let mut groups = command_groups.into_iter().enumerate();
+            while let Some((index, commands)) = groups.next() {
                 let scoped = input_audit_session(session, index, plans.len());
-                let recoverable = run_scheduled_workers(
-                    commands,
+                let mut pending = commands.into_iter();
+                let outcome = run_scheduled_workers(
+                    &mut pending,
                     args,
                     scoped.as_ref(),
                     started,
                     error_mode,
                     (image_error_mode, video_error_mode),
                     &mut summary,
-                )?;
+                );
+                let recoverable = match outcome {
+                    Ok(recoverable) => recoverable,
+                    Err(cause) => {
+                        if let Some(session) = session {
+                            let remaining = pending.chain(groups.flat_map(|(_, group)| group));
+                            if let Err(error) =
+                                dev::app::worker::record_undispatched_file_plans(remaining, session)
+                            {
+                                return Err(cause.context(format!(
+                                    "could not record the undispatched media queue: {error:#}"
+                                )));
+                            }
+                        }
+                        return Err(cause);
+                    }
+                };
                 completed_workers.push(recoverable.is_none());
                 first_error = first_error.take().or(recoverable);
             }
@@ -3990,6 +4030,7 @@ fn inspect_routing_plan(
         "backup and Photos recovery selections are not applicable to standard routing plans"
     );
     validate_media_options(args)?;
+    let mut observed_volumes = std::collections::BTreeMap::new();
     let plans = standard_input_plans(args)?
         .iter()
         .map(|plan| {
@@ -4006,8 +4047,10 @@ fn inspect_routing_plan(
             )?;
             use dev::infra::preflight_plan::StorageObservation;
             let output = plan.output.as_deref().filter(|_| !plan.in_place);
-            routing.storage =
-                StorageObservation::observe(standard_resource_directory(input, output));
+            routing.storage = StorageObservation::observe_destination(
+                standard_resource_directory(input, output),
+                &mut observed_volumes,
+            );
             Ok(routing)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -4195,28 +4238,41 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             Err(error) => return Err(error.into()),
         };
     let mut requested_delivery = None;
-    let mut matches_delivery = |context: &FailedRetryContext| -> Result<bool> {
-        if requested_delivery.is_none() {
-            requested_delivery = Some(failed_retry_delivery(args)?);
+    let mut delivery_conflict = |marker: &foundation::pipeline::verification::WorkingCopyMarker,
+                                 context: Option<&FailedRetryContext>|
+     -> Result<Option<&'static str>> {
+        let requested = match &mut requested_delivery {
+            Some(requested) => requested,
+            None => requested_delivery.insert(failed_retry_delivery(args)?),
+        };
+        if let Some(context) = context {
+            return Ok((requested != context.requested_delivery()).then_some(
+                "Existing failed retry has a different requested delivery target; no task was reused or reset"
+            ));
         }
-        Ok(requested_delivery.as_ref() == Some(context.requested_delivery()))
+        Ok(foundation::fast_img::saved_delivery_conflict(
+            marker, requested,
+        )?)
     };
     let previous_context = saved_previous
         .map(|marker| failed_retry_context(&marker.working_copy))
         .transpose()?
         .flatten();
-    let previous_delivery_conflict = if let Some(context) = &previous_context
+    let conflict = if let Some(marker) = saved_previous
         && !args.retry_failed
         && !args.no_resume
+        && !args.recover_photos_cleanup
     {
-        !matches_delivery(context)?
+        delivery_conflict(marker, previous_context.as_ref())?
     } else {
-        false
+        None
     };
-    anyhow::ensure!(
-        !previous_delivery_conflict || (decision == "automatic" && fresh_output.is_some()),
-        "Existing failed retry has a different requested delivery target; no task was reused or reset"
-    );
+    if let Some(reason) = conflict
+        && (decision != "automatic" || fresh_output.is_none())
+    {
+        bail!("{reason}");
+    }
+    let previous_delivery_conflict = conflict.is_some();
     let previous = saved_previous.map(|marker| serde_json::json!({
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
@@ -4259,52 +4315,58 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             "filesystem_only"
         });
     }
-    let failed_only = failed_parent.as_ref().map(|parent| -> Result<_> {
-        let path = parent.child_working_copy();
-        let current = match fs::symlink_metadata(path) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("inspect prospective failed-only output"),
-        };
-        let state = if current.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
-            occupied.entry(path.to_owned()).or_insert("filesystem_only");
-            "conflict"
-        } else {
-            match read_marker(path) {
-                Ok(child) => {
-                    occupied.insert(path.to_owned(), "saved_task");
-                    let matches = match failed_retry_context(path)? {
-                        Some(context) if context.parent() == parent.marker() => {
-                            let matches = matches_delivery(&context)?;
-                            anyhow::ensure!(
-                                matches || !args.retry_failed,
-                                "Existing failed retry has a different requested delivery target; no task was reused or reset"
-                            );
-                            matches
+    let failed_only = failed_parent
+        .as_ref()
+        .map(|parent| -> Result<_> {
+            let path = parent.child_working_copy();
+            let current = match fs::symlink_metadata(path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("inspect prospective failed-only output"),
+            };
+            let state = if current.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
+                occupied.entry(path.to_owned()).or_insert("filesystem_only");
+                "conflict"
+            } else {
+                match read_marker(path) {
+                    Ok(child) => {
+                        occupied.insert(path.to_owned(), "saved_task");
+                        let matches = match failed_retry_context(path)? {
+                            Some(context) if context.parent() == parent.marker() => {
+                                let conflict = delivery_conflict(&child, Some(&context))?;
+                                if let Some(reason) = conflict
+                                    && args.retry_failed
+                                {
+                                    bail!("{reason}");
+                                }
+                                conflict.is_none()
+                            }
+                            _ => false,
+                        };
+                        if !matches {
+                            "conflict"
+                        } else if child.is_terminal() {
+                            "completed"
+                        } else {
+                            "existing"
                         }
-                        _ => false,
-                    };
-                    if !matches {
-                        "conflict"
-                    } else if child.is_terminal() {
-                        "completed"
-                    } else {
-                        "existing"
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if current.is_some() {
+                            occupied.insert(path.to_owned(), "filesystem_only");
+                            "conflict"
+                        } else {
+                            "available"
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).context("read prospective failed-only checkpoint");
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if current.is_some() {
-                        occupied.insert(path.to_owned(), "filesystem_only");
-                        "conflict"
-                    } else {
-                        "available"
-                    }
-                }
-                Err(error) => return Err(error).context("read prospective failed-only checkpoint"),
-            }
-        };
-        Ok(serde_json::json!({"output_path": path, "state": state}))
-    }).transpose()?;
+            };
+            Ok(serde_json::json!({"output_path": path, "state": state}))
+        })
+        .transpose()?;
     let proposed = if args.retry_failed {
         anyhow::ensure!(
             fresh_unavailable_reason.is_none()
@@ -5480,7 +5542,10 @@ mod tests {
         let report = inspect_fast_img_retry_plan(&plan)?;
         assert_eq!(report["kind"], "fast_img_retry_plan");
         assert_eq!(report["previous"]["output_path"].as_str(), output.to_str());
-        assert_eq!(report["proposed_output"].as_str(), output.to_str());
+        assert_eq!(report["previous"]["delivery_conflict"], true);
+        assert_eq!(report["proposed_output"], report["fresh_output"]);
+        assert_ne!(report["proposed_output"].as_str(), output.to_str());
+        assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
         Ok(())
     }
 
@@ -5615,6 +5680,106 @@ mod tests {
         assert_eq!(report["failed_only"]["state"], "conflict");
         assert_eq!(fs::read(child)?, b"preserve this unmanaged child path");
         assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_img_conflict_preview_protects_ordinary_photos_delivery() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::common_utils::EnvGuard;
+        use foundation::pipeline::verification::{
+            FastImgStageName, WorkingCopyMarker, write_marker_atomic,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let state = root.join("state");
+        let _state = EnvGuard::set(
+            foundation::constants::ENV_MFB_HOME_ROOT,
+            state.to_str().unwrap(),
+        );
+        let source = root.join("sample");
+        let output = root.join("sample_optimized");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let file = source.join("synthetic.jpg");
+        fs::write(&file, b"retained synthetic source")?;
+        let library = root.join("Saved.photoslibrary");
+        let other = root.join("Other.photoslibrary");
+        for path in [&library, &other] {
+            fs::create_dir_all(path.join("database"))?;
+            fs::write(
+                path.join("database/Photos.sqlite"),
+                b"synthetic path identity",
+            )?;
+        }
+        let _library = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", library.to_str().unwrap());
+        let mut args = Args::try_parse_from([
+            "pemia",
+            "--mode",
+            "fast-img",
+            "--plan-json",
+            "--shortest-path",
+            "--photos-album-name",
+            "Archive A",
+        ])?;
+        args.inputs = vec![source.clone()];
+        let mut marker = WorkingCopyMarker::new(source, output.clone(), 1);
+        marker.stage = FastImgStageName::Importing;
+        marker.photos_import_naming_policy = Some(r#"[null,"Archive A",true]"#.into());
+        marker.photos_library_path = Some(library);
+        write_marker_atomic(&marker)?;
+
+        let same = inspect_fast_img_retry_plan(&args)?;
+        assert_eq!(same["previous"]["delivery_conflict"], false);
+        assert_eq!(same["proposed_output"].as_str(), output.to_str());
+        let conflict = |args: &Args, cause: &str| -> Result<()> {
+            let auto = inspect_fast_img_retry_plan(args)?;
+            assert!(auto["previous"]["failed_retry_parent_output"].is_null());
+            assert_eq!(auto["previous"]["delivery_conflict"], true);
+            assert_eq!(auto["proposed_output"], auto["fresh_output"]);
+            let fresh = PathBuf::from(auto["fresh_output"].as_str().unwrap());
+            assert_ne!(fresh, output);
+            assert!(!fresh.exists());
+            let mut selection = args.clone();
+            selection.resume = true;
+            selection.output = Some(output.clone());
+            assert!(
+                format!("{:#}", inspect_fast_img_retry_plan(&selection).unwrap_err())
+                    .contains(cause)
+            );
+            selection.resume = false;
+            selection.no_resume = true;
+            selection.output = Some(fresh.clone());
+            assert_eq!(
+                inspect_fast_img_retry_plan(&selection)?["proposed_output"].as_str(),
+                fresh.to_str()
+            );
+            assert!(!fresh.exists());
+            assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+            assert_eq!(fs::read(&file)?, b"retained synthetic source");
+            Ok(())
+        };
+        let mut local = args.clone();
+        local.shortest_path = false;
+        conflict(&local, "cannot be continued as local delivery")?;
+        {
+            let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other.to_str().unwrap());
+            conflict(&args, "library binding mismatch")?;
+        }
+        let mut changed_album = Args::try_parse_from([
+            "pemia",
+            "--mode",
+            "fast-img",
+            "--plan-json",
+            "--shortest-path",
+            "--photos-album-name",
+            "Archive B",
+        ])?;
+        changed_album.inputs = args.inputs;
+        conflict(&changed_album, "naming policy changed")?;
         Ok(())
     }
 
@@ -5792,9 +5957,12 @@ mod tests {
         let mut args = Args::try_parse_from(["mfb", "--plan-json", "--mode", "auto"]).unwrap();
         args.inputs = vec![first.clone(), second.clone()];
         let plan = inspect_routing_plan(&args, || Ok(temp.path().to_path_buf())).unwrap();
-        assert_eq!(plan.schema_version, 6);
+        assert_eq!(plan.schema_version, 8);
+        #[cfg(not(unix))]
+        assert_eq!(plan.plans[0].disk_admission.minimum(), None);
+        #[cfg(unix)]
         assert_eq!(
-            plan.launcher_minimum_free_bytes,
+            plan.plans[0].disk_admission.minimum(),
             Some(2_147_483_648 + plan.plans[0].selected_media_bytes)
         );
         let scratch = plan.scratch_storage.unwrap();
@@ -5830,8 +5998,9 @@ mod tests {
             inspect_routing_plan(&args, || panic!("no scratch probe without selected media"))
                 .unwrap();
         assert!(filtered.workers.is_empty());
-        assert_eq!(filtered.launcher_minimum_free_bytes, None);
+        assert_eq!(filtered.plans[0].disk_admission.minimum(), None);
         assert!(filtered.scratch_storage.is_none());
+        assert!(filtered.host_memory.is_none());
         assert_eq!(filtered.plans[0].filtered_media, 1);
         args.mode = LaunchMode::FastImg;
         assert!(
@@ -5868,8 +6037,11 @@ mod tests {
             report.plans[0].storage_scope,
             dev::infra::preflight_plan::StorageScope::Input
         );
+        #[cfg(not(unix))]
+        assert_eq!(report.plans[0].disk_admission.minimum(), None);
+        #[cfg(unix)]
         assert_eq!(
-            report.launcher_minimum_free_bytes,
+            report.plans[0].disk_admission.minimum(),
             Some(2_147_483_648 + u64::try_from(image.len())?)
         );
         #[cfg(unix)]
@@ -5988,9 +6160,14 @@ mod tests {
                 .unwrap();
         let mut args = Args::try_parse_from(["mfb", "--mode", "images"]).unwrap();
         args.inputs = vec![temp.path().to_path_buf()];
-        for fail_fast in [false, true] {
-            let commands =
-                plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast).unwrap();
+        let plans = [false, true].map(|fail_fast| {
+            plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast).unwrap()
+        });
+        fs::write(temp.path().join("late.bin"), b"\xff\xd8\xff\xe0late").unwrap();
+        for (commands, fail_fast) in plans.iter().zip([false, true]) {
+            let error = plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast)
+                .expect_err("a changed directory must invalidate the earlier inventory");
+            assert!(format!("{error:#}").contains("source directory changed"));
             assert_eq!(commands.len(), 2);
             assert_eq!(
                 commands
@@ -5999,7 +6176,6 @@ mod tests {
                     .sum::<usize>(),
                 2
             );
-            fs::write(temp.path().join("late.bin"), b"\xff\xd8\xff\xe0late").unwrap();
             for command in commands {
                 assert_ne!(Path::new(&command.args[1]), temp.path());
                 assert!(!command.args[1].ends_with("late.bin"));
@@ -6013,7 +6189,7 @@ mod tests {
                     Path::new(&command.args[1]),
                 )
                 .unwrap();
-                for source in command.sources {
+                for source in &command.sources {
                     source.verify_unchanged().unwrap();
                 }
             }
@@ -6031,11 +6207,10 @@ mod tests {
                 .is_empty()
         );
         fs::write(temp.path().join("first.bin"), b"changed").unwrap();
-        let commands =
-            plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false).unwrap();
         assert!(
-            commands
+            plans
                 .iter()
+                .flatten()
                 .flat_map(|command| &command.sources)
                 .any(|source| source.verify_unchanged().is_err())
         );
@@ -6161,6 +6336,223 @@ mod tests {
                     .map(|payload| serde_json::from_str(payload).unwrap())
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_media_plans_are_atomic_and_bind_unattempted_files() {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        let session = AppSession::start_in(&temp.path().join("logs"))
+            .unwrap()
+            .for_run()
+            .unwrap();
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("first.bin"), b"\xff\xd8\xff\xe0synthetic").unwrap();
+        fs::write(
+            input.join("second.bin"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )
+        .unwrap();
+        let worker = temp.path().join("img");
+        let video_worker = temp.path().join("vid");
+        std::os::unix::fs::symlink("/usr/bin/false", &video_worker).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", &worker).unwrap();
+        let mut args = Args::try_parse_from(["mfb", "--mode", "auto"]).unwrap();
+        args.inputs = vec![input.clone()];
+        args.output = Some(output.clone());
+        let scan = dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::Both).unwrap();
+        let mut in_place = args.clone();
+        in_place.in_place = true;
+        in_place.output = None;
+        let in_place_commands =
+            plan_routed_pipeline_commands(&in_place, temp.path(), &scan, true).unwrap();
+        assert!(
+            in_place_commands
+                .iter()
+                .all(|command| command.args.iter().any(|s| s == "--in-place")
+                    && command.args.iter().all(|s| s != "--output"))
+        );
+        let mut commands = plan_routed_pipeline_commands(&args, temp.path(), &scan, true).unwrap();
+        for command in &mut commands {
+            command.program = if command.pipeline_label() == "IMG" {
+                worker.clone()
+            } else {
+                video_worker.clone()
+            };
+        }
+        let mut groups = vec![commands.clone()];
+        let db = rusqlite::Connection::open(
+            session
+                .log_dir()
+                .join(dev::infra::history_store::HISTORY_DATABASE),
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON history_events
+            WHEN NEW.event LIKE 'MFB_HISTORY_FILE_PLAN=%' AND instr(NEW.event,'second.bin') > 0
+            BEGIN SELECT RAISE(ABORT,'synthetic plan failure'); END;",
+        )
+        .unwrap();
+        let error = persist_standard_file_plans(&mut groups, &session).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("synthetic plan failure"),
+            "{error:#}"
+        );
+        assert!(history_payloads(&session, "MFB_HISTORY_FILE_PLAN").is_empty());
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        assert!(!output.exists());
+        db.execute_batch("DROP TRIGGER reject_second;").unwrap();
+
+        let mut groups = vec![commands];
+        persist_standard_file_plans(&mut groups, &session).unwrap();
+        let plans = history_payloads(&session, "MFB_HISTORY_FILE_PLAN");
+        assert_eq!(plans.len(), 2);
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        for (index, (command, plan)) in groups[0].iter().zip(&plans).enumerate() {
+            let source = &command.sources[0];
+            assert_eq!(plan["queue_index"], index);
+            assert_eq!(plan["queue_total"], 2);
+            assert_eq!(plan["run_id"], session.run_id().unwrap());
+            assert_eq!(plan["schema_version"], 2);
+            assert_eq!(plan["pipeline"], ["img", "vid"][index]);
+            assert_eq!(
+                plan["action"],
+                [
+                    dev::infra::preflight_plan::SUBMIT_IMG,
+                    dev::infra::preflight_plan::SUBMIT_VID
+                ][index]
+            );
+            assert_eq!(plan["source"]["content_blake3"], source.content_blake3());
+            assert_eq!(plan["source"]["source"], source.path().to_str().unwrap());
+            assert_eq!(plan["target"]["output_directory"], output.to_str().unwrap());
+            assert_eq!(plan["target"]["base_directory"], input.to_str().unwrap());
+            assert_eq!(plan["target"]["in_place"], false);
+        }
+        assert_ne!(plans[0]["invocation_id"], plans[1]["invocation_id"]);
+        assert!(record_undispatched_file_plans(groups[0][..1].iter().cloned(), &session).is_err());
+        assert!(
+            record_undispatched_file_plans(
+                groups[0].clone().into_iter(),
+                &session.for_run().unwrap()
+            )
+            .is_err()
+        );
+        let mut changed = groups[0][0].clone();
+        changed.args.push("--in-place".to_owned());
+        assert!(changed.invocation(&session).is_err());
+        assert!(
+            groups[0][0]
+                .invocation(&session.for_run().unwrap())
+                .is_err()
+        );
+        let mode = BatchErrorMode::FailFast;
+        let mut pending = groups.pop().unwrap().into_iter();
+        let result = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&session),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut PipelineSummary::default(),
+        );
+        assert!(result.is_err());
+        assert!(history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP").is_empty());
+        record_undispatched_file_plans(pending, &session).unwrap();
+        record_undispatched_file_plans(std::iter::empty(), &session).unwrap();
+        let stops = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["first_index"], 1);
+        assert_eq!(stops[0]["queue_total"], 2);
+        assert_eq!(stops[0]["scope"], "undispatched_standard_media_tail");
+        assert_eq!(stops[0]["run_id"], plans[0]["run_id"]);
+        let suffix = format!(
+            "{}\0{}\0",
+            plans[1]["invocation_id"].as_str().unwrap(),
+            plans[1]["arguments_sha256"].as_str().unwrap()
+        );
+        use sha2::Digest as _;
+        let recorded = stops[0]["tail_sha256"].as_str().unwrap();
+        assert_eq!(recorded.len(), 64);
+        for (pair, expected) in recorded
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(sha2::Sha256::digest(suffix.as_bytes()))
+        {
+            assert_eq!(
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
+                expected
+            );
+        }
+        let requests = history_payloads(&session, "MFB_HISTORY_INVOCATION");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["invocation_id"], plans[0]["invocation_id"]);
+        assert_eq!(
+            requests[0]["plan_arguments_sha256"],
+            plans[0]["arguments_sha256"]
+        );
+        let observed = history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION");
+        assert_eq!(
+            observed
+                .iter()
+                .map(|e| e["state"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["spawned", "exited"]
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|e| e["invocation_id"] == requests[0]["invocation_id"])
+        );
+        // A real OS permission error occurs after the request was recorded but before any PID exists.
+        let denied = AppSession::start_in(&temp.path().join("denied-logs"))
+            .unwrap()
+            .for_run()
+            .unwrap();
+        fs::remove_file(&worker).unwrap();
+        fs::write(&worker, b"synthetic non-executable").unwrap();
+        let mut commands = plan_routed_pipeline_commands(&args, temp.path(), &scan, true).unwrap();
+        for command in &mut commands {
+            command.program = if command.pipeline_label() == "IMG" {
+                worker.clone()
+            } else {
+                video_worker.clone()
+            };
+        }
+        let mut groups = vec![commands];
+        persist_standard_file_plans(&mut groups, &denied).unwrap();
+        let mut pending = groups.pop().unwrap().into_iter();
+        let error = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&denied),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut PipelineSummary::default(),
+        )
+        .unwrap_err();
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        }));
+        record_undispatched_file_plans(pending, &denied).unwrap();
+        assert_eq!(history_payloads(&denied, "MFB_HISTORY_INVOCATION").len(), 1);
+        assert!(history_payloads(&denied, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+        assert_eq!(
+            history_payloads(&denied, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+            1
+        );
+        for source in &scan.entries {
+            source.source.verify_unchanged().unwrap();
+        }
+        assert!(!output.exists());
     }
 
     fn synthetic_config_marker(pipeline: &str) -> serde_json::Value {
@@ -6640,6 +7032,17 @@ mod tests {
         let payload = history_summary_payload(&summary);
         assert_eq!(payload["img"]["succeeded"], 7);
         assert_eq!(payload["integrity"]["issue_count"], 4);
+        for (status, expected) in [(-1, None), (0, Some(0)), (130, Some(130))] {
+            summary.img.exit_code = status;
+            assert_eq!(
+                history_summary_payload(&summary)["img"]["exit_code"],
+                serde_json::json!(expected)
+            );
+            let line = batch_result_line("img", &summary.img);
+            let live: serde_json::Value =
+                serde_json::from_str(line.strip_prefix("MFB_BATCH_RESULT=").unwrap()).unwrap();
+            assert_eq!(live["exit_code"], serde_json::json!(expected));
+        }
         summary.img.succeeded = usize::MAX;
         assert!(history_summary_payload(&summary)["img"]["succeeded"].is_null());
     }
@@ -8838,6 +9241,75 @@ mod tests {
             !source.exists(),
             "reused references must not recreate or inspect missing media roots"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_adjacent_input_does_not_erase_completed_verification() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use dev::infra::drag_drop::VerifyOutcome;
+        let temp = tempfile::tempdir()?;
+        let active = temp.path().join("active.jpg");
+        let verified = temp.path().join("verified.jpg");
+        fs::write(&active, b"synthetic steady content")?;
+        fs::copy(&active, &verified)?;
+        let matched = blake3::hash(&fs::read(&active)?) == blake3::hash(&fs::read(&verified)?);
+        assert!(matched);
+        let mut summary = PipelineSummary::default();
+        merge_verification_outcome(
+            &mut summary,
+            &VerifyOutcome {
+                warnings: Some(!matched),
+                ..VerifyOutcome::default()
+            },
+        )?;
+        let source = temp.path().join("filtered");
+        fs::create_dir(&source)?;
+        fs::write(source.join("details.txt"), b"retained")?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+        args.inputs = vec![source.clone()];
+        args.output = Some(temp.path().join("unused"));
+        let session = AppSession::start_in(temp.path())?.for_run()?;
+        let scans = scan_standard_inputs(std::slice::from_ref(&args), None)?;
+        let finish = |summary: &mut PipelineSummary, completed: bool| {
+            finish_standard_workers(
+                temp.path(),
+                Some(&session),
+                std::slice::from_ref(&args),
+                &scans,
+                &[completed],
+                summary,
+                BatchErrorMode::LogAndContinue,
+            )
+        };
+        finish(&mut summary, true)?;
+        assert_eq!(summary.integrity_state, Some("CLEAN"));
+        finish(&mut summary, false)?;
+        assert_eq!(summary.integrity_state, None);
+        finish(&mut summary, true)?;
+        assert_eq!(summary.integrity_state, None);
+        assert!(!args.output.as_ref().unwrap().exists());
+        assert_eq!(fs::read(source.join("details.txt"))?, b"retained");
+        let mut selected_scan = ContentScan {
+            img_count: 1,
+            ..ContentScan::default()
+        };
+        assert!(matches!(
+            run_post_adjacent_steps(&args, temp.path(), &session, &selected_scan, &mut summary)?,
+            AdjacentVerification::MissingOutput
+        ));
+        assert_eq!(summary.integrity_state, None);
+        selected_scan.img_count = 0;
+        let output = args.output.as_ref().unwrap();
+        fs::write(output, b"unexpected file")?;
+        assert!(
+            run_post_adjacent_steps(&args, temp.path(), &session, &selected_scan, &mut summary)
+                .is_err()
+        );
+        assert_eq!(fs::read(output)?, b"unexpected file");
+        assert_eq!(summary.integrity_state, None);
         Ok(())
     }
 

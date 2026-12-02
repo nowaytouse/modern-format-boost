@@ -1314,6 +1314,9 @@ fn cache_status_with_options(
             }
             add_fast_img_state_namespace(&snapshot, &mut status.namespaces, fast_img_rows)?;
             snapshot.commit()?;
+        } else {
+            // The initial location check and the filesystem observation can race a move.
+            core_store_for_cache(cache_dir)?;
         }
         if let Some(cache) = &mut cache {
             phase = "rebuildable_cache";
@@ -1352,7 +1355,11 @@ fn cache_status_with_options(
     if let Err(error) = inspection {
         if let Some(integrity) = &mut status.integrity {
             integrity.status = "error";
+            if error.is::<foundation::mfb_sqlite_store::MissingCoreDatabase>() {
+                phase = "core_database_missing";
+            }
             integrity.issue(phase, match phase {
+                "core_database_missing" => "The previously initialized Core database is missing. Restore the verified original database before continuing.",
                 "schema" => "The store schema is missing, unreadable, or unsupported; inspection could not complete.",
                 "store_open" => "The store could not be opened read-only; inspection could not complete.",
                 "rebuildable_cache" => "The dedicated cache could not be verified; its files were retained.",
@@ -2744,7 +2751,8 @@ mod tests {
         let (cache, conn, _marker) = fast_img_state_fixture(&root);
         // Reproduce the exact previous release shape using only disposable data.
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -2903,7 +2911,8 @@ mod tests {
         assert!(!namespaces[0].rebuildable);
 
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -3903,6 +3912,28 @@ mod tests {
         symlink(&outside, cache.join("mfb_store.sqlite")).unwrap();
         assert!(purge_local_cache(&cache, None).is_err());
         assert_eq!(fs::read(outside).unwrap(), b"do not touch");
+    }
+
+    #[test]
+    fn integrity_identifies_a_missing_registered_core_without_disclosing_paths() -> Result<()> {
+        let Some(fixture) = fast_img_state_test_root() else {
+            return Ok(());
+        };
+        let root = fixture.join("mfb-state");
+        foundation::mfb_sqlite_store::blob_put("checkpoint", "synthetic", 1, None, b"saved")?;
+        let database = foundation::mfb_sqlite_store::formal_store_path_at(&root)?;
+        let held = fixture.join("held-core.sqlite");
+        fs::rename(&database, &held)?;
+        let integrity = cache_status_with_integrity(&root.join("cache"), true)?
+            .integrity
+            .context("missing integrity report")?;
+        assert_eq!(integrity.status, "error");
+        assert_eq!(integrity.issues.len(), 1);
+        let issue = &integrity.issues[0];
+        assert_eq!(issue.code, "core_database_missing");
+        assert!(!issue.message.contains(fixture.to_str().unwrap()));
+        assert!(!database.exists() && held.is_file());
+        Ok(())
     }
 
     #[cfg(unix)]

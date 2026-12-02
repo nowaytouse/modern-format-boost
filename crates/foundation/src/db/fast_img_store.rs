@@ -23,6 +23,7 @@ pub use crate::pipeline::verification::{
 
 mod admission;
 mod cleanup;
+mod final_decode;
 mod finish;
 mod jpeg_execution;
 mod migration;
@@ -41,9 +42,13 @@ pub use crate::mfb_sqlite_store::{
 };
 pub use admission::{
     FastImgAdmissionPlan, FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
-    initialize_with_admission, read_admission_plan, verify_single_source_scope,
+    admitted_primary_aae, initialize_with_admission, read_admission_plan,
+    verify_single_source_scope,
 };
-pub use cleanup::{PrimaryCleanupJournal, PrimaryCleanupScope, validate_primary_cleanup_resume};
+pub use cleanup::{
+    PrimaryCleanupJournal, PrimaryCleanupScope, exists as cleanup_entry_exists,
+    has_started_local_cleanup, validate_primary_cleanup_resume,
+};
 pub use finish::{
     FailedRetryFinishSnapshot, finalize_failed_retry_finish, inspect_failed_retry_finish,
     resolve_failed_retry_child_for_source,
@@ -51,9 +56,9 @@ pub use finish::{
 pub use jpeg_execution::{
     AVIF_EXECUTION_SCHEMA_VERSION, AvifEncoderInvocation, AvifExecutionReceipt,
     AvifExecutionReceiptPage, EXECUTION_TABLES, EncoderExecutionReceiptPage,
-    JPEG_EXECUTION_SCHEMA_VERSION, JpegEncoderInvocation, JpegExecutionAttempt,
-    JpegExecutionReceipt, JpegExecutionReceiptPage, ReconstructedJpegExecution,
-    read_avif_execution_receipt_page, read_jpeg_execution_receipt_page,
+    JPEG_EXECUTION_SCHEMA_VERSION, JpegDecoderInvocation, JpegEncoderInvocation,
+    JpegExecutionAttempt, JpegExecutionReceipt, JpegExecutionReceiptPage,
+    ReconstructedJpegExecution, read_avif_execution_receipt_page, read_jpeg_execution_receipt_page,
     read_jpeg_execution_receipts_for_source, write_marker_with_avif_execution,
     write_marker_with_jpeg_execution, write_marker_with_reconstructed_jpeg_execution,
 };
@@ -61,7 +66,8 @@ pub use primary_result::{
     PrimaryResultEvidence, PrimaryResultObservation, write_marker_with_primary_result,
 };
 pub use publication::{
-    PendingPublication, forget_publication, pending_publications, prepare_publication,
+    PUBLICATION_STAGE_PREFIX, PendingPublication, forget_publication, pending_publications,
+    prepare_publication,
 };
 pub use retry::{
     FailedRetryAdmission, FailedRetryContext, FailedRetryDeliveryIntent, FailedRetryParent,
@@ -350,7 +356,6 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
     // Parse the typed header before editing its collections: duplicate or future
     // members must not disappear through a generic JSON object conversion.
     let parsed: WorkingCopyMarker = serde_json::from_slice(&header.bytes)?;
-    validate_marker_structure(&parsed)?;
     ensure!(
         parsed.working_copy == Path::new(&header.wc) && parsed.src_dir == Path::new(&header.source),
         "Fast IMG header paths disagree with their authoritative SQL locators"
@@ -573,6 +578,7 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
         value[field] = serde_json::to_value(assets)?;
     }
     let marker: WorkingCopyMarker = serde_json::from_value(value)?;
+    // Cross-references such as unsent request ordinals need the normalized rows.
     validate_marker_structure(&marker)?;
     admission::validate_row_presence(conn, key, &marker, version)?;
     cleanup::validate_rows(conn, key, &marker)?;
@@ -623,12 +629,16 @@ fn photos_uncertainty_evidence(
         .photos_submission_history()
         .context("Photos uncertainty evidence lacks its owning submission history")?;
     let mut observed = Vec::with_capacity(saved.len());
-    for intent in &history.intents {
+    for (ordinal, intent) in history.intents.iter().enumerate() {
         if !matches!(intent.backend, PhotosSubmissionBackend::Applescript { .. }) {
             continue;
         }
         let request_key = request_identity(&intent.backend)?;
         if let Some(digest) = saved.get(&request_key) {
+            ensure!(
+                !history.confirmed_unsent.contains(&ordinal),
+                "Photos request is both armed and confirmed unsent"
+            );
             ensure!(
                 digest.as_slice() == blake3::hash(&canonical_bytes(intent)?).as_bytes(),
                 "Photos uncertainty evidence no longer matches its exact submission intent"
@@ -719,7 +729,9 @@ pub(crate) fn arm_photos_submission(
              WHERE t.task_key=?1 AND t.working_copy=?2 AND t.source_root=?3
                AND r.request_key=?4 AND r.backend='applescript' AND r.applescript_request_id=?5
                AND r.library_path IS ?6 AND e.kind=?7 AND e.source_rel=?8 AND e.source_blake3=?9
-               AND e.output_rel=?10 AND e.output_blake3=?11 AND e.album_name=?12",
+               AND e.output_rel=?10 AND e.output_blake3=?11 AND e.album_name=?12
+               AND NOT EXISTS (SELECT 1 FROM json_each(CAST(t.header_json AS TEXT),
+                   '$.photos_submission_history.confirmed_unsent') WHERE value=e.ordinal)",
             params![key, wc, source, request_key, request_id, library, route, intent.source_rel,
                 intent.source_blake3, intent.output_rel, intent.output_blake3, intent.album_name],
             |row| row.get(0),
@@ -749,7 +761,7 @@ pub(crate) fn arm_photos_submission(
 /// Release an armed permit after a typed result establishes that `AppleScript`
 /// could not submit any media. The original reservation remains in history.
 pub(crate) fn release_unsent_photos_submission(
-    marker: &WorkingCopyMarker,
+    marker: &mut WorkingCopyMarker,
     intent: &PhotosSubmissionIntent,
 ) -> io::Result<()> {
     (|| {
@@ -767,7 +779,30 @@ pub(crate) fn release_unsent_photos_submission(
             removed == 1,
             "Photos unsent proof does not match exactly one armed request"
         );
+        let mut saved =
+            read_snapshot(&tx, &key)?.context("Missing owner of unsent Photos request")?;
+        ensure!(
+            saved.photos_submission_history() == marker.photos_submission_history(),
+            "Unsent Photos proof refers to stale request history"
+        );
+        let mut next = marker.clone();
+        let ordinal = next
+            .confirm_photos_submission_unsent(intent)
+            .map_err(anyhow::Error::msg)?;
+        saved
+            .confirm_photos_submission_unsent(intent)
+            .map_err(anyhow::Error::msg)?;
+        write_snapshot_at_with_evidence(
+            &tx,
+            &saved,
+            text(&saved.working_copy)?,
+            text(&saved.src_dir)?,
+            true,
+            (None, None, Some(ordinal)),
+            None,
+        )?;
         tx.commit()?;
+        *marker = next;
         Ok(())
     })()
     .map_err(as_io)
@@ -1020,7 +1055,11 @@ fn source_outcomes(marker: &WorkingCopyMarker) -> BTreeMap<&str, SourceOutcome<'
     rows
 }
 
-fn preserve_history(old: &WorkingCopyMarker, next: &WorkingCopyMarker) -> Result<()> {
+fn preserve_history(
+    old: &WorkingCopyMarker,
+    next: &WorkingCopyMarker,
+    unsent: Option<usize>,
+) -> Result<()> {
     match (
         old.photos_submission_history(),
         next.photos_submission_history(),
@@ -1028,12 +1067,18 @@ fn preserve_history(old: &WorkingCopyMarker, next: &WorkingCopyMarker) -> Result
         (Some(old), Some(next)) => ensure!(
             old.schema == next.schema
                 && old.complete_from_creation == next.complete_from_creation
-                && next.intents.starts_with(&old.intents),
+                && next.intents.starts_with(&old.intents)
+                && old.confirmed_unsent.is_subset(&next.confirmed_unsent)
+                && next
+                    .confirmed_unsent
+                    .difference(&old.confirmed_unsent)
+                    .copied()
+                    .eq(unsent),
             "Saved Photos submission evidence is append-only; stale or truncated snapshot refused"
         ),
         (Some(_), None) => bail!("Saved Photos submission evidence cannot be removed"),
         (None, Some(next)) => ensure!(
-            !next.complete_from_creation,
+            !next.complete_from_creation && next.confirmed_unsent.is_empty(),
             "Historical missing submission coverage cannot be promoted to complete"
         ),
         (None, None) => {}
@@ -1245,7 +1290,7 @@ fn write_observed_snapshot(
         &wc,
         &source,
         true,
-        (None, None),
+        (None, None, None),
         observation,
     )
 }
@@ -1275,7 +1320,7 @@ fn write_snapshot_at_with_finish(
         wc,
         source,
         validate_retry,
-        (finalization, new_admissions),
+        (finalization, new_admissions, None),
         None,
     )
 }
@@ -1286,9 +1331,10 @@ fn write_snapshot_at_with_evidence(
     wc: &str,
     source: &str,
     validate_retry: bool,
-    (finalization, new_admissions): (
+    (finalization, new_admissions, unsent): (
         Option<(&FailedRetryFinishSnapshot, &FailedRetryFinishEvidence)>,
         Option<&FastImgAdmissionPlan>,
+        Option<usize>,
     ),
     observation: Option<(&str, &PrimaryResultObservation)>,
 ) -> Result<()> {
@@ -1355,7 +1401,7 @@ fn write_snapshot_at_with_evidence(
             "Fast IMG output is reserved by a different task; saved state was not replaced"
         );
         finish::validate_write(old, marker, revision, finalization)?;
-        preserve_history(old, marker)?;
+        preserve_history(old, marker, unsent)?;
         ensure!(
             old.tier2_failed_sources
                 .iter()
@@ -1392,6 +1438,12 @@ fn write_snapshot_at_with_evidence(
             .checked_add(1)
             .context("Fast IMG state revision overflow")?
     } else {
+        ensure!(
+            marker
+                .photos_submission_history()
+                .is_none_or(|history| history.confirmed_unsent.is_empty()),
+            "Unsent Photos proofs require a previously armed request"
+        );
         ensure!(
             new_admissions.is_some() == marker.admission_plan_blake3.is_some(),
             "New Fast IMG admission rows require their atomic task header"
@@ -1649,6 +1701,11 @@ pub fn inspect_integrity(conn: &Connection) -> Result<usize> {
             }
             if version.is_some_and(|version| version >= JPEG_EXECUTION_SCHEMA_VERSION) {
                 jpeg_execution::validate_receipts(conn, &key, &marker, version)?;
+            }
+            if version
+                .is_some_and(|v| v >= super::mfb_sqlite_store::FAST_IMG_FINAL_DECODE_SCHEMA_VERSION)
+            {
+                final_decode::validate_all(conn, &key, &marker)?;
             }
             if version.is_some_and(|version| version >= FAST_IMG_PRIMARY_RESULT_SCHEMA_VERSION) {
                 primary_result::validate_history(conn, &key, &marker)?;

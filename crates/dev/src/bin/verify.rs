@@ -3233,7 +3233,7 @@ fn main() -> Result<()> {
         "Fast VID originals use Photos delivery verification (--fast-img-delivery)"
     );
     if args.fast_img_jpeg_scratch_list {
-        let report = foundation::jxl_effort_policy::list_jpeg_effort_scratch()?;
+        let report = dev::infra::drag_drop::inspect_fast_img_staging_inventory()?;
         serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
         println!();
         return Ok(());

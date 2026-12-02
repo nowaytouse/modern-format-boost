@@ -144,6 +144,101 @@ fn failed_retry_is_independent_idempotent_and_preserves_parent_after_cleanup() -
 }
 
 #[test]
+fn failed_retry_unlink_rejects_two_matching_but_changed_aae_copies() -> Result<()> {
+    use crate::fast_img::{IntegrityResult, safe_delete_jpeg_source_observed};
+    use crate::fast_img_store::{
+        PrimaryCleanupJournal, PrimaryCleanupScope, capture_failed_retry_admissions,
+    };
+
+    if crate::common_utils::isolated_test_process() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let _env = crate::common_utils::EnvGuard::set(
+        crate::constants::ENV_MFB_HOME_ROOT,
+        root.path().join("state").to_str().unwrap(),
+    );
+    let (parent_marker, parent, _) = fixture_with(root.path(), |marker| {
+        marker.primary_cleanup_journal = true;
+        marker.blake3_log.clear();
+        marker.src_jpeg_count = 1;
+    })?;
+    let source = parent_marker.src_dir.join("failed.jpg");
+    let adjustment = source.with_extension("AaE");
+    std::fs::write(&adjustment, b"original adjustment")?;
+    let admissions = capture_failed_retry_admissions(&parent)?;
+    let mut child = create_or_resume_failed_retry(
+        &parent,
+        &admissions,
+        &FailedRetryDeliveryIntent::Local,
+        None,
+    )?;
+    std::fs::create_dir(&child.working_copy)?;
+    let output = child.working_copy.join("failed.JXL");
+    std::fs::write(&output, b"synthetic delivery")?;
+    let out_hash = crate::common_utils::calculate_blake3_hash(&output)?;
+    child.blake3_log.insert(
+        "failed.jpg".into(),
+        Blake3Entry {
+            out_rel: Some("failed.JXL".into()),
+            src: admissions[0].admitted_source_blake3.clone(),
+            out: out_hash.clone(),
+            library_asset: None,
+        },
+    );
+    child.stage = FastImgStageName::Gate1Passed;
+    child.encoded_count = 1;
+    write_marker(&child)?;
+    let proof = IntegrityResult::RoundtripMatch {
+        source_hash: admissions[0].admitted_source_blake3.clone(),
+        output_hash: out_hash,
+    };
+    std::fs::write(&adjustment, b"changed adjustment")?;
+    let companion = output.with_extension("AaE");
+    std::fs::copy(&adjustment, &companion)?;
+    let mut journal = PrimaryCleanupJournal::open(&child)?;
+    let admitted = journal.admitted_aae(&source)?;
+    let mut try_unlink = |removed: &mut Vec<PathBuf>| -> Result<()> {
+        safe_delete_jpeg_source_observed(
+            &source,
+            &output,
+            &proof,
+            removed,
+            admitted
+                .as_ref()
+                .map(|(root, evidence)| (root.as_path(), evidence)),
+            &mut journal.observe(&source, PrimaryCleanupScope::MediaAndCompanion)?,
+        )?;
+        Ok(())
+    };
+    let mut removed = Vec::new();
+    let changed = try_unlink(&mut removed).unwrap_err();
+    assert!(
+        changed.to_string().contains("AAE companion custody"),
+        "{changed}"
+    );
+    assert!(source.is_file() && removed.is_empty());
+    assert_eq!(std::fs::read(&companion)?, b"changed adjustment");
+    std::fs::remove_file(&adjustment)?;
+    std::fs::remove_file(&companion)?;
+    let missing = try_unlink(&mut removed).unwrap_err();
+    assert!(
+        missing.to_string().contains("AAE companion custody"),
+        "{missing}"
+    );
+    assert!(source.is_file() && removed.is_empty());
+    std::fs::write(&adjustment, b"original adjustment")?;
+    std::fs::copy(&adjustment, &companion)?;
+    try_unlink(&mut removed)?;
+    assert_eq!(removed.as_slice(), std::slice::from_ref(&source));
+    assert!(!source.exists());
+    assert_eq!(std::fs::read(&adjustment)?, b"original adjustment");
+    assert_eq!(std::fs::read(&companion)?, b"original adjustment");
+    assert_eq!(read_marker(&parent_marker.working_copy)?, parent_marker);
+    Ok(())
+}
+
+#[test]
 fn failed_retry_freezes_parent_and_rejects_outcomes_or_intent_outside_manifest() -> Result<()> {
     if crate::common_utils::isolated_test_process() {
         return Ok(());

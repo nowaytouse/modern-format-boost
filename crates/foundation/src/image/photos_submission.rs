@@ -9,6 +9,13 @@ use crate::unified_error::{ImgQualityError, Result};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+pub(super) fn checkpoint_error(
+    context: impl std::fmt::Display,
+    error: std::io::Error,
+) -> ImgQualityError {
+    ImgQualityError::AnalysisError(format!("{context}: {:#}", anyhow::Error::new(error)))
+}
+
 fn checkpoint_with(
     marker: &mut WorkingCopyMarker,
     intents: &[PhotosSubmissionIntent],
@@ -26,9 +33,9 @@ fn checkpoint_with(
                 intent.source_rel, intent.output_rel
             )
         });
-        ImgQualityError::AnalysisError(format!(
-            "Photos submission identity could not be persisted{context}; this media import was not sent: {error}"
-        ))
+        checkpoint_error(format_args!(
+            "Photos submission identity could not be persisted{context}; this media import was not sent"
+        ), error)
     })?;
     *marker = next;
     Ok(())
@@ -204,6 +211,43 @@ pub(super) fn uncertainty_matches(
         && intent.output_blake3 == entry.blake3_entry.out
         && intent.album_name == entry.album_name
         && intent.photos_library_path == marker.photos_library_path
+}
+
+/// A positive refusal makes an album lookup unnecessary for that exact item.
+/// Any other possible send of the source or output keeps it in reconciliation.
+pub(super) fn resume_lookup_entries<'a>(
+    marker: &WorkingCopyMarker,
+    entries: &'a [PhotosImportPendingEntry],
+) -> std::borrow::Cow<'a, [PhotosImportPendingEntry]> {
+    let Some(history) = marker
+        .photos_submission_history()
+        .filter(|h| h.complete_from_creation && !h.confirmed_unsent.is_empty())
+    else {
+        return entries.into();
+    };
+    let mut refused = BTreeMap::new();
+    let mut possible_sources = BTreeSet::new();
+    let mut possible_outputs = BTreeSet::new();
+    for (index, intent) in history.intents.iter().enumerate() {
+        if !history.confirmed_unsent.contains(&index) {
+            possible_sources.insert(intent.source_rel.as_str());
+            possible_outputs.insert(intent.output_rel.as_str());
+        } else if intent.kind == PhotosSubmissionKind::Encoded {
+            refused.insert(intent.source_rel.as_str(), intent);
+        }
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            possible_sources.contains(entry.source_rel.as_str())
+                || possible_outputs.contains(entry.rel_path.as_str())
+                || !refused
+                    .get(entry.source_rel.as_str())
+                    .is_some_and(|intent| uncertainty_matches(marker, intent, entry, None))
+        })
+        .cloned()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 fn prepare_applescript_with(
@@ -608,12 +652,21 @@ mod tests {
         };
         let result = checkpoint_with(&mut marker, &[intent], |next| {
             assert_eq!(next.photos_submission_history().unwrap().intents.len(), 1);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "synthetic write failure",
+            let sqlite_full = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full".into()),
+            );
+            Err(std::io::Error::other(
+                anyhow::Error::new(sqlite_full)
+                    .context("Cannot commit Fast IMG state; prior committed task retained"),
             ))
         });
-        assert!(result.is_err());
+        let detail = result.unwrap_err().to_string();
+        assert!(
+            detail.contains("prior committed task retained")
+                && detail.contains("database or disk is full"),
+            "{detail}"
+        );
         assert_eq!(marker, original);
         Ok(())
     }

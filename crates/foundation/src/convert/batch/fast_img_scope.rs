@@ -214,8 +214,9 @@ fn verify_directory_stamp(directory: &Path, stamp: &DirectoryStamp) -> Result<()
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
-struct DirectoryStamp {
+/// Filesystem identity and change times of one directory during discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryStamp {
     modified: std::time::SystemTime,
     #[cfg(unix)]
     native: (u64, u64, i64, i64),
@@ -248,10 +249,14 @@ impl DirectoryStamp {
         hash_modified_time(hasher, self.modified);
     }
 
-    fn from_metadata(metadata: &fs::Metadata) -> Result<Self> {
+    pub fn from_metadata(metadata: &fs::Metadata) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
+        ensure!(
+            metadata.is_dir(),
+            "directory observation requires a directory"
+        );
         Ok(Self {
             modified: metadata.modified()?,
             #[cfg(unix)]

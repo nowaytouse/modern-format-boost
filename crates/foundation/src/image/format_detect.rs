@@ -14,7 +14,8 @@ const FORENSIC_HARD_TIMEOUT: Duration = Duration::from_mins(15);
 /// Format identified from magic bytes only — never from file extension.
 // @ANCHOR:format-magic-only — detect_true_format reads magic bytes only; file extension never used
 // as format signal
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FormatKind {
     Jpeg,
     Png,
@@ -132,6 +133,79 @@ pub fn detect_true_format(path: &Path) -> Result<FormatKind> {
 /// Returns an error for an unavailable, linked or nonregular file.
 pub fn detect_regular_file_format(path: &Path) -> Result<FormatKind> {
     detect_open_format(path, &mut crate::io_utils::open_regular_nofollow(path)?)
+}
+
+/// Bind a failure diagnostic to the admitted bytes, even when the path has been reused.
+pub(crate) fn detect_matching_source_format(
+    path: &Path,
+    expected_blake3: &str,
+) -> Option<FormatKind> {
+    let (file, observation) = VerifiedSourceFormat::open(path, expected_blake3).ok()?;
+    observation.format?;
+    observation.verify(file).ok()?.format
+}
+
+/// In-memory diagnostic from the same regular file as a complete source verification.
+pub struct VerifiedSourceFormat {
+    source: crate::batch::AdmittedImageFile,
+    expected: blake3::Hash,
+    format: Option<FormatKind>,
+}
+
+impl VerifiedSourceFormat {
+    fn open(path: &Path, expected_blake3: &str) -> std::io::Result<(std::fs::File, Self)> {
+        let expected = blake3::Hash::from_hex(expected_blake3)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let mut file = crate::io_utils::open_regular_nofollow(path)?;
+        let source = crate::batch::AdmittedImageFile::from_metadata(path, &file.metadata()?)?;
+        let format = detect_open_format(path, &mut file)
+            .ok()
+            .filter(|kind| kind.is_known_media());
+        Ok((
+            file,
+            Self {
+                source,
+                expected,
+                format,
+            },
+        ))
+    }
+
+    fn verify(self, mut file: std::fs::File) -> std::io::Result<Self> {
+        use std::io::Seek;
+        file.rewind()?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        if hash.finalize() != self.expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source content differs from its recorded BLAKE3",
+            ));
+        }
+        self.source.verify_regular_file_unchanged()?;
+        Ok(self)
+    }
+
+    /// Verify all admitted bytes even when the format is unknown.
+    /// # Errors
+    /// Rejects unreadable, changed or substituted sources.
+    pub fn capture(path: &Path, expected_blake3: &str) -> std::io::Result<Self> {
+        let (file, observation) = Self::open(path, expected_blake3)?;
+        observation.verify(file)
+    }
+
+    pub(crate) fn current_format(&self, path: &Path) -> Option<FormatKind> {
+        let format = self.format?;
+        if self.source.path() != path || self.source.verify_regular_file_unchanged().is_err() {
+            return None;
+        }
+        // The non-Unix metadata snapshot lacks an inode and change time.
+        #[cfg(not(unix))]
+        if detect_matching_source_format(path, self.expected.to_hex().as_str()) != Some(format) {
+            return None;
+        }
+        Some(format)
+    }
 }
 
 /// Returns the structural validity of a `QuickTime` `ftyp`, or None for other content.
@@ -269,7 +343,7 @@ pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
             return Ok(FormatKind::Heif);
         }
         if brand == b"mif1" || brand == b"msf1" {
-            return resolve_mif1_from_compatible_brands(path, brand);
+            return resolve_mif1_from_compatible_brands(path, file, brand);
         }
         if is_mp4_brand(brand) {
             return Ok(FormatKind::Mp4);
@@ -666,8 +740,12 @@ fn forensic_validation_error(message: String) -> ImgQualityError {
     ImgQualityError::AnalysisError(message)
 }
 
-fn resolve_mif1_from_compatible_brands(path: &Path, major_brand: &[u8]) -> Result<FormatKind> {
-    use std::io::Read;
+fn resolve_mif1_from_compatible_brands(
+    path: &Path,
+    file: &mut std::fs::File,
+    major_brand: &[u8],
+) -> Result<FormatKind> {
+    use std::io::{Read, Seek};
 
     let scan_bytes =
         crate::numeric_cast::u64_to_usize_strict(crate::constants::BYTES_PER_MB, "isobmff_scan")
@@ -676,7 +754,7 @@ fn resolve_mif1_from_compatible_brands(path: &Path, major_brand: &[u8]) -> Resul
                     "ISOBMFF scan byte count does not fit usize".to_string(),
                 )
             })?;
-    let mut file = std::fs::File::open(path)?;
+    file.rewind()?;
     let mut data = vec![0u8; scan_bytes];
     let read_len = file.read(&mut data).map_err(ImgQualityError::IoError)?;
     data.truncate(read_len);
@@ -1284,6 +1362,19 @@ mod tests {
             detect_true_format(tga_like.path()).unwrap(),
             FormatKind::Unknown
         );
+    }
+
+    #[test]
+    fn mif1_uses_the_open_source_when_a_path_is_replaced() {
+        let source = write_tmp(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00avif");
+        let mut original = source.reopen().unwrap();
+        let replacement = write_tmp(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00heif");
+        std::fs::rename(replacement.path(), source.path()).unwrap();
+        assert_eq!(
+            detect_open_format(source.path(), &mut original).unwrap(),
+            FormatKind::Avif
+        );
+        assert_eq!(detect_true_format(source.path()).unwrap(), FormatKind::Heif);
     }
 
     #[test]

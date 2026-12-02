@@ -5,7 +5,6 @@
 
 #[cfg(target_os = "linux")]
 use crate::infra::hardening::parse_kb_token;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context;
 #[cfg(unix)]
 use anyhow::anyhow;
@@ -34,6 +33,151 @@ pub fn minimum_free_disk_bytes(selected_media_bytes: u64) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("batch resource byte requirement overflow"))
 }
 
+/// Each active destination belongs to the filesystem of its nearest existing directory.
+pub fn volume_minimums(
+    demands: impl IntoIterator<Item = (u64, u64)>,
+) -> Result<std::collections::BTreeMap<u64, u64>> {
+    let mut minimums = std::collections::BTreeMap::new();
+    for (device, bytes) in demands {
+        let minimum = minimums
+            .entry(device)
+            .or_insert(minimum_free_disk_bytes(0)?);
+        *minimum = minimum.checked_add(bytes).ok_or_else(|| {
+            anyhow::anyhow!("destination volume resource byte requirement overflow")
+        })?;
+    }
+    Ok(minimums)
+}
+
+/// A zero-worker directory can still sync non-media into an existing adjacent output.
+pub fn needs_destination_gate(selected: bool, input: &Path, output: Option<&Path>) -> Result<bool> {
+    if selected {
+        return Ok(true);
+    }
+    let Some(output) = output else {
+        return Ok(false);
+    };
+    if !std::fs::metadata(input)?.is_dir() {
+        return Ok(false);
+    }
+    Ok(output_resource_check_dir(output)? == output)
+}
+
+pub fn output_resource_check_dir(output: &Path) -> Result<std::path::PathBuf> {
+    let mut candidate = output;
+    loop {
+        if candidate.as_os_str().is_empty() {
+            candidate = Path::new(".");
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(_) => {
+                let metadata = std::fs::metadata(candidate).with_context(|| {
+                    format!("resolve output resource directory {}", candidate.display())
+                })?;
+                anyhow::ensure!(
+                    metadata.is_dir(),
+                    "output resource path is not a directory: {}",
+                    candidate.display()
+                );
+                return Ok(candidate.to_path_buf());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                candidate = candidate.parent().with_context(|| {
+                    format!("no existing directory for output {}", output.display())
+                })?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect output resource path {}", candidate.display())
+                });
+            }
+        }
+    }
+}
+
+/// Bind the capacity measurement to the directory's filesystem identity.
+#[cfg(unix)]
+pub fn volume_capacity(directory: &Path) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory)
+    {
+        Ok(file) => file,
+        // A writable/searchable parent need not be listable. The path-based
+        // probe can still report capacity; reject a changed filesystem.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let before = std::fs::symlink_metadata(directory)?;
+            anyhow::ensure!(before.is_dir(), "capacity path is not a directory");
+            let free = get_disk_free_space(directory)?;
+            let after = std::fs::symlink_metadata(directory)?;
+            anyhow::ensure!(
+                after.is_dir() && (after.dev(), after.ino()) == (before.dev(), before.ino()),
+                "destination volume changed during capacity check"
+            );
+            return Ok((before.dev(), free));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_dir(), "capacity path is not a directory");
+    let device = metadata.dev();
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((device, statvfs_available_bytes(&stat)?))
+}
+
+#[cfg(not(unix))]
+pub fn volume_capacity(_directory: &Path) -> Result<(u64, u64)> {
+    bail!("destination volume capacity is unsupported on this platform")
+}
+
+#[cfg(unix)]
+pub fn volume_identity(directory: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(directory)?;
+    anyhow::ensure!(metadata.is_dir(), "capacity path is not a directory");
+    Ok(metadata.dev())
+}
+
+#[cfg(not(unix))]
+pub fn volume_identity(_directory: &Path) -> Result<u64> {
+    bail!("destination volume identity is unsupported on this platform")
+}
+
+pub fn check_destination_volumes(demands: &[(std::path::PathBuf, u64)]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let mut directories = BTreeMap::new();
+    let mut bound = Vec::with_capacity(demands.len());
+    for (directory, bytes) in demands {
+        let device = volume_identity(directory)
+            .with_context(|| format!("identify destination volume {}", directory.display()))?;
+        directories.entry(device).or_insert(directory);
+        bound.push((device, *bytes));
+    }
+    for (device, minimum) in volume_minimums(bound)? {
+        let directory = directories[&device];
+        let (observed, free) = volume_capacity(directory)
+            .with_context(|| format!("measure destination volume {}", directory.display()))?;
+        anyhow::ensure!(
+            observed == device,
+            "destination volume changed at {}",
+            directory.display()
+        );
+        require_disk_capacity(directory, free, minimum)?;
+    }
+    if !demands.is_empty() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        refresh_sysinfo_snapshot(&mut SystemResources::default(), sysinfo::System::new())?;
+    }
+    Ok(())
+}
+
 pub fn check_system_resources(
     check_dir: &Path,
     minimum_free_bytes: u64,
@@ -44,17 +188,7 @@ pub fn check_system_resources(
     let free = get_disk_free_space(check_dir)?;
     resources.disk_free_bytes = Some(free);
 
-    let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
-    let required_gb = minimum_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-
-    if free < minimum_free_bytes {
-        bail!(
-            "Insufficient disk space on {}: available {:.2} GB, required {:.2} GB",
-            check_dir.display(),
-            free_gb,
-            required_gb
-        );
-    }
+    require_disk_capacity(check_dir, free, minimum_free_bytes)?;
 
     // Memory/CPU via sysinfo (macOS + Linux)
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -63,6 +197,16 @@ pub fn check_system_resources(
     }
 
     Ok(resources)
+}
+
+pub fn require_disk_capacity(check_dir: &Path, free: u64, minimum_free_bytes: u64) -> Result<()> {
+    if free < minimum_free_bytes {
+        bail!(
+            "Insufficient disk space on {}: available {free} bytes, required {minimum_free_bytes} bytes",
+            check_dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Non-failing resource snapshot for Rich runtime dashboard.
@@ -254,6 +398,59 @@ mod tests {
         assert_eq!(resources.memory_percent, None);
         assert_eq!(resources.disk_free_bytes, None);
         assert_eq!(resources.disk_total_bytes, None);
+    }
+
+    #[test]
+    fn volume_minimums_group_only_writes_and_preserve_capacity_boundaries() -> anyhow::Result<()> {
+        use super::{minimum_free_disk_bytes, require_disk_capacity, volume_minimums};
+        let allowance = minimum_free_disk_bytes(0)?;
+        let separate = volume_minimums([(11, 80), (22, 20)])?;
+        assert_eq!(separate[&11], allowance + 80);
+        assert_eq!(separate[&22], allowance + 20);
+        let joined = volume_minimums([(11, 80), (11, 20), (22, 0)])?;
+        assert_eq!(joined[&11], allowance + 100);
+        assert_eq!(joined[&22], allowance);
+        assert!(
+            require_disk_capacity(Path::new("synthetic"), allowance + 80, separate[&11]).is_ok()
+        );
+        assert!(
+            require_disk_capacity(Path::new("synthetic"), allowance + 79, separate[&11]).is_err()
+        );
+        assert!(volume_minimums([(11, u64::MAX - allowance), (11, 1)]).is_err());
+        assert_eq!(
+            volume_minimums([(11, u64::MAX - allowance), (22, 1)])?[&11],
+            u64::MAX
+        );
+        assert!(volume_minimums([])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn volume_capacity_identity_agrees_for_an_existing_directory_and_child() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child)?;
+        let (device, _) = super::volume_capacity(&child)?;
+        assert_eq!(super::volume_identity(temp.path())?, device);
+        assert_eq!(super::volume_identity(&child)?, device);
+        assert!(super::volume_capacity(&temp.path().join("missing")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn volume_capacity_refuses_fifo_and_replaced_directory_link() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let fifo = root.path().join("not-a-directory");
+        let path = disk_probe_path(&fifo)?;
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(super::volume_capacity(&fifo).is_err());
+        assert!(super::volume_identity(&fifo).is_err());
+        let replaced = root.path().join("link");
+        symlink(root.path(), &replaced)?;
+        assert!(super::volume_capacity(&replaced).is_err());
+        assert!(super::volume_identity(&replaced).is_err());
+        Ok(())
     }
 
     #[test]

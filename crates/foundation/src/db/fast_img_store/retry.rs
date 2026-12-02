@@ -64,6 +64,23 @@ pub enum FailedRetryDeliveryIntent {
     },
 }
 
+impl FailedRetryDeliveryIntent {
+    /// Save the selected delivery target before processing. No submission or
+    /// custody evidence is created by binding a newly admitted task.
+    pub fn bind_new_marker(&self, marker: &mut WorkingCopyMarker) {
+        match self {
+            Self::Local => marker.local_delivery_requested = true,
+            Self::Photos {
+                library_path,
+                naming_policy,
+            } => {
+                marker.photos_library_path.clone_from(library_path);
+                marker.photos_import_naming_policy = Some(naming_policy.clone());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedRetryToolAuthority {
     pub manifest_path: PathBuf,
@@ -1019,10 +1036,7 @@ fn create_or_resume_failed_retry_at(
         child.tier2_cleanup_journal=parent.marker.tier2_cleanup_journal || child.primary_source_count() < child.src_jpeg_count;
         child.processing_contract.clone_from(&parent.marker.processing_contract);
         child.metadata_policy_version=metadata_policy_version(&child)?;
-        if let FailedRetryDeliveryIntent::Photos{library_path,naming_policy}=delivery {
-            child.photos_library_path.clone_from(library_path);
-            child.photos_import_naming_policy=Some(naming_policy.clone());
-        }
+        delivery.bind_new_marker(&mut child);
         child.tool_snapshot_manifest=tools.map(|tools|tools.manifest_path.clone());
         child.tool_snapshot_identity=tools.map(|tools|tools.identity.clone());
         child.tool_snapshot_disabled=tool_snapshot_disabled;

@@ -1153,6 +1153,8 @@ bitflags::bitflags! {
         const ARCHIVE = 1 << 15;
         const JXL_FIXED_FEATURES = 1 << 16;
         const AVIF_PROGRESSIVE = 1 << 17;
+        /// The Fast IMG publication journal delivers AAE beside the final media.
+        const DEFER_AAE_PUBLICATION = 1 << 18;
     }
 }
 
@@ -1312,6 +1314,15 @@ impl ConvertOptions {
     #[must_use]
     pub const fn should_delete_original(&self) -> bool {
         self.delete_original() || self.in_place()
+    }
+
+    fn deliver_aae_before_cleanup(&self, input: &Path, output: &Path) -> std::io::Result<()> {
+        if !self.flags.contains(ConvertFlags::DEFER_AAE_PUBLICATION)
+            || self.should_delete_original()
+        {
+            crate::metadata::handle_aae_sidecar(input, output)?;
+        }
+        Ok(())
     }
 
     /// Determine the flag mode from options.
@@ -1543,7 +1554,7 @@ pub fn finalize_task(
 
     // Metadata already preserved by commit_temp_to_output_with_metadata
     // (includes EXIF, XMP, xattrs, permissions, and timestamps)
-    crate::metadata::handle_aae_sidecar(input, output)?;
+    options.deliver_aae_before_cleanup(input, output)?;
 
     mark_as_processed(input);
 
@@ -1576,7 +1587,7 @@ pub fn post_conversion_actions(
     options: &ConvertOptions,
 ) -> std::io::Result<()> {
     preserve(input, output)?;
-    crate::metadata::handle_aae_sidecar(input, output)?;
+    options.deliver_aae_before_cleanup(input, output)?;
 
     mark_as_processed(input);
 
@@ -5141,10 +5152,20 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let input = temp.path().join("IMG_0001.HEIC");
         let source_aae = temp.path().join("IMG_0001.AAE");
-        let output = temp.path().join("IMG_0001.JXL");
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).expect("create stage");
+        let output = stage.join("IMG_0001.JXL");
         fs::write(&input, b"heic").expect("write input");
         fs::write(&source_aae, b"adjustments").expect("write AAE");
         fs::write(&output, b"jxl").expect("write output");
+
+        let options = ConvertOptions {
+            flags: ConvertFlags::DEFER_AAE_PUBLICATION,
+            ..Default::default()
+        };
+        finalize_task(&input, &output, 4, "JXL", None, &options).expect("stage candidate");
+        assert!(!output.with_extension("AAE").exists());
+        assert!(source_aae.is_file());
 
         finalize_task(&input, &output, 4, "JXL", None, &ConvertOptions::default())
             .expect("finalize task");

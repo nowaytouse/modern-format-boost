@@ -23,7 +23,7 @@
 mod photos_original_lookup;
 
 use crate::infra::runtime_config::AvifMetadataPolicy;
-use crate::infra::static_logs::{FileFailurePhase, log_file_failure_at_phase};
+use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
 use crate::pipeline::verification::{
     Blake3Entry, FailedSourceLog, LibraryAssetRecord, LibraryHandle, SkippedSourceEntry,
     WorkingCopyMarker, write_marker_atomic,
@@ -106,6 +106,28 @@ pub struct FinalJxlVerificationTimings {
     /// Child execution, reconstructed JPEG output, and diagnostic capture.
     pub decoder_wait: Duration,
     pub orientation_and_gain_map: Duration,
+    capture_decoder: bool,
+    pub decoder_execution: Option<FinalJpegDecode>,
+}
+
+/// A successful JPEG reconstruction in the current process, before persistence.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalJpegDecode {
+    pub(crate) source_blake3: String,
+    pub(crate) output_blake3: String,
+    pub(crate) reconstructed_blake3: String,
+    pub(crate) decoder: crate::fast_img_store::JpegDecoderInvocation,
+}
+
+impl FinalJxlVerificationTimings {
+    #[must_use]
+    pub fn for_cleanup() -> Self {
+        Self {
+            capture_decoder: true,
+            ..Self::default()
+        }
+    }
 }
 
 fn verify_jxl_roundtrip_hashes(
@@ -146,7 +168,10 @@ fn verify_jxl_roundtrip_hashes(
     timings.temp_file += started.elapsed();
     let temp_path = temp.path();
 
-    let mut decoder = crate::image::jxl_utils::JpegReconstructionTimings::default();
+    let mut decoder = crate::image::jxl_utils::JpegReconstructionTimings {
+        capture: timings.capture_decoder,
+        ..Default::default()
+    };
     crate::image::jxl_utils::run_exact_jpeg_reconstruction_profiled(
         jxl_output,
         temp_path,
@@ -186,6 +211,12 @@ fn verify_jxl_roundtrip_hashes(
         )));
     }
 
+    timings.decoder_execution = decoder.invocation.map(|decoder| FinalJpegDecode {
+        source_blake3: source_hash.clone(),
+        output_blake3: output_hash.clone(),
+        reconstructed_blake3: decoded_hash,
+        decoder,
+    });
     Ok((source_hash, output_hash))
 }
 
@@ -310,12 +341,17 @@ pub fn verify_final_jxl_delivery_integrity_with_timings(
     jxl_output: &Path,
     timings: &mut FinalJxlVerificationTimings,
 ) -> Result<IntegrityResult> {
-    verify_final_delivery_integrity_profiled(
+    timings.decoder_execution = None;
+    let result = verify_final_delivery_integrity_profiled(
         source_jpeg,
         jxl_output,
         crate::image::format_detect::FormatKind::Jxl,
         timings,
-    )
+    );
+    if result.is_err() {
+        timings.decoder_execution = None;
+    }
+    result
 }
 
 /// Same as [`verify_final_jxl_delivery_integrity`] but for AVIF meme mode.
@@ -926,6 +962,7 @@ pub fn safe_delete_jpeg_source_observed(
         source,
         current_source_hash,
     )?;
+    verify_primary_aae_before_source_cleanup(source, output, admitted_aae)?;
     source_observation.verify_unchanged()?;
     output_observation.verify_unchanged()?;
     let current_sidecar = crate::metadata::find_xmp_sidecar(source)?;
@@ -937,8 +974,6 @@ pub fn safe_delete_jpeg_source_observed(
     if let Some(sidecar) = &matching_xmp_sidecar {
         sidecar.verify_unchanged()?;
     }
-    verify_primary_aae_before_source_cleanup(source, output, admitted_aae)?;
-
     // Gate 3: audit log after all custody checks pass.
     tracing::info!(
         target: "fast_img_delete",
@@ -966,7 +1001,7 @@ pub fn safe_delete_jpeg_source_observed(
 
     if let Some(sidecar) = &matching_xmp_sidecar {
         output_observation.verify_unchanged()?;
-        delete_matching_xmp_sidecar_path(source, output, Some(sidecar), removed_files, false)?;
+        delete_matching_xmp_sidecar_path(source, output, sidecar, removed_files)?;
         observer(
             SourceUnlinkEvent::Removed,
             SourceUnlinkKind::Xmp,
@@ -1002,7 +1037,7 @@ pub fn safe_delete_matching_xmp_sidecar_recorded(
 }
 
 /// Resume deletion of an exact previously authorized companion.
-/// With an expected output hash, also require the primary source to remain absent.
+/// Always require the primary source to remain absent. If supplied, bind the output hash too.
 /// # Errors
 /// Returns an error on failed custody, filesystem changes, or observer failure.
 /// If an observer fails after removal, the removed path remains in `removed_files`.
@@ -1037,22 +1072,14 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
         hash,
     )?;
     output_observation.verify_unchanged()?;
-    let removed = delete_matching_xmp_sidecar_path(
-        source,
-        output,
-        Some(&sidecar),
-        removed_files,
-        expected_output_blake3.is_some(),
+    delete_matching_xmp_sidecar_path(source, output, &sidecar, removed_files)?;
+    observer(
+        SourceUnlinkEvent::Removed,
+        SourceUnlinkKind::Xmp,
+        &sidecar.path,
+        hash,
     )?;
-    if removed {
-        observer(
-            SourceUnlinkEvent::Removed,
-            SourceUnlinkKind::Xmp,
-            &sidecar.path,
-            hash,
-        )?;
-    }
-    Ok(removed)
+    Ok(true)
 }
 
 fn xmp_sidecar_for_verified_output_cleanup(
@@ -1107,13 +1134,9 @@ impl VerifiedXmpCleanup {
 fn delete_matching_xmp_sidecar_path(
     source: &Path,
     output: &Path,
-    matching_xmp_sidecar: Option<&VerifiedXmpCleanup>,
+    verified: &VerifiedXmpCleanup,
     removed_files: &mut Vec<PathBuf>,
-    require_source_absent: bool,
-) -> Result<bool> {
-    let Some(verified) = matching_xmp_sidecar else {
-        return Ok(false);
-    };
+) -> Result<()> {
     verified.verify_unchanged()?;
     let xmp_sidecar = &verified.path;
     let metadata = std::fs::metadata(xmp_sidecar).map_err(|err| {
@@ -1129,22 +1152,13 @@ fn delete_matching_xmp_sidecar_path(
             xmp_sidecar.display()
         )));
     }
-    tracing::info!(
-        target: "fast_img_delete",
-        source = %source.display(),
-        output = %output.display(),
-        xmp_sidecar = %xmp_sidecar.display(),
-        "delete-gate PASS: removing source XMP after verified delivery"
-    );
-    if require_source_absent {
-        match std::fs::symlink_metadata(source) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => {
-                return Err(ImgQualityError::AnalysisError(
-                    "delete-gate primary source reappeared before companion unlink".into(),
-                ));
-            }
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(ImgQualityError::AnalysisError(
+                "delete-gate primary source reappeared before companion unlink".into(),
+            ));
         }
     }
     std::fs::remove_file(xmp_sidecar).map_err(|err| {
@@ -1157,7 +1171,14 @@ fn delete_matching_xmp_sidecar_path(
         ))
     })?;
     removed_files.push(xmp_sidecar.clone());
-    Ok(true)
+    tracing::info!(
+        target: "fast_img_delete",
+        source = %source.display(),
+        output = %output.display(),
+        xmp_sidecar = %xmp_sidecar.display(),
+        "removed source XMP after verified delivery"
+    );
+    Ok(())
 }
 
 fn verified_tier2_sidecar_for_cleanup(
@@ -1390,7 +1411,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         current_source_hash,
     )?;
     if let Some(sidecar) = &matching_xmp_sidecar {
-        delete_matching_xmp_sidecar_path(source, source, Some(sidecar), removed_files, true)?;
+        delete_matching_xmp_sidecar_path(source, source, sidecar, removed_files)?;
         observer(
             SourceUnlinkEvent::Removed,
             SourceUnlinkKind::Xmp,
@@ -2008,8 +2029,8 @@ fn preflight_modern_lossy_static_source_deletion(
             Ok(())
         })()
         .inspect_err(|error| {
-            log_file_failure_at_phase("img", &source, &error.to_string(),
-                Some("cleanup_input_changed"), FileFailurePhase::SourceCleanup);
+            log_file_failure_with_source_hash("img", &source, &error.to_string(),
+                Some("cleanup_input_changed"), FileFailurePhase::SourceCleanup, Some(&asset.blake3));
         })?;
     }
     Ok(())
@@ -2199,33 +2220,36 @@ fn delete_verified_modern_lossy_static_sources_with(
             photos_library_path: library_handle.photos_library_path.clone(),
         };
         reverify(&current, &targets).inspect_err(|error| {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_photos_custody_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })?;
         let rel = Path::new(&asset.rel_path);
         crate::pipeline::verification::validate_no_symlink_components(src_dir, rel)
             .map_err(ImgQualityError::AnalysisError)
             .inspect_err(|error| {
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &source,
                     &error.to_string(),
                     Some("cleanup_input_changed"),
                     FileFailurePhase::SourceCleanup,
+                    Some(&asset.blake3),
                 );
             })?;
         let present = tier2_cleanup_source_present(&source, &targets).inspect_err(|error| {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_inspection_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })?;
         if !present {
@@ -2250,12 +2274,13 @@ fn delete_verified_modern_lossy_static_sources_with(
                 }
             })()
             .inspect_err(|error: &ImgQualityError| {
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &source,
                     &error.to_string(),
                     Some("cleanup_companion_failed"),
                     FileFailurePhase::SourceCleanup,
+                    Some(&asset.blake3),
                 );
             })?;
             already_deleted += 1;
@@ -2278,12 +2303,13 @@ fn delete_verified_modern_lossy_static_sources_with(
             },
         )
         .inspect_err(|error| {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_source_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })
         .map_err(|err| {
@@ -2323,7 +2349,7 @@ fn delete_tier2_remaining_companion(
                 .into(),
         ));
     }
-    delete_matching_xmp_sidecar_path(source, source, Some(&sidecar), removed_files, true)?;
+    delete_matching_xmp_sidecar_path(source, source, &sidecar, removed_files)?;
     observer.observe(
         asset,
         SourceUnlinkEvent::Removed,
@@ -2362,9 +2388,10 @@ fn checkpoint_tier2_library_assets(
     let mut updated = marker.clone();
     apply_tier2_library_assets_to_marker(&mut updated, &library)?;
     write_marker_atomic(&updated).map_err(|error| {
-        ImgQualityError::AnalysisError(format!(
-            "write tier-2 Photos import checkpoint failed: {error}; in-memory receipts not advanced"
-        ))
+        submission_checkpoint::checkpoint_error(
+            "write tier-2 Photos import checkpoint failed; in-memory receipts not advanced",
+            error,
+        )
     })?;
     *marker = updated;
     Ok(())
@@ -2734,38 +2761,120 @@ pub fn photos_import_naming_policy_for(
 
 /// Check resume policy without Photos access or marker writes.
 pub fn validate_photos_import_naming_policy(marker: &WorkingCopyMarker) -> Result<()> {
-    bind_photos_import_naming_policy(&mut marker.clone()).map(|_| ())
+    require_compatible_delivery(saved_photos_naming_conflict(
+        marker,
+        &current_photos_import_naming_policy(),
+    ))
+}
+
+fn require_compatible_delivery(conflict: Option<&'static str>) -> Result<()> {
+    match conflict {
+        Some(reason) => Err(ImgQualityError::AnalysisError(reason.into())),
+        None => Ok(()),
+    }
+}
+
+fn saved_photos_naming_conflict(marker: &WorkingCopyMarker, policy: &str) -> Option<&'static str> {
+    match marker.photos_import_naming_policy.as_deref() {
+        Some(bound) if bound != policy => Some(
+            "Photos import naming policy changed during resume; checkpoint and sources retained",
+        ),
+        None if (!marker.photos_imported_assets.is_empty()
+            || !marker.tier2_imported_assets.is_empty()
+            || marker.tier2_in_progress)
+            && policy != photos_import_naming_policy_with(None) =>
+        {
+            Some("Legacy Photos proof has no naming policy; restore legacy names before resume")
+        }
+        _ => None,
+    }
+}
+
+/// Check an ordinary saved task's delivery contract using only checkpoint facts.
+/// A local checkpoint may still be continued to import its verified outputs.
+pub fn saved_delivery_conflict(
+    marker: &WorkingCopyMarker,
+    requested: &crate::fast_img_store::FailedRetryDeliveryIntent,
+) -> Result<Option<&'static str>> {
+    use crate::fast_img_store::FailedRetryDeliveryIntent;
+    use crate::pipeline::verification::{FastImgStageName, Gate2Checks, Gate3Checks};
+    match requested {
+        FailedRetryDeliveryIntent::Local => {
+            // Local delivery goes straight from Gate 1 to cleanup. A terminal
+            // stage alone, or missing legacy history, establishes no Photos intent.
+            let photos_bound = marker.photos_library_path.is_some()
+                || marker.photos_import_naming_policy.is_some()
+                || !marker.photos_imported_assets.is_empty()
+                || !marker.tier2_imported_assets.is_empty()
+                || marker.tier2_in_progress
+                || marker
+                    .photos_submission_history()
+                    .is_some_and(|h| !h.intents.is_empty())
+                || marker.gate2_checks != Gate2Checks::default()
+                || marker.gate3_checks != Gate3Checks::default()
+                || matches!(
+                    marker.stage,
+                    FastImgStageName::Importing
+                        | FastImgStageName::ImportComplete
+                        | FastImgStageName::Gate2Passed
+                        | FastImgStageName::Gate2Failed
+                        | FastImgStageName::DeepScanComplete
+                        | FastImgStageName::Gate3Passed
+                        | FastImgStageName::Gate3Failed
+                );
+            if photos_bound {
+                return Ok(Some(
+                    "Saved Photos delivery cannot be continued as local delivery; checkpoint and sources retained",
+                ));
+            }
+            // A completed legacy local delivery can be reported or promoted to
+            // Photos. A retry child has a separate immutable delivery contract.
+            if !marker.local_delivery_requested
+                && !marker.is_terminal()
+                && marker.failed_retry_manifest_blake3.is_none()
+                && !crate::fast_img_store::has_started_local_cleanup(marker)?
+            {
+                return Ok(Some(
+                    "Incomplete saved task has no recorded local delivery intent; start a new local task to authorize source cleanup",
+                ));
+            }
+            Ok(None)
+        }
+        FailedRetryDeliveryIntent::Photos {
+            library_path,
+            naming_policy,
+        } => {
+            if let (Some(bound), Some(requested)) = (&marker.photos_library_path, library_path)
+                && bound != requested
+            {
+                return Ok(Some(
+                    "Photos library binding mismatch; checkpoint and sources retained",
+                ));
+            }
+            Ok(saved_photos_naming_conflict(marker, naming_policy))
+        }
+    }
+}
+
+/// Enforce the same conflict decision as the read-only launch preview.
+pub fn validate_saved_delivery(
+    marker: &WorkingCopyMarker,
+    requested: &crate::fast_img_store::FailedRetryDeliveryIntent,
+) -> Result<()> {
+    require_compatible_delivery(saved_delivery_conflict(marker, requested)?)
 }
 
 fn bind_photos_import_naming_policy_with(
     marker: &mut WorkingCopyMarker,
     photos: Option<&crate::infra::runtime_config::PhotosPolicy>,
 ) -> Result<bool> {
-    let root = photos.and_then(|config| config.import_root.as_deref());
-    let album = photos.and_then(|config| config.album_name.as_deref());
-    let preserve = photos.is_none_or(|config| config.preserve_folder_structure);
     let policy = photos_import_naming_policy_with(photos);
-    let legacy = root.is_none() && album.is_none() && preserve;
-    match marker.photos_import_naming_policy.as_deref() {
-        Some(bound) if bound != policy => Err(ImgQualityError::AnalysisError(
-            "Photos import naming policy changed during resume; checkpoint and sources retained"
-                .into(),
-        )),
-        None if !legacy
-            && (!marker.photos_imported_assets.is_empty()
-                || !marker.tier2_imported_assets.is_empty()
-                || marker.tier2_in_progress) =>
-        {
-            Err(ImgQualityError::AnalysisError(
-                "Legacy Photos proof has no naming policy; restore legacy names before resume"
-                    .into(),
-            ))
-        }
-        Some(_) => Ok(false),
-        None => {
-            marker.photos_import_naming_policy = Some(policy);
-            Ok(true)
-        }
+    require_compatible_delivery(saved_photos_naming_conflict(marker, &policy))?;
+    if marker.photos_import_naming_policy.is_some() {
+        Ok(false)
+    } else {
+        marker.photos_import_naming_policy = Some(policy);
+        Ok(true)
     }
 }
 
@@ -3594,12 +3703,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             ))
         };
         if let Err(error) = aae_check {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &candidate.path,
                 &error.to_string(),
                 Some("original_aae_unverified"),
                 FileFailurePhase::MetadataPreparation,
+                Some(&candidate.blake3),
             );
             metadata_failures += 1;
             record_tier2_preparation_failure(
@@ -3669,7 +3779,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 }
                 Err(error) => {
                     metadata_failures += 1;
-                    log_file_failure_at_phase(
+                    log_file_failure_with_source_hash(
                         "img",
                         &candidate.path,
                         &error.to_string(),
@@ -3679,6 +3789,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                             "gif_original_preparation_failed"
                         }),
                         FileFailurePhase::MetadataPreparation,
+                        Some(&candidate.blake3),
                     );
                     record_tier2_preparation_failure(
                         &mut failures,
@@ -3703,12 +3814,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Err(error) => {
                 metadata_failures += 1;
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
                     &error.to_string(),
                     Some("original_xmp_discovery_failed"),
                     FileFailurePhase::MetadataPreparation,
+                    Some(&candidate.blake3),
                 );
                 record_tier2_preparation_failure(
                     &mut failures,
@@ -3882,12 +3994,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Err(error) => {
                 metadata_failures += 1;
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
                     &error.to_string(),
                     Some("original_xmp_preparation_failed"),
                     FileFailurePhase::MetadataPreparation,
+                    Some(&candidate.blake3),
                 );
                 record_tier2_preparation_failure(
                     &mut failures,
@@ -5021,6 +5134,9 @@ on run argv
             if operationMode is "import" and errNum is -1743 then
                 error "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION" number -1743
             end if
+            if operationMode is "import" and errNum is -600 then
+                error "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION" number -600
+            end if
             error errMsg number errNum
         end try
         if operationMode is not "import" then
@@ -5247,7 +5363,8 @@ where
         &mut query_assets,
         &mut is_quarantined,
     )?;
-    if marker.failed_retry_manifest_blake3.is_some() {
+    let failed_only = marker.failed_retry_manifest_blake3.is_some();
+    if failed_only {
         plan = photos_import_checkpoint_plan(marker, &mut is_quarantined)?;
     }
     let mut reconcile_imports = |entries: &[(PathBuf, String)]| {
@@ -5296,7 +5413,9 @@ where
     import_marker_outputs_with_photos_checkpoint_with(
         marker,
         plan,
-        reconcile_existing,
+        // The manifest-bound pass above already checked the child and every ancestor.
+        // A second album/name lookup can collide with unrelated assets.
+        reconcile_existing && !failed_only,
         held,
         &mut query_assets,
         &mut is_quarantined,
@@ -5331,9 +5450,11 @@ where
     )?;
     if reconcile_existing {
         progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
+        let lookup_entries =
+            submission_checkpoint::resume_lookup_entries(marker, &plan.pending_entries);
         reconcile_uncheckpointed_photos_assets(
             marker,
-            &plan.pending_entries,
+            &lookup_entries,
             query_assets,
             is_quarantined,
             reconcile_imports,
@@ -6800,9 +6921,7 @@ fn checkpoint_photos_import_window(
         .photos_imported_assets
         .sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     write_marker_atomic(&updated).map_err(|err| {
-        ImgQualityError::AnalysisError(format!(
-            "write Photos import checkpoint marker failed: {err}"
-        ))
+        submission_checkpoint::checkpoint_error("write Photos import checkpoint marker failed", err)
     })?;
     *marker = updated;
     super::photos_import_metrics::verified(assets.len());
@@ -7052,16 +7171,9 @@ fn run_photos_import_applescript_with_dispatch(
             // The guarded request contains only one Photos media import.
             if operation == "import"
                 && manifest_entries.len() == 1
-                && output.stderr.trim().lines().count() == 1
-                && output
-                    .stderr
-                    .trim()
-                    .rsplit_once("execution error: ")
-                    .is_some_and(|(_, message)| {
-                        message == "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)"
-                    })
+                && photos_applescript_reported_unsent(&output.stderr)
             {
-                return Err(ImgQualityError::Other(PhotosAppleEventDenied(error).into()));
+                return Err(ImgQualityError::Other(PhotosMediaNotSent(error).into()));
             }
             return Err(error);
         }
@@ -7108,18 +7220,33 @@ fn run_photos_import_applescript_with_dispatch(
 }
 
 #[derive(Debug)]
-struct PhotosAppleEventDenied(ImgQualityError);
+struct PhotosMediaNotSent(ImgQualityError);
 
-impl std::fmt::Display for PhotosAppleEventDenied {
+impl std::fmt::Display for PhotosMediaNotSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
     }
 }
 
-impl std::error::Error for PhotosAppleEventDenied {}
+impl std::error::Error for PhotosMediaNotSent {}
+
+fn photos_applescript_reported_unsent(stderr: &str) -> bool {
+    let Some((position, reason)) = stderr.trim().split_once(": execution error: ") else {
+        return false;
+    };
+    let decimal = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    position
+        .split_once(':')
+        .is_some_and(|(start, end)| decimal(start) && decimal(end))
+        && matches!(
+            reason,
+            "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)"
+                | "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION (-600)"
+        )
+}
 
 fn photos_dispatch_error_is_known_unsent(error: &ImgQualityError) -> bool {
-    matches!(error, ImgQualityError::Other(error) if error.is::<PhotosAppleEventDenied>())
+    matches!(error, ImgQualityError::Other(error) if error.is::<PhotosMediaNotSent>())
 }
 
 fn arm_applescript_submission(
@@ -7127,9 +7254,10 @@ fn arm_applescript_submission(
     intent: &crate::pipeline::verification::PhotosSubmissionIntent,
 ) -> Result<()> {
     crate::fast_img_store::arm_photos_submission(marker, intent).map_err(|error| {
-        ImgQualityError::AnalysisError(format!(
-            "Photos dispatch identity could not be persisted; this media import was not sent: {error}"
-        ))
+        submission_checkpoint::checkpoint_error(
+            "Photos dispatch identity could not be persisted; this media import was not sent",
+            error,
+        )
     })
 }
 
@@ -7790,7 +7918,9 @@ fn photos_applescript_import_chunk_error(
         if stderr.contains("-1743") || stderr.contains("Not authorized to send Apple events") {
             " ❌ Import Failed: Missing AppleScript Automation Privilege! Please open macOS System \
              Settings -> Privacy & Security -> Automation, check 'Photos' under your terminal app \
-             (or Modern Format Boost), and try again."
+             (or Pemia), and try again."
+        } else if photos_applescript_reported_unsent(stderr) {
+            " Photos was unavailable before media submission. Continue when Photos is available."
         } else if context.is_some() {
             " Photos returned an empty import result for this file; creation of a Photos asset \
              remains unconfirmed. The verifier fails closed and preserves sources until \
@@ -10699,6 +10829,38 @@ mod tests {
             fast_img_optimized_import_album_name(&marker, "root.JXL"),
             "✨/✨Batch_optimized"
         );
+    }
+
+    #[test]
+    fn ordinary_saved_delivery_requires_positive_photos_evidence() {
+        use crate::fast_img_store::FailedRetryDeliveryIntent::{Local, Photos};
+        use crate::pipeline::verification::FastImgStageName;
+        let root = tempfile::tempdir().unwrap();
+        let mut marker = WorkingCopyMarker::new(root.path().join("src"), root.path().join("wc"), 0);
+        marker.stage = FastImgStageName::CleanupComplete;
+        let mut old = serde_json::to_value(marker).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("photos_submission_history");
+        let mut marker: WorkingCopyMarker = serde_json::from_value(old).unwrap();
+        assert!(marker.photos_submission_history().is_none());
+        let photos = Photos {
+            library_path: None,
+            naming_policy: photos_import_naming_policy_with(None),
+        };
+        validate_saved_delivery(&marker, &Local).unwrap();
+        validate_saved_delivery(&marker, &photos).unwrap();
+        marker.stage = FastImgStageName::OutputPrepared;
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
+        validate_saved_delivery(&marker, &photos).unwrap();
+        Local.bind_new_marker(&mut marker);
+        validate_saved_delivery(&marker, &Local).unwrap();
+        marker.photos_library_path = Some(root.path().join("Saved.photoslibrary"));
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
+        validate_saved_delivery(&marker, &photos).unwrap();
+        marker.photos_library_path = None;
+        marker.stage = FastImgStageName::Gate2Failed;
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
     }
 
     #[test]
@@ -13707,6 +13869,8 @@ end mfbResolveAlbumComponent
             .split_once("set importedIds to {}")
             .unwrap();
         assert!(preflight.contains("mfbResolveManifestAlbums(manifestLines, createMissing)"));
+        assert!(preflight.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
+        assert!(!import.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
         assert!(import.contains("targetAlbumId is not currentAlbumId"));
         assert!(import.contains("import fileList into targetAlbum"));
         assert!(preflight.contains("set end of resultIds to targetAlbumId"));
@@ -13723,6 +13887,29 @@ end mfbResolveAlbumComponent
         ] {
             assert_eq!(photos_import_retry_reason(detail), None);
         }
+    }
+
+    #[test]
+    fn only_exact_applescript_reports_prove_a_media_request_was_not_sent() {
+        for message in [
+            "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)",
+            "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION (-600)",
+        ] {
+            let report = format!("1925:1931: execution error: {message}\n");
+            assert!(photos_applescript_reported_unsent(&report));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "filename {report}"
+            )));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "10:20: execution error: {report}"
+            )));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "additional failure\n{report}"
+            )));
+        }
+        assert!(!photos_applescript_reported_unsent(
+            "1925:1931: execution error: Application isn't running. (-600)"
+        ));
     }
 
     #[test]
@@ -14785,7 +14972,7 @@ end mfbResolveAlbumComponent
                     reserved_counts.push(saved.photos_submission_history().unwrap().intents.len());
                     if fail_second_send && sends == 2 {
                         return Err(ImgQualityError::Other(
-                            PhotosAppleEventDenied(ImgQualityError::AnalysisError(
+                            PhotosMediaNotSent(ImgQualityError::AnalysisError(
                                 "AppleEvents denied (-1743)".into(),
                             ))
                             .into(),
@@ -14797,16 +14984,44 @@ end mfbResolveAlbumComponent
                 None,
             );
             if fail_second_send {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("AppleEvents denied (-1743)")
-                );
+                let detail = result.unwrap_err().to_string();
+                assert!(detail.contains("AppleEvents denied (-1743)"), "{detail}");
                 assert_eq!(marker.photos_imported_assets.len(), 1);
                 let armed = crate::fast_img_store::uncertain_photos_intents(&marker)?;
                 assert_eq!(armed.len(), 1, "typed denial releases only its own request");
                 assert_eq!(armed[0].source_rel, "a.jpg");
+                let saved = crate::pipeline::verification::read_marker(&output)?;
+                let history = saved.photos_submission_history().unwrap();
+                let mut pending =
+                    photos_import_checkpoint_plan(&saved, |_| Ok(false))?.pending_entries;
+                assert_eq!(pending.len(), 1);
+                assert!(submission_checkpoint::resume_lookup_entries(&saved, &pending).is_empty());
+                let mut mixed = saved.clone();
+                let mut possible = history.intents[1].clone();
+                possible.backend =
+                    crate::pipeline::verification::PhotosSubmissionBackend::Applescript {
+                        request_id: "possible-later-send".into(),
+                    };
+                mixed
+                    .record_photos_submissions(&[possible])
+                    .map_err(ImgQualityError::AnalysisError)?;
+                assert_eq!(
+                    submission_checkpoint::resume_lookup_entries(&mixed, &pending).len(),
+                    1
+                );
+                pending[0].album_name.push_str("-changed");
+                assert_eq!(
+                    submission_checkpoint::resume_lookup_entries(&saved, &pending).len(),
+                    1
+                );
+                assert_eq!(
+                    history.confirmed_unsent.iter().copied().collect::<Vec<_>>(),
+                    [1]
+                );
+                assert!(
+                    crate::fast_img_store::arm_photos_submission(&saved, &history.intents[1])
+                        .is_err()
+                );
             } else {
                 let handle = result?;
                 assert_eq!(handle.imported_assets.len(), 2);
@@ -17095,7 +17310,7 @@ end mfbResolveAlbumComponent
         use super::{safe_delete_jpeg_source_observed, safe_delete_matching_xmp_sidecar_observed};
         use crate::common_utils::calculate_blake3_hash;
 
-        for failure in ["ready", "replaced", "media receipt", "none"] {
+        for failure in ["ready", "replaced", "media receipt", "reappeared", "none"] {
             let root = tempfile::tempdir()?;
             let source = root.path().join("source.jpg");
             let output = root.path().join("output.jpg");
@@ -17139,6 +17354,9 @@ end mfbResolveAlbumComponent
                                 "synthetic journal failure".into(),
                             ));
                         }
+                        ("reappeared", Event::Removed, Kind::Media) => {
+                            std::fs::write(&source, b"new media at the original path")?;
+                        }
                         ("replaced", Event::Ready, _) => {
                             let replacement = root.path().join("replacement.jpg");
                             std::fs::copy(&source, &replacement)?;
@@ -17163,6 +17381,12 @@ end mfbResolveAlbumComponent
                     assert_eq!(events.len(), 3);
                     assert_eq!(removed.len(), 0);
                     assert!(source.is_file() && xmp.is_file());
+                }
+                "reappeared" => {
+                    assert_eq!(&events[3..], &[(Event::Removed, Kind::Media)]);
+                    assert_eq!(removed, vec![source.clone()]);
+                    assert_eq!(std::fs::read(&source)?, b"new media at the original path");
+                    assert_eq!(std::fs::read(&xmp)?, b"synthetic XMP fixture");
                 }
                 "media receipt" => {
                     assert_eq!(&events[3..], &[(Event::Removed, Kind::Media)]);
@@ -17252,7 +17476,6 @@ end mfbResolveAlbumComponent
             let source = root.path().join("source.jpg");
             let output = root.path().join("output.JXL");
             let sidecar = root.path().join("source.xmp");
-            std::fs::write(&source, b"source retained")?;
             std::fs::write(&output, b"output retained")?;
             std::fs::write(&sidecar, b"verified XMP")?;
             let verified = super::VerifiedXmpCleanup::capture(sidecar.clone())?;
@@ -17271,18 +17494,12 @@ end mfbResolveAlbumComponent
             }
             let mut removed = Vec::new();
             assert!(
-                super::delete_matching_xmp_sidecar_path(
-                    &source,
-                    &output,
-                    Some(&verified),
-                    &mut removed,
-                    false,
-                )
-                .is_err(),
+                super::delete_matching_xmp_sidecar_path(&source, &output, &verified, &mut removed,)
+                    .is_err(),
                 "{change} must invalidate the sidecar unlink proof"
             );
             assert_eq!(removed.len(), 0);
-            assert!(source.exists() && output.exists() && sidecar.exists());
+            assert!(!source.exists() && output.exists() && sidecar.exists());
         }
         Ok(())
     }

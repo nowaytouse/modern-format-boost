@@ -3,10 +3,14 @@
 use crate::infra::drag_drop::{ProcessingFilter, ScanEntry, ScanRoute, inspect_content};
 use anyhow::{Context, Result, ensure};
 use foundation::image::live_photo::{LivePhotoIdentifierEvidence, inspect_identifier_pair};
+use foundation::metadata::MAX_XMP_PREVIEW_BYTES;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub const SUBMIT_IMG: &str = "submit_img";
+pub const SUBMIT_VID: &str = "submit_vid";
 
 #[derive(Debug, Serialize)]
 pub struct RoutingPlan {
@@ -24,6 +28,26 @@ pub struct RoutingPlan {
     pub relationships: Vec<RelationshipObservation>,
     pub storage: StorageObservation,
     pub storage_scope: StorageScope,
+    pub disk_admission: DiskAdmission,
+}
+
+/// The minimum includes the selected media for all plans on this destination volume.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DiskAdmission {
+    NotRequired,
+    Unknown,
+    Required { minimum_free_bytes: u64 },
+}
+
+impl DiskAdmission {
+    #[must_use]
+    pub fn minimum(&self) -> Option<u64> {
+        match self {
+            Self::Required { minimum_free_bytes } => Some(*minimum_free_bytes),
+            Self::Unknown | Self::NotRequired => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -40,6 +64,8 @@ pub struct StorageObservation {
     pub directory: Option<PathBuf>,
     pub available_bytes: Option<u64>,
     pub diagnostic: Option<String>,
+    #[serde(skip)]
+    device: Option<u64>,
 }
 
 impl Default for StorageObservation {
@@ -49,6 +75,7 @@ impl Default for StorageObservation {
             directory: None,
             available_bytes: None,
             diagnostic: Some("destination_not_bound".to_owned()),
+            device: None,
         }
     }
 }
@@ -56,10 +83,33 @@ impl Default for StorageObservation {
 impl StorageObservation {
     #[must_use]
     pub fn observe(directory: Result<PathBuf>) -> Self {
-        Self::observe_with(directory, crate::infra::system_checks::get_disk_free_space)
+        Self::observe_with(directory, crate::infra::system_checks::volume_capacity)
     }
 
-    fn observe_with(directory: Result<PathBuf>, probe: impl FnOnce(&Path) -> Result<u64>) -> Self {
+    /// Share a capacity snapshot across plans on the same destination filesystem.
+    pub fn observe_destination(
+        directory: Result<PathBuf>,
+        observed: &mut std::collections::BTreeMap<u64, u64>,
+    ) -> Self {
+        Self::observe_with(directory, |path| {
+            let device = crate::infra::system_checks::volume_identity(path)?;
+            if let Some(bytes) = observed.get(&device) {
+                return Ok((device, *bytes));
+            }
+            let (measured, bytes) = crate::infra::system_checks::volume_capacity(path)?;
+            ensure!(
+                measured == device,
+                "destination volume changed during preflight"
+            );
+            observed.insert(device, bytes);
+            Ok((device, bytes))
+        })
+    }
+
+    fn observe_with(
+        directory: Result<PathBuf>,
+        probe: impl FnOnce(&Path) -> Result<(u64, u64)>,
+    ) -> Self {
         let observed = directory.and_then(|path| {
             let directory = std::fs::canonicalize(&path).with_context(|| {
                 format!("resolve storage observation directory {}", path.display())
@@ -69,17 +119,19 @@ impl StorageObservation {
                 "storage observation path is not a directory: {}",
                 directory.display()
             );
-            let available_bytes = probe(&directory)?;
-            Ok((directory, available_bytes))
+            let (device, available_bytes) = probe(&directory)?;
+            Ok((directory, device, available_bytes))
         });
         match observed {
-            Ok((directory, available_bytes)) => Self {
+            Ok((directory, device, available_bytes)) => Self {
+                device: Some(device),
                 status: "observed",
                 directory: Some(directory),
                 available_bytes: Some(available_bytes),
                 diagnostic: None,
             },
             Err(error) => Self {
+                device: None,
                 status: "unknown",
                 directory: None,
                 available_bytes: None,
@@ -110,7 +162,6 @@ pub enum XmpXmlObservation {
 }
 
 // Keep the additional XML work bounded even on a large sidecar inventory.
-const MAX_XMP_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_XMP_PREVIEW_FILES: usize = 128;
 
 /// Filename candidates with optional Live Photo identifier evidence.
@@ -307,8 +358,8 @@ impl RoutingPlan {
         let mut remaining_xmp_bytes = MAX_XMP_PREVIEW_BYTES;
         for entry in &scan.entries {
             let (action, reason) = match (entry.route, entry.selected) {
-                (ScanRoute::Image, true) => ("submit_img", "content_routed_to_image_worker"),
-                (ScanRoute::Video, true) => ("submit_vid", "content_routed_to_video_worker"),
+                (ScanRoute::Image, true) => (SUBMIT_IMG, "content_routed_to_image_worker"),
+                (ScanRoute::Video, true) => (SUBMIT_VID, "content_routed_to_video_worker"),
                 (ScanRoute::Image | ScanRoute::Video, false) => {
                     ("retain", "excluded_by_selected_media_filter")
                 }
@@ -382,6 +433,7 @@ impl RoutingPlan {
         );
         let mut relationships = filename_relationships(&entries);
         enrich_live_photo_relationships(&mut relationships, &scan.entries, inspect_identifier_pair);
+        scan.verify_directories()?;
         Ok(Self {
             input: input.to_path_buf(),
             output_requested: output.map(Path::to_path_buf),
@@ -396,6 +448,7 @@ impl RoutingPlan {
             entries,
             relationships,
             storage: StorageObservation::default(),
+            disk_admission: DiskAdmission::Unknown,
             storage_scope: if output.is_some() && !in_place {
                 StorageScope::Output
             } else {
@@ -413,8 +466,27 @@ pub struct PreflightReport {
     pub execution_started: bool,
     pub plans: Vec<RoutingPlan>,
     pub workers: Vec<WorkerObservation>,
-    pub launcher_minimum_free_bytes: Option<u64>,
     pub scratch_storage: Option<StorageObservation>,
+    pub host_memory: Option<HostMemory>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostMemory {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl HostMemory {
+    fn observe() -> Option<Self> {
+        let mut system = sysinfo::System::new().ok()?;
+        system.refresh_memory();
+        let total_bytes = system.total_memory();
+        let available_bytes = system.available_memory();
+        (total_bytes > 0 && available_bytes <= total_bytes).then_some(Self {
+            available_bytes,
+            total_bytes,
+        })
+    }
 }
 
 /// A readable executable-file observation, not an encoder capability or execution proof.
@@ -493,28 +565,56 @@ impl WorkerObservation {
 
 impl PreflightReport {
     pub fn new(
-        plans: Vec<RoutingPlan>,
+        mut plans: Vec<RoutingPlan>,
         workers: Vec<WorkerObservation>,
         scratch_directory: impl FnOnce() -> Result<PathBuf>,
     ) -> Result<Self> {
-        let selected_bytes = plans.iter().try_fold(0_u64, |sum, plan| {
-            sum.checked_add(plan.selected_media_bytes)
-                .context("selected media byte count overflow")
-        })?;
+        use crate::infra::system_checks::{needs_destination_gate, volume_minimums};
         let has_selected_media = plans
             .iter()
             .any(|plan| plan.selected_images > 0 || plan.selected_videos > 0);
-        let launcher_minimum_free_bytes = has_selected_media
-            .then(|| crate::infra::system_checks::minimum_free_disk_bytes(selected_bytes))
-            .transpose()?;
+        let mut demands = Vec::new();
+        let mut all_volumes_bound = true;
+        for plan in &mut plans {
+            let selected = plan.selected_images > 0 || plan.selected_videos > 0;
+            let output = plan
+                .output_requested
+                .as_deref()
+                .filter(|_| !plan.in_place_requested);
+            match (
+                needs_destination_gate(selected, &plan.input, output),
+                plan.storage.device,
+            ) {
+                (Ok(false), _) => plan.disk_admission = DiskAdmission::NotRequired,
+                (Ok(true), Some(device)) => {
+                    demands.push((device, plan.selected_media_bytes));
+                }
+                (Ok(true), None) | (Err(_), _) => all_volumes_bound = false,
+            }
+        }
+        // An unbound active destination could share any known volume. Its bytes
+        // cannot be excluded from the minimum of those other plans.
+        if all_volumes_bound {
+            let minimums = volume_minimums(demands)?;
+            for plan in &mut plans {
+                if plan.disk_admission == DiskAdmission::Unknown
+                    && let Some(minimum) =
+                        plan.storage.device.and_then(|device| minimums.get(&device))
+                {
+                    plan.disk_admission = DiskAdmission::Required {
+                        minimum_free_bytes: *minimum,
+                    };
+                }
+            }
+        }
         Ok(Self {
-            schema_version: 6,
+            schema_version: 8,
             scope: "launcher_routing_snapshot",
             read_only: true,
             execution_started: false,
             plans,
             workers,
-            launcher_minimum_free_bytes,
+            host_memory: has_selected_media.then(HostMemory::observe).flatten(),
             scratch_storage: has_selected_media
                 .then(|| StorageObservation::observe(scratch_directory())),
         })
@@ -527,6 +627,76 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn destination_gates_match_shared_separate_idle_existing_sync_and_unknown_volumes() -> Result<()>
+    {
+        use crate::infra::system_checks::minimum_free_disk_bytes;
+        let temp = tempfile::tempdir()?;
+        let active = temp.path().join("active");
+        let idle = temp.path().join("idle");
+        let output = temp.path().join("adjacent");
+        fs::create_dir(&active)?;
+        fs::create_dir(&idle)?;
+        fs::write(active.join("source.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(idle.join("notes.txt"), b"copy if output exists")?;
+        let make =
+            |input: &Path, output: Option<&Path>, device: Option<u64>| -> Result<RoutingPlan> {
+                let mut plan =
+                    RoutingPlan::inspect(input, output, ProcessingFilter::Both, output.is_none())?;
+                plan.storage =
+                    StorageObservation::observe_with(Ok(temp.path().to_path_buf()), |_| {
+                        Ok((device.context("synthetic unknown destination")?, 0))
+                    });
+                Ok(plan)
+            };
+        let inspect =
+            |plans| PreflightReport::new(plans, Vec::new(), || Ok(temp.path().to_path_buf()));
+        let plan = make(&active, None, Some(11))?;
+        let bytes = plan.selected_media_bytes;
+        assert!(bytes > 0);
+        let report = inspect(vec![
+            plan,
+            make(&active, None, Some(11))?,
+            make(&active, None, Some(22))?,
+            make(&idle, None, None)?,
+            make(&idle, Some(&output), Some(33))?,
+        ])?;
+        let allowance = minimum_free_disk_bytes(0)?;
+        assert_eq!(
+            report.plans[0].disk_admission.minimum(),
+            Some(allowance + bytes * 2)
+        );
+        assert_eq!(
+            report.plans[1].disk_admission,
+            report.plans[0].disk_admission
+        );
+        assert_eq!(
+            report.plans[2].disk_admission.minimum(),
+            Some(allowance + bytes)
+        );
+        assert_eq!(report.plans[3].disk_admission, DiskAdmission::NotRequired);
+        assert_eq!(report.plans[4].disk_admission, DiskAdmission::NotRequired);
+        assert!(!output.exists());
+        fs::create_dir(&output)?;
+        let conditional = inspect(vec![make(&idle, Some(&output), Some(33))?])?;
+        assert_eq!(
+            conditional.plans[0].disk_admission.minimum(),
+            Some(allowance)
+        );
+        assert!(conditional.workers.is_empty());
+        assert!(conditional.host_memory.is_none());
+        assert!(conditional.scratch_storage.is_none());
+        let unknown = inspect(vec![
+            make(&active, None, Some(11))?,
+            make(&active, None, None)?,
+            make(&idle, None, None)?,
+        ])?;
+        assert_eq!(unknown.plans[0].disk_admission, DiskAdmission::Unknown);
+        assert_eq!(unknown.plans[1].disk_admission, DiskAdmission::Unknown);
+        assert_eq!(unknown.plans[2].disk_admission, DiskAdmission::NotRequired);
+        Ok(())
+    }
+
+    #[test]
     fn storage_observation_preserves_known_zero_and_does_not_create_outputs() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let observed = StorageObservation::observe_with(Ok(temp.path().to_path_buf()), |path| {
@@ -534,7 +704,7 @@ mod tests {
                 path == fs::canonicalize(temp.path())?,
                 "unexpected directory"
             );
-            Ok(0)
+            Ok((17, 0))
         });
         assert_eq!(observed.status, "observed");
         assert_eq!(observed.available_bytes, Some(0));
@@ -562,7 +732,7 @@ mod tests {
         ] {
             let observation = StorageObservation::observe_with(directory, |_| {
                 called.set(true);
-                Ok(123)
+                Ok((17, 123))
             });
             assert_eq!(observation.status, "unknown");
             assert!(observation.directory.is_none());
@@ -846,11 +1016,8 @@ mod tests {
             Ok(temp.path().join("absent-scratch"))
         })?;
         let document = serde_json::to_value(report)?;
-        assert_eq!(document["schema_version"], 6);
-        assert_eq!(
-            document["launcher_minimum_free_bytes"],
-            2_147_483_648_u64 + u64::try_from(jpeg.len())?
-        );
+        assert_eq!(document["schema_version"], 8);
+        assert_eq!(document["plans"][0]["disk_admission"]["status"], "unknown");
         assert_eq!(document["plans"][0]["storage_scope"], "output");
         assert_eq!(document["scratch_storage"]["status"], "unknown");
         assert!(!temp.path().join("absent-scratch").exists());
@@ -962,6 +1129,18 @@ mod tests {
             ("outside-cdata.xmp", b"<x/><![CDATA[ ]]>"),
             ("outside-reference.xmp", b"<x/>&#32;"),
             ("bad-comment.xmp", b"<x><!--bad--comment--></x>"),
+            ("nul.xmp", b"<x>bad\0text</x>"),
+            ("bad-xml-char-ref.xmp", b"<x>&#1;</x>"),
+            ("bad-xml-attr-ref.xmp", b"<x attr='&#xFFFF;'/>"),
+            (
+                "duplicate-encoding.xmp",
+                b"<?xml version='1.0' encoding='UTF-8' encoding='UTF-16'?><x/>",
+            ),
+            ("misplaced-declaration.xmp", b"<x><?xml version='1.0'?></x>"),
+            (
+                "duplicate-declaration.xmp",
+                b"<?xml version='1.0'?><?xml version='1.0'?><x/>",
+            ),
         ];
         for (name, packet) in malformed {
             fs::write(input.join(name), packet)?;
@@ -980,6 +1159,93 @@ mod tests {
         }
         assert!(plan.relationships.iter().all(|entry| !entry.verified));
         assert_eq!(fs::read(input.join("valid.xmp"))?, valid);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_xmp_encoding_uses_packet_bytes_and_keeps_relationships_unverified() -> Result<()> {
+        use XmpXmlObservation::{Checked, Rejected, Unavailable};
+
+        fn utf16(xml: &str, little: bool, bom: bool) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for word in bom.then_some(0xfeff).into_iter().chain(xml.encode_utf16()) {
+                bytes.extend(if little {
+                    word.to_le_bytes()
+                } else {
+                    word.to_be_bytes()
+                });
+            }
+            bytes
+        }
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let packet = "<?xml version='1.0' encoding='UTF-16'?><x>🌿</x>";
+        let cases = [
+            ("little", utf16(packet, true, true), Checked),
+            ("big", utf16(packet, false, true), Checked),
+            ("no-decl", utf16("<x/>", false, true), Checked),
+            (
+                "no-bom",
+                utf16("<?xml version='1.0' encoding='UTF-16LE'?><x/>", true, false),
+                Checked,
+            ),
+            (
+                "unproven",
+                utf16("<?xml version='1.0'?><x/>", true, false),
+                Unavailable,
+            ),
+            (
+                "conflict-byte-order",
+                utf16("<?xml version='1.0' encoding='UTF-16LE'?><x/>", false, true),
+                Rejected,
+            ),
+            (
+                "conflict-utf8",
+                b"<?xml version='1.0' encoding='UTF-16'?><x/>".to_vec(),
+                Rejected,
+            ),
+            ("bad-surrogate", vec![0xff, 0xfe, 0, 0xd8], Rejected),
+            ("odd-length", vec![0xfe, 0xff, 0], Rejected),
+            (
+                "unsupported",
+                b"<?xml version='1.0' encoding='windows-1252'?><x>\xe9</x>".to_vec(),
+                Unavailable,
+            ),
+            (
+                "utf32-bom",
+                vec![0xff, 0xfe, 0, 0, b'<', 0, 0, 0],
+                Unavailable,
+            ),
+            (
+                "xml11-reference",
+                b"<?xml version='1.1'?><x attr='&#1;'>&#x1;</x>".to_vec(),
+                Checked,
+            ),
+        ];
+        fs::write(path.join("little.jpg"), [0xff, 0xd8, 0xff, 0xd9])?;
+        for (name, bytes, _) in &cases {
+            fs::write(path.join(format!("{name}.xmp")), bytes)?;
+        }
+        let plan = RoutingPlan::inspect(path, None, ProcessingFilter::Both, true)?;
+        for (name, bytes, expected) in &cases {
+            let relative = PathBuf::from(format!("{name}.xmp"));
+            let entry = plan
+                .entries
+                .iter()
+                .find(|e| e.relative_path == relative)
+                .unwrap();
+            assert_eq!(entry.xmp_xml, Some(*expected), "{name}");
+            assert_eq!(entry.action, "preserve_sidecar");
+            assert_eq!(fs::read(path.join(relative))?, *bytes);
+        }
+        assert!(plan.relationships.iter().all(|r| !r.verified));
+        assert!(
+            plan.relationships
+                .iter()
+                .any(|r| r.source_relative_path == Path::new("little.xmp")
+                    && r.status == "candidate")
+        );
         Ok(())
     }
 

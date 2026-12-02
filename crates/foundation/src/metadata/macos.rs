@@ -663,12 +663,17 @@ fn system_time_from_macos_timespec(
             "Invalid {label}: nanoseconds out of range ({nsec})"
         )));
     }
-    let duration = std::time::Duration::new(
-        crate::numeric_cast::i64_to_u64_strict(sec, "added_time_sec")
-            .ok_or_else(|| io::Error::other(format!("Invalid {label}: negative seconds")))?,
-        u32::try_from(nsec).map_err(|e| io::Error::other(format!("Invalid {label} nsec: {e}")))?,
-    );
-    Ok(std::time::SystemTime::UNIX_EPOCH + duration)
+    let epoch = std::time::UNIX_EPOCH;
+    let seconds = std::time::Duration::from_secs(sec.unsigned_abs());
+    let whole = if sec < 0 {
+        epoch.checked_sub(seconds)
+    } else {
+        epoch.checked_add(seconds)
+    };
+    let nanos = std::time::Duration::from_nanos(u64::try_from(nsec).map_err(io::Error::other)?);
+    whole
+        .and_then(|time| time.checked_add(nanos))
+        .ok_or_else(|| io::Error::other(format!("Invalid {label}: timestamp out of range")))
 }
 
 fn set_time_attr(path: &Path, time: std::time::SystemTime, attr: u32) -> io::Result<()> {
@@ -718,13 +723,10 @@ fn write_time_attr(
         fileattr: 0,
         forkattr: 0,
     };
-    let duration = time
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map_err(io::Error::other)?;
+    let timestamp = filetime::FileTime::from_system_time(time);
     let mut buf = Timespec {
-        tv_sec: crate::numeric_cast::u64_to_i64_strict(duration.as_secs(), "timestamp_sec")
-            .ok_or_else(|| io::Error::other("Timestamp overflows i64"))?,
-        tv_nsec: i64::from(duration.subsec_nanos()),
+        tv_sec: timestamp.unix_seconds(),
+        tv_nsec: i64::from(timestamp.nanoseconds()),
     };
     let ret = set_attributes(
         (&raw mut attr_list).cast(),
@@ -966,6 +968,40 @@ mod tests {
 
         let actual = get_added_time(tmp.path()).unwrap_or_else(|e| panic!("get added time: {e}"));
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn published_finder_added_follows_final_name_and_refuses_replacement() -> std::io::Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let source = root.join("source");
+        let staged = root.join("candidate");
+        let target = root.join("final");
+        fs::write(&source, b"original")?;
+        fs::write(&staged, b"archive")?;
+        let verified = fs::metadata(&staged)?;
+        let expected = std::time::UNIX_EPOCH + std::time::Duration::new(19_710_317, 123_456_789);
+        set_added_time(&source, expected)?;
+        set_added_time(&staged, expected)?;
+        fs::hard_link(&staged, &target)?;
+        super::super::preserve_published_finder_added(&source, &target, &verified)?;
+        assert_eq!(get_added_time(&target)?, expected);
+        fs::remove_file(&staged)?;
+        assert_eq!(get_added_time(&target)?, expected);
+        let old_date = std::time::UNIX_EPOCH - std::time::Duration::new(43_200, 123_456_789);
+        set_added_time(&source, old_date)?;
+        super::super::preserve_published_finder_added(&source, &target, &verified)?;
+        assert_eq!(get_added_time(&target)?, old_date);
+        fs::rename(&target, &staged)?;
+        fs::write(&target, b"unrelated")?;
+        set_added_time(&target, expected)?;
+        assert!(
+            super::super::preserve_published_finder_added(&source, &target, &verified).is_err()
+        );
+        assert_eq!(get_added_time(&target)?, expected);
+        Ok(())
     }
 
     #[test]

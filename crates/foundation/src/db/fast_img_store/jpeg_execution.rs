@@ -19,9 +19,13 @@ pub const JPEG_EXECUTION_SCHEMA_VERSION: i32 =
     super::super::mfb_sqlite_store::FAST_IMG_JPEG_EXECUTION_SCHEMA_VERSION;
 pub const AVIF_EXECUTION_SCHEMA_VERSION: i32 =
     super::super::mfb_sqlite_store::FAST_IMG_AVIF_EXECUTION_SCHEMA_VERSION;
-pub const EXECUTION_TABLES: [(&str, i32); 2] = [
+pub const EXECUTION_TABLES: [(&str, i32); 3] = [
     ("fast_img_jpeg_execution", JPEG_EXECUTION_SCHEMA_VERSION),
     ("fast_img_avif_execution", AVIF_EXECUTION_SCHEMA_VERSION),
+    (
+        "fast_img_final_jpeg_decode",
+        super::super::mfb_sqlite_store::FAST_IMG_FINAL_DECODE_SCHEMA_VERSION,
+    ),
 ];
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 const MAX_SOURCE_RECEIPTS: usize = 64;
@@ -69,6 +73,7 @@ pub struct EncoderInvocation {
 }
 
 pub type JpegEncoderInvocation = EncoderInvocation;
+pub type JpegDecoderInvocation = EncoderInvocation;
 pub type AvifEncoderInvocation = EncoderInvocation;
 
 /// Verified private JPEG input and metadata-prepared candidate for existing-JXL replacement.
@@ -120,7 +125,7 @@ fn validate_digest(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
+pub(super) fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
     validate_digest(&invocation.executable_blake3)?;
     ensure!(
         Path::new(&invocation.executable).is_absolute()
@@ -132,7 +137,7 @@ fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
             && invocation.idle_timeout_seconds > 0
             && invocation.hard_timeout_seconds > 0
             && invocation.exit_code == 0,
-        "Fast IMG execution must describe one successful bounded encoder invocation"
+        "Fast IMG execution must describe one successful bounded codec invocation"
     );
     Ok(())
 }

@@ -31,6 +31,7 @@ pub(crate) mod quarantine;
 mod source_cleanup;
 #[cfg(target_os = "windows")]
 mod windows;
+mod xmp_preview;
 mod xmp_sidecar_index;
 
 pub use delivery_policy::{
@@ -351,6 +352,51 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
     apply_file_timestamps_inner(src, dst, None)
 }
 
+#[cfg(target_os = "macos")]
+fn present_finder_added(
+    value: io::Result<std::time::SystemTime>,
+) -> io::Result<Option<std::time::SystemTime>> {
+    match value {
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.to_string().contains("macOS unset sentinel") =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+/// APFS assigns Date Added per directory entry, including a newly published hard link.
+///
+/// # Errors
+/// Refuses a substituted destination or a date that cannot be copied and read back.
+#[cfg(target_os = "macos")]
+pub fn preserve_published_finder_added(
+    src: &Path,
+    dst: &Path,
+    verified: &std::fs::Metadata,
+) -> io::Result<()> {
+    let source = crate::io_utils::open_regular_nofollow(src)?;
+    let Some(expected) = present_finder_added(macos::get_added_time_on_file(&source))? else {
+        return Ok(());
+    };
+    let target = crate::io_utils::open_regular_nofollow(dst)?;
+    crate::io_utils::check_open_file_identity(verified, &target.metadata()?)?;
+    if present_finder_added(macos::get_added_time_on_file(&target))? != Some(expected) {
+        macos::set_added_time_on_file(&target, expected)?;
+        target.sync_all()?;
+    }
+    let published = crate::io_utils::open_regular_nofollow(dst)?;
+    crate::io_utils::check_open_file_identity(verified, &published.metadata()?)?;
+    if macos::get_added_time_on_file(&published)? != expected {
+        return Err(io::Error::other(
+            "Finder Date Added differs on the published file",
+        ));
+    }
+    Ok(())
+}
+
 fn apply_file_timestamps_inner(
     src: &Path,
     dst: &Path,
@@ -381,15 +427,15 @@ fn apply_file_timestamps_inner(
     let mut failures = Vec::new();
 
     #[cfg(target_os = "macos")]
-    let source_added_time = match handles.map_or_else(
+    let source_added_time = match present_finder_added(handles.map_or_else(
         || macos::get_added_time(src),
         |(source, _)| macos::get_added_time_on_file(source),
-    ) {
-        Ok(added) => Some(added),
+    )) {
+        Ok(Some(added)) => Some(added),
         // macOS reports a sentinel when Date Added was never set (e.g. volumes that
         // don't track it). That is absence, not failure: skip the field, never
         // fabricate a value, and do not block timestamp preservation.
-        Err(e) if e.to_string().contains("macOS unset sentinel") => {
+        Ok(None) => {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_METADATA,
                 &format!(
@@ -1343,6 +1389,8 @@ pub(crate) enum MetadataOwnership {
 }
 
 pub(crate) const XMP_OVERLAY_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Whole-input budget for read-only XMP previews, also enforced for a single packet.
+pub const MAX_XMP_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const XMP_OVERLAY_MAX_DEPTH: usize = 256;
 const XMP_OVERLAY_MAX_EVENTS: usize = 1_000_000;
 const JXL_APPEND_MAX_BOXES: usize = 1_000_000;
@@ -1723,45 +1771,6 @@ pub(crate) fn validate_xmp_preview_document(
     validate_xmp_document_with(file, path, true)
 }
 
-fn validate_xmp_preview_event(
-    event: &quick_xml::events::Event<'_>,
-    depth: usize,
-) -> Result<(), &'static str> {
-    use quick_xml::events::Event;
-    match event {
-        Event::Start(element) | Event::Empty(element) => {
-            for attribute in element.attributes() {
-                let attribute = attribute.map_err(|_| "invalid or duplicate XML attribute")?;
-                if attribute.value.contains('<')
-                    || quick_xml::escape::unescape(&attribute.value).is_err()
-                {
-                    return Err("invalid XML attribute value");
-                }
-            }
-        }
-        Event::Text(text) => {
-            if (depth == 0
-                && !text
-                    .bytes()
-                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
-                || text.contains("]]>")
-            {
-                return Err("invalid XML character data");
-            }
-        }
-        Event::CData(_) if depth == 0 => return Err("CDATA outside the XML root"),
-        Event::GeneralRef(reference)
-            if (depth == 0
-                || !(matches!(reference.resolve_char_ref(), Ok(Some(_)))
-                    || quick_xml::escape::resolve_xml_entity(reference.as_ref()).is_some())) =>
-        {
-            return Err("invalid or undefined XML entity reference");
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn validate_xmp_document_with(
     file: &mut std::fs::File,
     path: &Path,
@@ -1772,6 +1781,12 @@ fn validate_xmp_document_with(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("refusing empty XMP sidecar {}", path.display()),
+        ));
+    }
+    if preview && payload_size > MAX_XMP_PREVIEW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "XMP exceeds the preview byte budget",
         ));
     }
     if payload_size > XMP_OVERLAY_MAX_BYTES {
@@ -1785,22 +1800,38 @@ fn validate_xmp_document_with(
         ));
     }
 
-    let mut reader =
-        quick_xml::Reader::from_reader(BufReader::new((&mut *file).take(payload_size)));
-    reader.config_mut().check_comments = preview;
+    let mut input = BufReader::new((&mut *file).take(payload_size));
+    if preview {
+        xmp_preview::validate(&mut input, path)?;
+    } else {
+        validate_xmp_events(&mut input, path, None)?;
+    }
+    if input.into_inner().limit() != 0 || file.metadata()?.len() != payload_size {
+        return Err(io::Error::other(format!(
+            "XMP sidecar changed while validating XML: {}",
+            path.display()
+        )));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(payload_size)
+}
+
+fn validate_xmp_events(
+    input: impl std::io::BufRead,
+    path: &Path,
+    preview: Option<xmp_preview::Encoding>,
+) -> io::Result<()> {
+    let mut reader = quick_xml::Reader::from_reader(input);
+    reader.config_mut().check_comments = preview.is_some();
+    let mut version = quick_xml::XmlVersion::Implicit1_0;
     let mut buffer = Vec::new();
     let mut depth = 0_usize;
     let mut roots = 0_usize;
     let mut event_count = 0_usize;
     loop {
         let event = reader.read_event_into(&mut buffer);
-        if preview && let Ok(event) = &event {
-            validate_xmp_preview_event(event, depth).map_err(|reason| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {reason}", path.display()),
-                )
-            })?;
+        if let (Some(encoding), Ok(event)) = (preview, &event) {
+            xmp_preview::validate_event(event, depth, event_count, encoding, &mut version)?;
         }
         match event {
             Ok(quick_xml::events::Event::Start(_)) => {
@@ -1859,13 +1890,6 @@ fn validate_xmp_document_with(
         }
         buffer.clear();
     }
-    let unread = reader.into_inner().into_inner().limit();
-    if unread != 0 || file.metadata()?.len() != payload_size {
-        return Err(io::Error::other(format!(
-            "XMP sidecar changed while validating XML: {}",
-            path.display()
-        )));
-    }
     if roots != 1 || depth != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1875,8 +1899,7 @@ fn validate_xmp_document_with(
             ),
         ));
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(payload_size)
+    Ok(())
 }
 
 /// Validate that a sidecar is one non-empty, balanced XML document.
@@ -2394,7 +2417,32 @@ fn regular_files_have_same_contents(left: &Path, right: &Path) -> io::Result<boo
 /// Returns an error when sidecar discovery, copy, or metadata reapplication
 /// fails.
 pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarAction> {
-    let Some(aae) = find_aae_sidecar(input)? else {
+    handle_aae_sidecar_with_proof(input, output, None)
+}
+
+/// Publish the uniquely selected adjacent adjustment. A publication replay can
+/// require the same source path and complete digest that it admitted.
+///
+/// # Errors
+/// Rejects changed source selection, copy contents and destination collisions.
+pub fn handle_aae_sidecar_with_proof(
+    input: &Path,
+    output: &Path,
+    expected: Option<(&Path, &str)>,
+) -> io::Result<AaeSidecarAction> {
+    let selected = find_aae_sidecar(input)?;
+    if let Some((path, digest)) = expected {
+        if selected
+            .as_ref()
+            .is_none_or(|current| current.as_os_str() != path.as_os_str())
+        {
+            return Err(io::Error::other(
+                "admitted AAE selection changed before publication",
+            ));
+        }
+        crate::pipeline::verification::verify_regular_file_blake3(path, digest)?;
+    }
+    let Some(aae) = selected else {
         return Ok(AaeSidecarAction::Missing);
     };
     {
@@ -2502,6 +2550,9 @@ pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarA
                     destination.display()
                 ),
             ));
+        }
+        if let Some((_, digest)) = expected {
+            crate::pipeline::verification::verify_regular_file_blake3(staged.path(), digest)?;
         }
         if let Err(error) = staged.persist_noclobber(&destination) {
             if error.error.kind() == io::ErrorKind::AlreadyExists

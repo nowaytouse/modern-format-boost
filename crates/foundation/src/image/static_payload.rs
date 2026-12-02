@@ -4,7 +4,7 @@
 //! never used as a substitute when measurement fails.
 
 use super::format_detect::{FormatKind, detect_true_format};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
@@ -32,13 +32,13 @@ pub fn measure(path: &Path) -> anyhow::Result<u64> {
 pub fn measure_as(path: &Path, format: FormatKind) -> anyhow::Result<u64> {
     match format {
         FormatKind::Jpeg => jpeg(path),
+        FormatKind::Tiff => super::image_formats::tiff_family::measure_encoded_bytes(path),
         FormatKind::Png => png(path),
         FormatKind::Avif | FormatKind::Heic | FormatKind::Heif => isobmff_mdat(path),
         FormatKind::Jxl => jxl(path),
         FormatKind::WebP
         | FormatKind::Gif
         | FormatKind::Bmp
-        | FormatKind::Tiff
         | FormatKind::Qoi
         | FormatKind::Jp2
         | FormatKind::Ico
@@ -63,8 +63,22 @@ pub fn measure_as(path: &Path, format: FormatKind) -> anyhow::Result<u64> {
 /// # Errors
 /// Returns an error for malformed or truncated JPEG streams.
 pub fn jpeg(path: &Path) -> anyhow::Result<u64> {
-    let total_size = std::fs::metadata(path)?.len();
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
+    let total_size = file.metadata()?.len();
+    jpeg_stream(file, total_size, false)
+}
+
+/// A TIFF JPEG chunk must contain its own coding tables and a complete image.
+pub(super) fn jpeg_stream(
+    reader: impl Read,
+    total_size: u64,
+    standalone_chunk: bool,
+) -> anyhow::Result<u64> {
+    let mut file = BufReader::new(reader).take(total_size);
+    let mut quantization = false;
+    let mut huffman = false;
+    let mut dct_frame = false;
+    let mut scan = false;
     let mut signature = [0_u8; 2];
     file.read_exact(&mut signature)?;
     anyhow::ensure!(signature == JPEG_SOI, "invalid JPEG SOI marker");
@@ -75,10 +89,18 @@ pub fn jpeg(path: &Path) -> anyhow::Result<u64> {
         let mut byte = [0_u8; 1];
         let (marker, marker_size) = if in_scan {
             loop {
-                file.read_exact(&mut byte)?;
-                if byte[0] != 0xFF {
+                let buffer = file.fill_buf()?;
+                anyhow::ensure!(!buffer.is_empty(), "truncated JPEG scan");
+                let length = buffer.len();
+                let entropy = buffer
+                    .iter()
+                    .position(|&value| value == 0xFF)
+                    .unwrap_or(length);
+                file.consume(entropy);
+                if entropy == length {
                     continue;
                 }
+                file.read_exact(&mut byte)?;
                 let mut marker_size = 1_u64;
                 let marker = loop {
                     file.read_exact(&mut byte)?;
@@ -107,8 +129,12 @@ pub fn jpeg(path: &Path) -> anyhow::Result<u64> {
         };
 
         if marker == 0xD9 {
-            return file
-                .stream_position()?
+            anyhow::ensure!(
+                !standalone_chunk
+                    || (quantization && huffman && dct_frame && scan && file.limit() == 0),
+                "TIFF JPEG chunk is not a complete standalone JPEG"
+            );
+            return (total_size - file.limit())
                 .checked_sub(metadata_size)
                 .ok_or_else(|| anyhow::anyhow!("JPEG metadata exceeds file size"));
         }
@@ -117,23 +143,31 @@ pub fn jpeg(path: &Path) -> anyhow::Result<u64> {
             continue;
         }
 
+        match marker {
+            0xDB => quantization = true,
+            0xC4 => huffman = true,
+            0xC0..=0xC2 => dct_frame = true,
+            0xDA => scan = true,
+            _ => {}
+        }
         let mut length_bytes = [0_u8; 2];
         file.read_exact(&mut length_bytes)?;
         let segment_length = u16::from_be_bytes(length_bytes);
         anyhow::ensure!(segment_length >= 2, "invalid JPEG segment length");
         let payload_size = u64::from(segment_length - 2);
-        anyhow::ensure!(
-            file.stream_position()?
-                .checked_add(payload_size)
-                .is_some_and(|end| end <= total_size),
-            "truncated JPEG segment"
-        );
+        anyhow::ensure!(file.limit() >= payload_size, "truncated JPEG segment");
         if (0xE0..=0xEF).contains(&marker) || marker == 0xFE {
             metadata_size = metadata_size
                 .checked_add(marker_size + u64::from(segment_length))
                 .ok_or_else(|| anyhow::anyhow!("JPEG metadata size overflow"))?;
         }
-        file.seek(SeekFrom::Current(i64::from(segment_length) - 2))?;
+        let mut remaining = usize::from(segment_length - 2);
+        while remaining > 0 {
+            let count = remaining.min(file.fill_buf()?.len());
+            anyhow::ensure!(count > 0, "truncated JPEG segment payload");
+            file.consume(count);
+            remaining -= count;
+        }
         in_scan = marker == 0xDA;
     }
 }
@@ -343,6 +377,126 @@ fn inspect_jxl_boxes(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn synthetic_tiff(tags: &[(u16, u32)], next: u32, chunks: &[u8]) -> Vec<u8> {
+        let mut data = b"II\x2a\0\x08\0\0\0".to_vec();
+        data.extend(u16::try_from(tags.len()).unwrap().to_le_bytes());
+        for &(tag, value) in tags {
+            data.extend(tag.to_le_bytes());
+            let kind: u16 = if matches!(tag, 258 | 259 | 262 | 277 | 284) {
+                3
+            } else {
+                4
+            };
+            data.extend(kind.to_le_bytes());
+            data.extend(1u32.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        data.extend(next.to_le_bytes());
+        data.extend(chunks);
+        data
+    }
+
+    #[test]
+    fn tiff_counts_disjoint_strips_and_padded_tiles() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut strips = synthetic_tiff(
+            &[
+                (256, 3),
+                (257, 2),
+                (258, 8),
+                (259, 1),
+                (262, 1),
+                (273, 122),
+                (277, 1),
+                (278, 1),
+                (279, 130),
+            ],
+            0,
+            &[],
+        );
+        for index in [5, 8] {
+            let count = 10 + index * 12 + 4;
+            strips[count..count + 4].copy_from_slice(&2_u32.to_le_bytes());
+        }
+        for v in [138_u32, 143, 3, 3] {
+            strips.extend(v.to_le_bytes());
+        }
+        strips.extend([1, 2, 3, 0, 0, 4, 5, 6]);
+        std::fs::write(file.path(), &strips)?;
+        assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, 6);
+        for (offset, value) in [(126, 140_u32), (126, 130), (130, 4)] {
+            let mut bad = strips.clone();
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(file.path(), bad)?;
+            assert!(measure_as(file.path(), FormatKind::Tiff).is_err());
+        }
+        let tiled = synthetic_tiff(
+            &[
+                (256, 3),
+                (257, 3),
+                (258, 8),
+                (259, 1),
+                (262, 1),
+                (277, 1),
+                (322, 16),
+                (323, 16),
+                (324, 134),
+                (325, 256),
+            ],
+            0,
+            &[0; 256],
+        );
+        std::fs::write(file.path(), tiled)?;
+        assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, 256);
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_chunks_exclude_headers_alignment_and_jpeg_metadata() -> anyhow::Result<()> {
+        let img = image::GrayImage::from_pixel(3, 3, image::Luma([64]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageLuma8(img).write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )?;
+        let file = tempfile::NamedTempFile::new()?;
+        let tags = [
+            (256, 3),
+            (257, 3),
+            (258, 8),
+            (259, 7),
+            (262, 1),
+            (273, 122),
+            (277, 1),
+            (278, 3),
+            (279, u32::try_from(jpeg.len())?),
+        ];
+        let pure = jpeg_stream(jpeg.as_slice(), u64::try_from(jpeg.len())?, false)?;
+        assert!(pure < u64::try_from(jpeg.len())?);
+        let mut data = synthetic_tiff(&tags, 0, &jpeg);
+        data.extend([0; 5]);
+        std::fs::write(file.path(), &data)?;
+        assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, pure);
+        for (i, value) in [(5, 121), (5, u32::MAX), (7, 1), (8, 0)] {
+            let mut modified = tags;
+            modified[i].1 = value;
+            std::fs::write(file.path(), synthetic_tiff(&modified, 0, &jpeg))?;
+            assert!(measure_as(file.path(), FormatKind::Tiff).is_err());
+        }
+        std::fs::write(file.path(), synthetic_tiff(&tags, 8, &jpeg))?;
+        assert!(measure_as(file.path(), FormatKind::Tiff).is_err());
+        let mut shared = tags.to_vec();
+        shared.push((347, 0));
+        std::fs::write(file.path(), synthetic_tiff(&shared, 0, &jpeg))?;
+        assert!(measure_as(file.path(), FormatKind::Tiff).is_err());
+        let mut raw = tags;
+        raw[3].1 = 1;
+        raw[8].1 = 9;
+        std::fs::write(file.path(), synthetic_tiff(&raw, 0, &[0; 9]))?;
+        assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, 9);
+        Ok(())
+    }
 
     #[test]
     fn metadata_never_counts_as_jpeg_payload() -> anyhow::Result<()> {

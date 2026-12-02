@@ -137,15 +137,13 @@ pub fn smart_copy_with_structure(
     base_dir: Option<&Path>,
     verbose: bool,
 ) -> Result<PathBuf> {
+    use crate::metadata::MetadataLayerOutcome::PartialAudit;
+
     let source_format = crate::image::format_detect::detect_true_format(source)?;
     let immutable = source_format == crate::image::format_detect::FormatKind::Unknown
         || crate::image_formats::original_archive_reason(source)?.is_some()
         || crate::xmp_merger::protected_container_reason(source, source_format)?.is_some();
-    let original_hash = if immutable {
-        Some(crate::common_utils::calculate_blake3_hash(source)?)
-    } else {
-        None
-    };
+    let original_hash = crate::common_utils::calculate_blake3_hash(source)?;
     let requested_dest = if let Some(base) = base_dir {
         let rel_path =
             crate::media_conversion_gate::strip_prefix_or_self(source, base, "delivery_io_copy");
@@ -260,50 +258,39 @@ pub fn smart_copy_with_structure(
         ));
     }
 
-    let metadata_result = if immutable {
-        crate::metadata::preserve_filesystem_for_delivery(source, staged.path()).and_then(
-            |report| {
-                use crate::metadata::MetadataLayerOutcome::PartialAudit;
-                if matches!(report.xattr, PartialAudit) || matches!(report.timestamps, PartialAudit)
-                {
-                    Err(std::io::Error::other(
-                        "Incomplete filesystem metadata for immutable archive",
-                    ))
-                } else {
-                    crate::metadata::verify_exact_metadata_copy(source, staged.path()).map(|_| ())
-                }
-            },
-        )
-    } else {
-        crate::copy(source, staged.path())
-    };
-    metadata_result.with_context(|| {
-        format!(
-            "Staged {} for {} but failed to preserve metadata",
-            source.display(),
-            dest.display()
-        )
-    })?;
+    // The staged bytes already carry all embedded tags. Apply a discovered
+    // external overlay once, before restoring metadata on the final file.
+    if !immutable && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash {
+        anyhow::bail!("Archive payload changed while copying {}", source.display());
+    }
+    let merged = !immutable && crate::metadata::merge_xmp_sidecar_into_dest(source, staged.path())?;
+    let report = crate::metadata::preserve_filesystem_for_delivery(source, staged.path())?;
+    if matches!(report.xattr, PartialAudit) || matches!(report.timestamps, PartialAudit) {
+        anyhow::bail!(
+            "Incomplete filesystem metadata for archive copy {}",
+            source.display()
+        );
+    }
+    crate::metadata::verify_exact_metadata_copy(source, staged.path())?;
+    if crate::common_utils::calculate_blake3_hash(source)? != original_hash
+        || (!merged && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash)
+    {
+        anyhow::bail!(
+            "Archive source or staged payload changed: {}",
+            source.display()
+        );
+    }
 
     // Reject a conflicting original before publishing any companion beside it.
     if destination_exists {
         verify_existing_archive_copy(staged.path(), &dest)?;
     }
 
-    if let Some(expected) = original_hash {
-        if crate::common_utils::calculate_blake3_hash(source)? != expected
-            || crate::common_utils::calculate_blake3_hash(staged.path())? != expected
-        {
-            anyhow::bail!(
-                "Immutable archive source or staged payload changed: {}",
-                source.display()
-            );
-        }
-        // Preserve the sidecar as a separate asset, never write it into an
-        // opaque/signed container. The same no-clobber transaction protects it.
+    if immutable {
+        // Preserve a sidecar separately for protected containers.
         if !source
             .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("xmp"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
             && let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)?
             && !paths_alias(source, &sidecar)?
         {
@@ -517,6 +504,7 @@ pub fn copy_on_skip_or_fail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ToolBuilder;
     use std::fs;
     use tempfile::TempDir;
 
@@ -777,6 +765,44 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_tiff_copy_preserves_odd_length_with_writable_orientation() -> Result<()> {
+        let temp = TempDir::new()?;
+        let source = temp.path().join("ordinary.tif");
+        let output = temp.path().join("out");
+        let tags: [(u16, u16); 10] = [
+            (256, 3),
+            (257, 3),
+            (258, 8),
+            (259, 1),
+            (262, 1),
+            (273, 134),
+            (274, 1),
+            (277, 1),
+            (278, 3),
+            (279, 9),
+        ];
+        let mut bytes = b"II\x2a\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, value) in tags {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(3u16.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(u32::from(value).to_le_bytes());
+        }
+        bytes.extend([0; 4]);
+        bytes.extend(1..=9);
+        fs::write(&source, &bytes)?;
+        assert!(crate::image_formats::original_archive_reason(&source)?.is_none());
+        let dest = smart_copy_with_structure(&source, &output, None, false)?;
+        assert_eq!(fs::read(&dest)?, bytes);
+        assert_eq!(fs::read(&source)?, bytes);
+        assert_eq!(
+            smart_copy_with_structure(&source, &output, None, false)?,
+            dest
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_smart_copy_repeat_accepts_matching_xmp_enriched_delivery() {
         assert!(
             crate::ExiftoolBuilder::check_available(),
@@ -808,6 +834,19 @@ mod tests {
             first_delivery,
             fs::read(&source).unwrap(),
             "fixture must prove that sidecar enrichment changes delivered bytes"
+        );
+
+        let extracted = crate::ExiftoolBuilder::new()
+            .arg("-s3")
+            .arg("-XMP-dc:Title")
+            .input(&destination)
+            .build()
+            .output()
+            .unwrap();
+        assert!(extracted.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&extracted.stdout).trim(),
+            "archive copy regression"
         );
 
         let repeated = smart_copy_with_structure(&source, &output_dir, Some(&source_dir), false)

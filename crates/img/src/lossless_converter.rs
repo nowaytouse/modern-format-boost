@@ -1855,8 +1855,24 @@ fn run_cjxl_jpeg_encode_with_effort(
                     .collect::<anyhow::Result<Vec<_>>>()
             })
             .transpose()?;
-        let process = foundation::process_runner::ManagedProcess::spawn(&mut command)?
-            .wait_liveness_timeout_for_short_task(idle, hard, "cjxl JPEG lossless transcode")?;
+        let started = std::time::Instant::now();
+        let child = foundation::process_runner::ManagedProcess::spawn(&mut command)?;
+        let pid = child.pid();
+        tracing::debug!(target: "mfb.algorithm", pid, requested_effort = effort,
+            invoked_effort = selected_effort, "JPEG cjxl child started");
+        let result =
+            child.wait_liveness_timeout_for_short_task(idle, hard, "cjxl JPEG lossless transcode");
+        let outcome = match &result {
+            Ok(output) if output.status.success() => "success",
+            Ok(output) if output.status.code().is_some() => "nonzero_exit",
+            Ok(_) => "terminated_without_exit_code",
+            Err(_) => "wait_failed",
+        };
+        tracing::debug!(target: "mfb.algorithm", pid, requested_effort = effort,
+            invoked_effort = selected_effort, outcome,
+            process_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "JPEG cjxl child finished");
+        let process = result?;
         let invocation = if let (Some(executable_blake3), Some(argv)) = (digest, argv)
             && process.status.success()
         {
@@ -1927,34 +1943,29 @@ fn run_cjxl_jpeg_full_effort_search(
     log_detail!(&format!(
         "JPEG full effort search: E1..E11, exact requested efforts, complete JXL bytes after delivery metadata; cjxl_blake3={tool_hash}; compatibility retries disabled"
     ));
-    let attempt = if record_invocation {
-        match (
-            std::env::var("MFB_RUN_ID"),
-            std::env::var("MFB_INVOCATION_ID"),
-        ) {
-            (Ok(run_id), Ok(invocation_id)) => {
-                Some(foundation::fast_img_store::JpegExecutionAttempt {
-                    run_id: Some(run_id),
-                    invocation_id,
-                })
-            }
-            (Err(std::env::VarError::NotPresent), Ok(invocation_id)) => {
-                Some(foundation::fast_img_store::JpegExecutionAttempt {
-                    run_id: None,
-                    invocation_id,
-                })
-            }
-            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
-            _ => anyhow::bail!("Fast IMG JPEG scratch worker identity is incomplete"),
+    let attempt = match (
+        std::env::var("MFB_RUN_ID"),
+        std::env::var("MFB_INVOCATION_ID"),
+    ) {
+        (Ok(run_id), Ok(invocation_id)) => Some(foundation::fast_img_store::JpegExecutionAttempt {
+            run_id: Some(run_id),
+            invocation_id,
+        }),
+        (Err(std::env::VarError::NotPresent), Ok(invocation_id)) => {
+            Some(foundation::fast_img_store::JpegExecutionAttempt {
+                run_id: None,
+                invocation_id,
+            })
         }
-    } else {
-        None
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+        _ => anyhow::bail!("JPEG scratch worker identity is incomplete"),
     };
     let mut metadata = None;
     let (winner, _, digests) =
         foundation::jxl_effort_policy::run_jpeg_full_effort_search_for_worker_observed(
             input,
             temp_output,
+            None,
             attempt.as_ref(),
             |effort, candidate, input_blake3| {
                 if metadata.is_none() {
@@ -1963,6 +1974,16 @@ fn run_cjxl_jpeg_full_effort_search(
                         input_blake3,
                     )?);
                 }
+                // cjxl writes into this exact private file. Hold it open across the child so a
+                // successful exit alone cannot admit a pre-existing or replaced candidate.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(candidate)?;
+                let mut name = tempfile::TempPath::try_from_path(candidate)?;
+                name.disable_cleanup(true);
+                let reserved = tempfile::NamedTempFile::from_parts(file, name);
                 let observation = run_cjxl_jpeg_encode_with_effort(
                     input,
                     candidate,
@@ -1976,6 +1997,13 @@ fn run_cjxl_jpeg_full_effort_search(
                     observation.process.status.success(),
                     "JPEG full effort search incomplete at E{effort}: {}",
                     cjxl_failure_summary("full effort candidate", &observation.process)
+                );
+                let encoded = reserved
+                    .reopen()
+                    .context("cjxl candidate was replaced during encoding")?;
+                anyhow::ensure!(
+                    fs::symlink_metadata(candidate)?.is_file() && encoded.metadata()?.len() > 0,
+                    "cjxl did not write a nonempty reserved candidate"
                 );
                 metadata
                     .as_ref()
@@ -2093,12 +2121,7 @@ pub fn prepare_existing_jxl(
     );
     foundation::image::orientation::read_exif_orientation(jpeg.path())
         .context("verify reconstructed JPEG orientation before effort search")?;
-    let output = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "existing_jxl_candidate",
-        Some("mfb-jxl-"),
-        Some(".JXL"),
-    )?
-    .into_temp_path();
+    let output = foundation::path_safety::isolated_temp_path_for_search(Path::new("mfb-jxl.JXL"))?;
     let (winner, digests) = run_cjxl_jpeg_full_effort_search(
         jpeg.path(),
         &output,
@@ -2106,6 +2129,7 @@ pub fn prepare_existing_jxl(
         jpeg_encode_threads(options),
         record_invocation,
     )?;
+    let output = tempfile::TempPath::try_from_path(output)?;
     anyhow::ensure!(
         digests.input_blake3 == reconstructed_jpeg_blake3,
         "reconstructed JPEG changed before searching JPEG efforts"
@@ -3118,7 +3142,11 @@ pub fn convert_jpeg_to_jxl_at_observed(
             ));
         }
         Err(e) => {
-            cleanup_temp_output(&temp_output, input);
+            // A full search owns its candidates and never transfers an unverified winner.
+            // An occupied staging path can belong to another job.
+            if !jpeg_full_effort_search_enabled() {
+                cleanup_temp_output(&temp_output, input);
+            }
             return Err(ImgQualityError::ConversionError(format!(
                 "cjxl JPEG lossless transcode process failed: {e:#}"
             )));
@@ -8245,12 +8273,57 @@ exit 1
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "lossless_converter::tests::jpeg_full_search_matches_all_final_metadata_candidates_and_shared_delivery"])
                 .env(CHILD, "1")
+                .env_remove("RUST_LOG")
                 .env("MFB_HOME_ROOT", isolated.path())
                 .env("MFB_LOG_DIR", isolated.path().join("logs"))
+                .env("PEMIA_FILE_LOG_LEVEL", "debug")
                 .status()?;
             anyhow::ensure!(status.success(), "JPEG full-search integration failed");
+            let mut searches = std::collections::BTreeMap::new();
+            for file in fs::read_dir(isolated.path().join("logs"))? {
+                let path = file?.path();
+                if path.extension().is_none_or(|ext| ext != "jsonl") {
+                    continue;
+                }
+                for line in fs::read_to_string(path)?.lines() {
+                    let event: serde_json::Value = serde_json::from_str(line)?;
+                    let Some(search) = event["span"]["search_id"].as_str() else {
+                        continue;
+                    };
+                    let fields = &event["fields"];
+                    let index = match fields["message"].as_str() {
+                        Some("JPEG cjxl child started") => 0,
+                        Some("JPEG cjxl child finished") => {
+                            assert_eq!(fields["outcome"], "success");
+                            assert!(fields["process_wall_us"].is_u64());
+                            1
+                        }
+                        _ => continue,
+                    };
+                    let invoked = fields["invoked_effort"]
+                        .as_u64()
+                        .context("missing effort")?;
+                    assert_eq!(fields["requested_effort"], invoked);
+                    let pid = fields["pid"].as_u64().context("missing child PID")?;
+                    let phases: &mut [std::collections::BTreeMap<u64, u64>; 2] =
+                        searches.entry(search.to_owned()).or_default();
+                    assert!(phases[index].insert(invoked, pid).is_none());
+                }
+            }
+            assert_eq!(searches.len(), 3, "normal, Fast IMG and Ultra HDR searches");
+            for [started, finished] in searches.into_values() {
+                assert_eq!(
+                    started.keys().copied().collect::<Vec<_>>(),
+                    (1..=11).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    started, finished,
+                    "all started cjxl processes were observed"
+                );
+            }
             return Ok(());
         }
+        foundation::logging::init("img", &foundation::logging::LogConfig::default())?;
         let mut config = runtime_config::RuntimeConfig::default();
         config.img.jpeg_effort = 1;
         config.img.jpeg_effort_search = runtime_config::JpegEffortSearch::Full;
