@@ -4,8 +4,8 @@
 //! structured DB. Relocated to crates/dev to separate development auditing from
 //! production code.
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, params};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,9 +22,18 @@ impl MediaIndex {
     /// Returns an error if the database cannot be opened or schema
     /// initialization fails.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open(db_path)
+        // Reject an existing managed database before opening it for writes.
+        if db_path.try_exists()? {
+            let reader = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Self::require_independent_index(&reader)?;
+        }
+        let mut conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open MediaIndex at {}", db_path.display()))?;
-
+        // Bind the role check and all index DDL to the same SQLite snapshot.
+        let tx = conn.transaction()?;
+        Self::require_independent_index(&tx)?;
+        Self::init_schema(&tx)?;
+        tx.commit()?;
         foundation::log_success!(
             "MediaIndex",
             &format!(
@@ -33,8 +42,77 @@ impl MediaIndex {
             )
         );
 
-        Self::init_schema(&conn)?;
         Ok(Self { conn })
+    }
+
+    fn require_independent_index(conn: &Connection) -> Result<()> {
+        fn has_columns(conn: &Connection, table: &str, required: &[&str]) -> Result<bool> {
+            let mut columns = conn.prepare(
+                "SELECT name FROM pragma_table_info(?1,'main')
+                 WHERE EXISTS (SELECT 1 FROM pragma_table_list(?1)
+                               WHERE schema='main' AND type='table')",
+            )?;
+            let names = columns
+                .query_map([table], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(required
+                .iter()
+                .all(|required| names.iter().any(|name| name.eq_ignore_ascii_case(required))))
+        }
+
+        if has_columns(
+            conn,
+            "blob_store",
+            &[
+                "namespace",
+                "cache_key",
+                "schema_version",
+                "payload",
+                "updated_at",
+            ],
+        )? && (has_columns(conn, "blob_store", &["payload_blake3"])?
+            || has_columns(conn, "blob_store", &["payload_crc32"])?)
+        {
+            if has_columns(conn, "store_metadata", &["key", "value"])? {
+                let core: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.store_metadata WHERE key='schema_version' AND typeof(value)='integer')",
+                    [], |row| row.get(0),
+                )?;
+                ensure!(
+                    !core,
+                    "Selected database contains Pemia Core state; select a separate development index"
+                );
+            }
+            if has_columns(conn, "cache_metadata", &["role", "schema_version"])? {
+                let cache: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.cache_metadata WHERE role='rebuildable_cache')",
+                    [], |row| row.get(0),
+                )?;
+                ensure!(
+                    !cache,
+                    "Selected database contains the Pemia rebuildable cache; select a separate development index"
+                );
+            }
+        }
+        if has_columns(conn, "history_sessions", &["session_id", "updated_at"])?
+            && has_columns(
+                conn,
+                "history_events",
+                &["sequence", "session_id", "ts", "event"],
+            )?
+        {
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let linked_sessions: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('history_events', 'main')
+                 WHERE \"table\"='history_sessions' AND \"from\"='session_id' AND \"to\"='session_id')",
+                [], |row| row.get(0),
+            )?;
+            ensure!(
+                version == 0 || !linked_sessions,
+                "Selected database contains Pemia processing history; select a separate development index"
+            );
+        }
+        Ok(())
     }
 
     /// Opens the unified local store (`mfb_store.sqlite`).
@@ -342,6 +420,77 @@ mod tests {
             flagged_issue: None,
             last_extracted_at: now_unix(),
         }
+    }
+
+    #[test]
+    fn explicit_index_refuses_renamed_managed_databases_before_writing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let blob = "CREATE TABLE blob_store(namespace TEXT,cache_key TEXT,schema_version INTEGER,
+                    root_path TEXT,payload BLOB,updated_at INTEGER,";
+        for (i, (role, schema)) in [
+            ("Core", format!("{blob}payload_crc32 INTEGER);
+                CREATE TABLE store_metadata(key TEXT PRIMARY KEY,value INTEGER);
+                INSERT INTO store_metadata VALUES('schema_version',1);")),
+            ("Core", format!("{blob}payload_blake3 BLOB);
+                CREATE TABLE store_metadata(key TEXT PRIMARY KEY,value INTEGER);
+                INSERT INTO store_metadata VALUES('schema_version',18);")),
+            ("cache", format!("{blob}payload_blake3 BLOB);
+                CREATE TABLE cache_metadata(role TEXT PRIMARY KEY,schema_version INTEGER);
+                INSERT INTO cache_metadata VALUES('rebuildable_cache',1);")),
+            ("history", String::from("PRAGMA user_version=1;
+                CREATE TABLE history_sessions(session_id TEXT PRIMARY KEY,updated_at TEXT);
+                CREATE TABLE history_events(sequence INTEGER PRIMARY KEY,session_id TEXT REFERENCES history_sessions(session_id),ts TEXT,event TEXT);")),
+        ].into_iter().enumerate() {
+            let path = root.path().join(format!("retained-{i}"));
+            let source = Connection::open(&path)?;
+            // The presence of an existing development table does not change the database's role.
+            source.execute_batch("CREATE TABLE live_audit(previous TEXT);")?;
+            source.execute_batch(&schema)?;
+            drop(source);
+            let before = std::fs::read(&path)?;
+            let error = MediaIndex::open(&path).err().context("managed database accepted")?;
+            assert!(error.to_string().contains(role));
+            assert_eq!(std::fs::read(&path)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_index_preserves_mixed_data_and_rolls_back_failed_ddl() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("mfb_store.sqlite");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "CREATE TABLE store_metadata (key TEXT PRIMARY KEY,value INTEGER);
+            INSERT INTO store_metadata VALUES ('schema_version', 1);
+            CREATE TABLE blob_store(namespace TEXT,cache_key TEXT,schema_version INTEGER,payload BLOB,updated_at INTEGER);
+            CREATE TABLE history_sessions(session_id TEXT,updated_at TEXT);
+            CREATE TABLE history_events(sequence INTEGER, session_id TEXT, ts TEXT, event TEXT);
+            PRAGMA user_version=4;",
+        )?;
+        drop(conn);
+        let db = MediaIndex::open(&path)?;
+        assert_eq!(
+            db.conn
+                .query_row("SELECT value FROM store_metadata", [], |r| r
+                    .get::<_, i64>(0))?,
+            1
+        );
+        let collision = root.path().join("independent.sqlite");
+        let bad = Connection::open(&collision)?;
+        bad.execute("CREATE TABLE idx_media_type(unrelated TEXT)", [])?;
+        drop(bad);
+        assert!(MediaIndex::open(&collision).is_err());
+        let bad = Connection::open(&collision)?;
+        assert_eq!(
+            bad.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='media_entries'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        Ok(())
     }
 
     #[test]

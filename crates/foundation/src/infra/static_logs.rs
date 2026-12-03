@@ -1920,7 +1920,8 @@ pub mod messages {
         "Validation: Output path is not valid UTF-8: {}";
     pub const MSG_CONVERSION_VALIDATE_READ: &str = "Validation: Input file is not readable: {}";
     pub const MSG_CONVERSION_VALIDATE_REGULAR: &str = "Validation: Input is not a regular file: {}";
-    pub const MSG_CONVERSION_VALIDATE_SYMLINK: &str = "Validation: Input is a broken symlink: {}";
+    pub const MSG_CONVERSION_VALIDATE_SYMLINK: &str =
+        "Validation: Conversion requires a regular input file; symbolic link retained: {}";
     pub const MSG_CONVERSION_VALIDATE_UTF8: &str = "Validation: Input path is not valid UTF-8: {}";
     pub const MSG_CONVERSION_DIM_FAIL: &str =
         "Validation: Failed to extract dimensions for {}; refusing to forge metadata";

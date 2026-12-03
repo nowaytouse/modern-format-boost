@@ -264,12 +264,23 @@ impl FinalInputObservation {
     pub(crate) fn blake3(&self) -> &str {
         &self.content.blake3
     }
+
+    pub(crate) const fn metadata(&self) -> &std::fs::Metadata {
+        &self.metadata
+    }
 }
 
 /// Observe complete bytes from a regular file under a non-linked source path.
 /// # Errors
 /// Refuses unsafe paths, read failures and changes during the observation.
 pub fn retained_source_blake3(root: &Path, relative: &Path) -> io::Result<String> {
+    retained_source_observation(root, relative).map(|observation| observation.content.blake3)
+}
+
+pub(crate) fn retained_source_observation(
+    root: &Path,
+    relative: &Path,
+) -> io::Result<FinalInputObservation> {
     if !std::fs::symlink_metadata(root)?.is_dir() || relative.as_os_str().is_empty() {
         return Err(error(
             "retained source requires a real root and a relative file path",
@@ -279,7 +290,7 @@ pub fn retained_source_blake3(root: &Path, relative: &Path) -> io::Result<String
     let path = root.join(relative);
     let observation = FinalInputObservation::capture(&path)?;
     super::verification::validate_no_symlink_components(root, relative).map_err(error)?;
-    Ok(observation.content.blake3)
+    Ok(observation)
 }
 
 /// Current-attempt observations bind fresh checks to the files later removed.

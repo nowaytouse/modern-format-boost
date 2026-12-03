@@ -628,7 +628,12 @@ pub(crate) fn darwin_nofollow_path(path: &Path) -> std::io::Result<std::borrow::
     Ok(Cow::Borrowed(path))
 }
 
-pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
+/// Opens a regular file for reading without following its final symlink.
+/// On macOS the open also rejects symlinks in the directory path.
+///
+/// # Errors
+/// Returns an error for nonregular files, refused links, or open failures.
+pub fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(target_os = "macos")]
     let path = darwin_nofollow_path(path)?;
     let mut options = fs::OpenOptions::new();

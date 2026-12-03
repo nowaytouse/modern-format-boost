@@ -22,6 +22,8 @@ pub struct ProcessorStats {
     pub ignored: usize,
     pub failed: usize,
     pub exit_code: i32,
+    /// Every recorded outcome in this group was refused by the launcher before spawning a worker.
+    pub only_prelaunch_rejections: bool,
     /// Observed counters in succeeded, skipped, ignored, failed order.
     pub reported: [bool; 4],
     /// Files still awaiting a terminal outcome, when the child reported it.
@@ -94,6 +96,26 @@ fn parse_converted_bytes(payload: &str) -> Option<ProcessorByteTotals> {
 }
 
 impl ProcessorStats {
+    #[must_use]
+    pub const fn prelaunch_rejection() -> Self {
+        Self {
+            succeeded: 0,
+            skipped: 0,
+            ignored: 0,
+            failed: 1,
+            exit_code: -1,
+            only_prelaunch_rejections: true,
+            reported: [true; 4],
+            unprocessed: Some(0),
+            unprocessed_invalid: false,
+            converted_bytes: Some(ProcessorByteTotals {
+                input_bytes: Some(0),
+                output_bytes: Some(0),
+            }),
+            converted_bytes_invalid: false,
+        }
+    }
+
     #[must_use]
     pub fn checked_total(&self) -> Option<usize> {
         self.succeeded

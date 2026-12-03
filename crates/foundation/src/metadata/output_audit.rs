@@ -298,12 +298,12 @@ fn verify_output_embedded_metadata_with_discovery(
         );
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
+            crate::UnifiedError::analysis_error(format!(
                 "Output embedded metadata policy {policy:?} failed for {} -> {}: {}",
                 src.display(),
                 dst.display(),
                 audit.mismatches.join("; ")
-            ),
+            )),
         ))
     }
 }
@@ -1501,10 +1501,11 @@ mod tests {
             verify_output_embedded_metadata(&src, &dst, policy).unwrap();
         }
         write_metadata_tag(&dst, "-XMP-xmp:CreateDate=2026:09:19 15:10:31.1234+01:00");
-        assert!(
+        let mismatch =
             verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)
-                .is_err()
-        );
+                .expect_err("changed embedded date must reject this candidate");
+        assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+        assert!(crate::UnifiedError::from(mismatch).is_recoverable());
         write_metadata_tag(&src, "-XMP-xmp:CreateDate=2020:01:02 00:00:00Z");
         crate::metadata::exif::preserve_internal(&src, &dst).unwrap();
         assert_eq!(

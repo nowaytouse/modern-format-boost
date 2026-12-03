@@ -4,6 +4,60 @@ use quick_xml::events::Event;
 use std::io::{self, BufRead};
 use std::path::Path;
 
+/// Compare the current document ID tag text in a candidate sidecar and media
+/// file. Agreement is descriptive and cannot authorize a merge or cleanup.
+#[must_use]
+pub fn compare_xmp_document_ids(
+    sidecar: &Path,
+    media: &Path,
+    deadline: std::time::Instant,
+) -> Option<bool> {
+    let sidecar = std::path::absolute(sidecar).ok()?;
+    let media = std::path::absolute(media).ok()?;
+    let paths = [sidecar.as_path(), media.as_path()];
+    if !paths
+        .iter()
+        .all(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+    {
+        return None;
+    }
+    // Group 4 preserves duplicate properties in JSON. rdf:about identifies
+    // explicit subjects; a tag describing another resource cannot bind this pair.
+    let output = super::preflight_metadata_output(
+        &[
+            "-q",
+            "-j",
+            "-G1:4",
+            "-a",
+            "-XMP-xmpMM:DocumentID",
+            "-XMP-rdf:About",
+            "-Warning",
+            "-Error",
+        ],
+        &paths,
+        deadline,
+    )?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    document_ids_agree(&output.stdout, paths)
+}
+
+fn document_ids_agree(stdout: &[u8], paths: [&Path; 2]) -> Option<bool> {
+    let records: [serde_json::Map<String, serde_json::Value>; 2] =
+        serde_json::from_slice(stdout).ok()?;
+    let id = |index: usize| {
+        let record = &records[index];
+        // Refuse duplicate values, diagnostics and tagged RDF subjects.
+        if record.len() != 2 || record.get("SourceFile")?.as_str()? != paths[index].to_str()? {
+            return None;
+        }
+        let value = record.get("XMP-xmpMM:DocumentID")?.as_str()?;
+        (!value.is_empty() && value == value.trim()).then_some(value)
+    };
+    Some(id(0)? == id(1)?)
+}
+
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -184,4 +238,47 @@ pub(super) fn validate_event(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod document_id_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_one_current_document_id_from_each_requested_file_is_comparable() {
+        let paths = [
+            Path::new("/synthetic/clip.xmp"),
+            Path::new("/synthetic/clip.jpg"),
+        ];
+        let sidecar = json!({"SourceFile": paths[0], "XMP-xmpMM:DocumentID": "id-a"});
+        let media = json!({"SourceFile": paths[1], "XMP-xmpMM:DocumentID": "id-a"});
+        let compare = |candidate| {
+            document_ids_agree(
+                &serde_json::to_vec(&[candidate, media.clone()]).unwrap(),
+                paths,
+            )
+        };
+        assert_eq!(compare(sidecar.clone()), Some(true));
+        let mut different = sidecar.clone();
+        different["XMP-xmpMM:DocumentID"] = json!("id-b");
+        assert_eq!(compare(different), Some(false));
+        for tag in [
+            "XMP-xmpMM:Copy1:DocumentID",
+            "XMP-rdf:About",
+            "ExifTool:Warning",
+        ] {
+            let mut ambiguous = sidecar.clone();
+            ambiguous[tag] = json!("other");
+            assert_eq!(compare(ambiguous), None);
+        }
+        for incomplete in [
+            json!({"SourceFile": paths[0]}),
+            json!({"SourceFile": paths[0], "XMP-xmpMM:OriginalDocumentID": "id-a"}),
+            json!({"SourceFile": paths[1], "XMP-xmpMM:DocumentID": "id-a"}),
+            json!({"SourceFile": paths[0], "XMP-xmpMM:DocumentID": ""}),
+        ] {
+            assert_eq!(compare(incomplete), None);
+        }
+    }
 }

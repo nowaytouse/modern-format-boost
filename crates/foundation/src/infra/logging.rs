@@ -1363,6 +1363,66 @@ fn truncate_captured_tool_output(output: &str) -> String {
     format_bounded_diagnostic(output, output, total)
 }
 
+/// Drains an encoder's piped stderr while both pipeline processes are running.
+pub struct ChildStderrReader(std::thread::JoinHandle<io::Result<String>>);
+
+impl ChildStderrReader {
+    #[must_use]
+    pub fn start(pipe: Option<std::process::ChildStderr>) -> Self {
+        Self(std::thread::spawn(move || {
+            let pipe = pipe.ok_or_else(|| io::Error::other("stderr pipe unavailable"))?;
+            read_bounded_diagnostic_pipe(pipe)
+        }))
+    }
+
+    /// Collect diagnostics after the child has exited.
+    ///
+    /// # Errors
+    /// Returns any pipe read error or reader thread failure.
+    pub fn finish(self) -> io::Result<String> {
+        self.0
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")))
+    }
+}
+
+/// Drain a diagnostic pipe to EOF. Keep ordinary output verbatim and retain both
+/// ends of oversized diagnostics so a final encoder error is still available.
+fn read_bounded_diagnostic_pipe(stream: impl Read) -> io::Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut total = 0_u64;
+    let limit = crate::constants::STDERR_DRAIN_LIMIT;
+    loop {
+        let bytes = match reader.fill_buf() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes.len();
+        total = total.saturating_add(crate::numeric_cast::usize_to_u64(count));
+        head.extend_from_slice(&bytes[..count.min(limit - head.len())]);
+        tail.extend_from_slice(bytes);
+        if tail.len() >= 2 * CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES {
+            tail.drain(..tail.len() - CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
+        }
+        reader.consume(count);
+    }
+    let head = String::from_utf8_lossy(&head);
+    if total <= crate::numeric_cast::usize_to_u64(limit) {
+        return Ok(head.into_owned());
+    }
+    Ok(format_bounded_diagnostic(
+        &head,
+        &String::from_utf8_lossy(&tail),
+        total,
+    ))
+}
+
 /// Read a diagnostic file without loading an unbounded tool log into memory.
 /// Large files retain equally sized head and tail regions with an explicit gap.
 pub(crate) fn read_bounded_diagnostic_file(path: &Path) -> io::Result<String> {
@@ -1730,6 +1790,26 @@ mod tests {
         assert!(output.contains("captured diagnostic truncated"));
         assert!(output.len() <= CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
         assert!(output.len() < input.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_diagnostic_pipe_drains_a_noisy_child_and_keeps_its_final_error() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .args(["-c", "printf 'start\\n' >&2; dd if=/dev/zero bs=32768 count=40 >&2 2>/dev/null || exit 1; printf '\\nend\\n' >&2; exit 23"])
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let diagnostic = read_bounded_diagnostic_pipe(child.stderr.take().expect("piped stderr"))?;
+        assert_eq!(child.wait()?.code(), Some(23));
+        assert!(diagnostic.starts_with("start\n") && diagnostic.ends_with("\nend\n"));
+        assert!(diagnostic.contains("[captured diagnostic truncated:"));
+        assert!(diagnostic.len() <= CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
+        assert_eq!(
+            read_bounded_diagnostic_pipe(&b"ordinary error\n"[..])?,
+            "ordinary error\n"
+        );
+        Ok(())
     }
 
     #[test]

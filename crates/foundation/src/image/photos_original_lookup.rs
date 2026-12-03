@@ -341,6 +341,78 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn manual_preview_counts_only_complete_originals_in_the_bound_library() -> Result<()> {
+        use crate::pipeline::verification::{
+            Blake3Entry, FastImgStageName, LibraryAssetRecord, WorkingCopyMarker,
+        };
+        let (root, library) = fixture()?;
+        let library = library.canonicalize()?;
+        let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(
+            root.path().join("state.sqlite"),
+        );
+        let _selection = crate::common_utils::EnvGuard::set(
+            "MFB_PHOTOS_LIBRARY_PATH",
+            library.to_str().unwrap(),
+        );
+        let root = root.path().canonicalize()?;
+        let original = library.join("originals/A/asset.jxl");
+        let hash = blake3::hash(&std::fs::read(&original)?)
+            .to_hex()
+            .to_string();
+        let mut marker =
+            WorkingCopyMarker::new(root.join("old-source"), root.join("saved-output"), 1);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.encoded_count = 1;
+        marker.photos_library_path = Some(library.clone());
+        marker.blake3_log.insert(
+            "a.jpg".into(),
+            Blake3Entry {
+                out_rel: Some("a.JXL".into()),
+                src: "a".repeat(64),
+                out: hash.clone(),
+                library_asset: Some(hash.clone()),
+            },
+        );
+        marker.photos_imported_assets.push(LibraryAssetRecord {
+            rel_path: "a.JXL".into(),
+            blake3: hash,
+            photos_uuid: Some("UUID-A".into()),
+            ..Default::default()
+        });
+        crate::fast_img_store::write_marker(&marker)?;
+        let mut active_checks = 0;
+        let mut inspect = || {
+            super::super::finish_checkpoint::inspect_saved_photos_originals_with(
+                &marker,
+                |selected| {
+                    assert_eq!(selected, library);
+                    assert!(crate::common_utils::verification_cache_disabled());
+                    active_checks += 1;
+                    Ok(())
+                },
+            )
+        };
+        let database = library.join("database/Photos.sqlite");
+        let before = std::fs::read(&database)?;
+        assert_eq!(inspect()?, 1);
+        assert_eq!(std::fs::read(&database)?, before);
+        std::fs::write(&original, b"other original")?;
+        assert!(inspect().is_err());
+        std::fs::write(&original, b"exact-original")?;
+        let writer = Connection::open(&database)?;
+        writer.execute("DELETE FROM ZASSET", [])?;
+        assert!(inspect().is_err());
+        assert_eq!(active_checks, 4);
+        assert_eq!(
+            crate::fast_img_store::read_marker(&marker.working_copy)?,
+            marker
+        );
+        assert!(!marker.working_copy.exists());
+        Ok(())
+    }
+
+    #[test]
     fn scoped_reader_sees_fresh_rows_and_rejects_schema_changes() -> Result<()> {
         let (_root, library) = fixture()?;
         let writer = Connection::open(library.join("database/Photos.sqlite"))?;

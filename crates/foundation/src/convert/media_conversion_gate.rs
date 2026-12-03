@@ -412,23 +412,63 @@ pub fn output_stem_for_delivery(input: &Path) -> String {
     String::from("output")
 }
 
-/// Resolve output directory (shared by `img` / `vid` delivery).
-#[must_use]
+/// Before adjacent writes or source cleanup, ensure directory aliases stay in the selected source tree.
+///
+/// # Errors
+/// Returns an error if the selected base or source cannot be resolved, or the source resolves outside the base.
+pub fn verify_source_write_scope(input: &Path, base: Option<&Path>) -> std::io::Result<()> {
+    if let Some(base) = base
+        && !input.canonicalize()?.starts_with(base.canonicalize()?)
+    {
+        return Err(std::io::Error::other(
+            "source resolves outside the selected input root; source retained",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a delivery directory without letting the source path replace the chosen output root.
+///
+/// # Errors
+/// Refuses out-of-base inputs, parent traversal, and linked output subdirectories.
 pub fn resolve_output_dir_for_delivery(
     input: &Path,
     base_dir: Option<&Path>,
     user_out: Option<&Path>,
-) -> PathBuf {
-    if let (Some(user_out), Some(base)) = (user_out, base_dir) {
-        let rel = strip_prefix_or_self(input, base, "strip_base_dir");
-        let parent = path_parent_or_dot(rel);
-        return if parent == Path::new(".") {
-            user_out.to_path_buf()
-        } else {
-            user_out.join(parent)
-        };
+) -> std::io::Result<PathBuf> {
+    if let (Some(output), Some(base)) = (user_out, base_dir) {
+        let relative = input.strip_prefix(base).map_err(|_| {
+            std::io::Error::other(format!(
+                "source {} is outside the selected input root {}",
+                input.display(),
+                base.display()
+            ))
+        })?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(std::io::Error::other("invalid relative delivery path"));
+        }
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let mut directory = output.to_path_buf();
+        for component in parent {
+            directory.push(component);
+            match directory.symlink_metadata() {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(std::io::Error::other(format!(
+                        "delivery subdirectory is not a regular directory: {}",
+                        directory.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(directory);
     }
-    user_out.map_or_else(
+    Ok(user_out.map_or_else(
         || {
             input.parent().map_or_else(
                 || {
@@ -445,7 +485,7 @@ pub fn resolve_output_dir_for_delivery(
             )
         },
         Path::to_path_buf,
-    )
+    ))
 }
 
 /// Probe / detection layer audit (same telemetry as delivery; pre-conversion
@@ -8070,6 +8110,31 @@ mod tests {
     use crate::types::CheckResult;
     use serial_test::serial;
 
+    #[cfg(unix)]
+    #[test]
+    fn delivery_layout_cannot_redirect_outside_selected_roots() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().join("input");
+        let chosen = fixture.path().join("output");
+        let other = fixture.path().join("other");
+        for dir in [&base, &chosen, &other] {
+            std::fs::create_dir(dir)?;
+        }
+        std::fs::write(other.join("a.jpg"), b"synthetic")?;
+        std::os::unix::fs::symlink(&other, base.join("album"))?;
+        let input = base.join("album/a.jpg");
+        let layout =
+            |path: &Path| resolve_output_dir_for_delivery(path, Some(&base), Some(&chosen));
+        assert_eq!(layout(&input)?, chosen.join("album"));
+        assert!(verify_source_write_scope(&input, Some(&base)).is_err());
+        assert!(layout(&input.canonicalize()?).is_err());
+        assert!(layout(&base.join("../other/a.jpg")).is_err());
+        std::os::unix::fs::symlink(&other, chosen.join("album"))?;
+        assert!(layout(&input).is_err());
+        assert_eq!(std::fs::read_dir(&other)?.count(), 1);
+        Ok(())
+    }
+
     #[test]
     fn root_level_delivery_path_does_not_report_a_missing_parent() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -8085,7 +8150,7 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
             assert_eq!(
-                resolve_output_dir_for_delivery(&input, Some(root.path()), Some(&output_dir)),
+                resolve_output_dir_for_delivery(&input, Some(root.path()), Some(&output_dir))?,
                 output_dir
             );
             assert_eq!(

@@ -144,26 +144,13 @@ pub fn smart_copy_with_structure(
         || crate::image_formats::original_archive_reason(source)?.is_some()
         || crate::xmp_merger::protected_container_reason(source, source_format)?.is_some();
     let original_hash = crate::common_utils::calculate_blake3_hash(source)?;
-    let requested_dest = if let Some(base) = base_dir {
-        let rel_path =
-            crate::media_conversion_gate::strip_prefix_or_self(source, base, "delivery_io_copy");
-        if rel_path.components().any(|component| {
-            !matches!(
-                component,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            )
-        }) {
-            return Err(anyhow::anyhow!(
-                "Refusing archive copy outside output directory: source {} does not form a safe relative path under {}",
-                source.display(),
-                base.display()
-            ));
-        }
-        output_dir.join(rel_path)
-    } else {
-        let file_name = source.file_name().context("Source file has no filename")?;
-        output_dir.join(file_name)
-    };
+    let file_name = source.file_name().context("Source file has no filename")?;
+    let requested_dest = crate::media_conversion_gate::resolve_output_dir_for_delivery(
+        source,
+        base_dir,
+        Some(output_dir),
+    )?
+    .join(file_name);
 
     if paths_alias(source, &requested_dest)? {
         return Err(anyhow::anyhow!(
@@ -178,26 +165,6 @@ pub fn smart_copy_with_structure(
             "Refusing to copy source onto itself: {}",
             source.display()
         ));
-    }
-
-    // The selected root may itself be an intentional alias, but descendants
-    // must not redirect a structured archive copy outside that selected tree.
-    if let Some(relative_parent) = dest.strip_prefix(output_dir)?.parent() {
-        let mut directory = output_dir.to_path_buf();
-        for component in relative_parent.components() {
-            directory.push(component);
-            match fs::symlink_metadata(&directory) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(anyhow::anyhow!(
-                        "Refusing archive copy through symbolic-link subdirectory: {}",
-                        directory.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("Failed to inspect archive directory"),
-            }
-        }
     }
 
     if let Some(parent) = dest.parent() {

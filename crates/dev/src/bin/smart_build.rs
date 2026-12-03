@@ -48,8 +48,15 @@ const NATIVE_APP_BUNDLE_RESOURCES: &[(&str, &str)] = &[
     ("crates/gui/src-macos/icon-img.svg", "icon-img.svg"),
     ("crates/gui/src-macos/icon-vid.svg", "icon-vid.svg"),
 ];
+const NATIVE_HOST_SWIFT_SOURCES: &[&str] = &[
+    "main.swift",
+    "ApplicationSession.swift",
+    "ProcessingHistory.swift",
+    "ProcessingIgnored.swift",
+    "PreflightInspector.swift",
+    "ProcessingGuide.swift",
+];
 const RUST_SOURCE_EXTENSIONS: &[&str] = &["rs", "sql", "c", "h", "cpp", "cc", "proto", "py", "sh"];
-const GUI_SOURCE_EXTENSIONS: &[&str] = &["icns", "json", "plist", "sh", "strings", "svg", "swift"];
 const IGNORED_SOURCE_DIRECTORIES: &[&str] = &[
     ".git",
     "node_modules",
@@ -546,19 +553,157 @@ fn get_newest_binary_source_mtime(
     newest
 }
 
-fn gui_needs_rebuild(project_root: &Path) -> bool {
-    let newest_input =
-        newest_source_mtime_in_dir(&native_gui_dir(project_root), GUI_SOURCE_EXTENSIONS);
-    let newest_input = newest_input.max(get_mtime(&project_root.join("Cargo.toml")));
-    let newest_input = NATIVE_APP_BUNDLE_RESOURCES
-        .iter()
-        .map(|(source, _)| get_mtime(&project_root.join(source)))
-        .fold(newest_input, f64::max);
-    let contents = native_app_bundle_path(project_root).join("Contents");
+fn native_inputs_fingerprint(project_root: &Path) -> Result<String> {
+    let native = native_gui_dir(project_root);
+    let mut paths: Vec<_> = [
+        "PhotosImportHelper.swift",
+        "PhotosImportHelper-Info.plist",
+        "Info.plist",
+        "entitlements.plist",
+    ]
+    .into_iter()
+    .map(|name| native.join(name))
+    .collect();
+    paths.extend(
+        NATIVE_HOST_SWIFT_SOURCES
+            .iter()
+            .map(|name| native.join(name)),
+    );
+    paths.extend(
+        NATIVE_LOCALES
+            .iter()
+            .map(|locale| native.join("Locales").join(format!("{locale}.json"))),
+    );
+    let info = native.join("Info.plist");
+    if info.is_file() {
+        let result = Command::new("plutil")
+            .args(["-extract", "CFBundleIconFile", "raw", "-o", "-"])
+            .arg(&info)
+            .output()
+            .context("read native icon name")?;
+        anyhow::ensure!(result.status.success(), "cannot read native icon name");
+        let icon = String::from_utf8(result.stdout)?;
+        let icon = Path::new(icon.trim());
+        anyhow::ensure!(
+            icon.file_name() == Some(icon.as_os_str()),
+            "invalid native icon name"
+        );
+        paths.push(native.join(if icon.extension().is_some() {
+            icon.to_path_buf()
+        } else {
+            icon.with_extension("icns")
+        }));
+    }
+    let resource_root = native.join("Resources");
+    paths.push(resource_root.clone());
+    if resource_root.exists() {
+        for entry in walkdir::WalkDir::new(&resource_root).follow_links(false) {
+            let entry = entry?;
+            paths.push(entry.into_path());
+        }
+    }
+    paths.push(project_root.join("Cargo.toml"));
+    paths.extend(
+        NATIVE_APP_BUNDLE_RESOURCES
+            .iter()
+            .map(|(source, _)| project_root.join(source)),
+    );
+    paths.sort();
+    paths.dedup();
+    let mut hash = blake3::Hasher::new_derive_key("Pemia native build inputs v1");
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(macos_deployment_target().as_bytes());
+    for path in paths {
+        let relative = path.strip_prefix(project_root)?;
+        let name = relative.as_os_str().as_encoded_bytes();
+        hash.update(&u64::try_from(name.len())?.to_le_bytes());
+        hash.update(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(&[0]);
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect native input {}", path.display()));
+            }
+        };
+        if path.starts_with(&resource_root) && metadata.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let bytes = target.as_os_str().as_encoded_bytes();
+            hash.update(&[2]);
+            hash.update(&u64::try_from(bytes.len())?.to_le_bytes());
+            hash.update(bytes);
+            continue;
+        }
+        if path.starts_with(&resource_root) && metadata.is_dir() {
+            hash.update(&[4]);
+            continue;
+        }
+        if path.starts_with(&resource_root) && !metadata.is_file() {
+            hash.update(&[3]);
+            continue;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("open native input {}", path.display()))?;
+        let before = file.metadata()?;
+        anyhow::ensure!(
+            before.is_file(),
+            "native input is not a regular file: {}",
+            path.display()
+        );
+        hash.update(&[1]);
+        hash.update(&before.len().to_le_bytes());
+        std::io::copy(&mut file, &mut hash)?;
+        let after = file.metadata()?;
+        anyhow::ensure!(
+            before.len() == after.len() && before.modified()? == after.modified()?,
+            "native input changed while reading: {}",
+            path.display()
+        );
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn native_bundle_needs_rebuild(project_root: &Path, bundle: &Path) -> bool {
+    let contents = bundle.join("Contents");
     let completed = contents.join("Resources/native-build-complete.txt");
     !contents.join("MacOS/Pemia").is_file()
         || !completed.is_file()
-        || newest_input > get_mtime(&completed)
+        || match (
+            native_inputs_fingerprint(project_root),
+            fs::read_to_string(&completed),
+        ) {
+            (Ok(current), Ok(saved)) => current != saved.trim(),
+            _ => true,
+        }
+}
+
+fn gui_needs_rebuild(project_root: &Path) -> bool {
+    native_bundle_needs_rebuild(project_root, &native_app_bundle_path(project_root))
+}
+
+fn record_native_build_completion(
+    project_root: &Path,
+    expected: &str,
+    marker: &Path,
+) -> Result<()> {
+    anyhow::ensure!(
+        native_inputs_fingerprint(project_root)? == expected,
+        "native GUI inputs changed during compilation; rebuild required"
+    );
+    fs::write(marker, format!("{expected}\n"))
+        .context("record successful native bundle assembly and self-test")?;
+    Ok(())
 }
 
 fn gui_needs_publication(project_root: &Path) -> bool {
@@ -566,6 +711,8 @@ fn gui_needs_publication(project_root: &Path) -> bool {
         native_app_bundle_path(project_root).join("Contents/Resources/native-build-complete.txt");
     let published = project_root.join("Pemia.app/Contents");
     !published.join("MacOS/Pemia").is_file()
+        || fs::read(&assembled).ok()
+            != fs::read(published.join("Resources/native-build-complete.txt")).ok()
         || bundle_file_needs_sync(
             &assembled,
             &published.join("Resources/native-build-complete.txt"),
@@ -1529,6 +1676,12 @@ fn sync_app_bundle(
         require_current_app_bundle_targets(project_root, source_baseline)?;
     }
     ensure_app_bundle_idle(project_root, &app_bundle)?;
+    if native_build {
+        anyhow::ensure!(
+            !native_bundle_needs_rebuild(project_root, &staged),
+            "native GUI inputs changed before publication; rebuild required"
+        );
+    }
 
     if let Err(error) = publish_app_bundle(&staged, &app_bundle, verify_app_bundle_signature) {
         let retained = staging.keep();
@@ -2004,6 +2157,7 @@ fn compile_localized_catalogs(native_dir: &Path, resources_dir: &Path) -> Result
 ///
 /// This replaces the former `crates/gui/src-macos/build.sh` shell script.
 fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
+    let input_fingerprint = native_inputs_fingerprint(project_root)?;
     let native_dir = native_gui_dir(project_root);
     let bundle = native_app_bundle_path(project_root);
     let macos_dir = bundle.join("Contents").join("MacOS");
@@ -2032,7 +2186,6 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         "{}  Compiling Swift native host ({arch})...{}",
         style.cyan, style.reset
     );
-    let swift_src = native_dir.join("main.swift");
     let host_binary = macos_dir.join("Pemia");
     let target_triple = format!("{arch}-apple-macos{}", macos_deployment_target());
     let status = Command::new("xcrun")
@@ -2050,12 +2203,11 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
             "-framework",
             "UserNotifications",
         ])
-        .arg(&swift_src)
-        .arg(native_dir.join("ApplicationSession.swift"))
-        .arg(native_dir.join("ProcessingHistory.swift"))
-        .arg(native_dir.join("ProcessingIgnored.swift"))
-        .arg(native_dir.join("PreflightInspector.swift"))
-        .arg(native_dir.join("ProcessingGuide.swift"))
+        .args(
+            NATIVE_HOST_SWIFT_SOURCES
+                .iter()
+                .map(|name| native_dir.join(name)),
+        )
         .arg("-o")
         .arg(&host_binary)
         .status()
@@ -2165,8 +2317,11 @@ fn compile_swift_native_host(project_root: &Path, style: &Style) -> Result<()> {
         style.cyan, style.reset
     );
     run_native_host_self_test(&bundle)?;
-    fs::write(resources_dir.join("native-build-complete.txt"), b"1\n")
-        .context("record successful native bundle assembly and self-test")?;
+    record_native_build_completion(
+        project_root,
+        &input_fingerprint,
+        &resources_dir.join("native-build-complete.txt"),
+    )?;
 
     println!(
         "{}  Swift native host compiled and assembled.{}",
@@ -2673,6 +2828,13 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn complete_native_fixture(root: &Path) -> Result<()> {
+        let marker =
+            native_app_bundle_path(root).join("Contents/Resources/native-build-complete.txt");
+        fs::write(marker, native_inputs_fingerprint(root)?)?;
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_catalogs_compile_to_strings_and_reject_missing_keys() -> Result<()> {
@@ -2873,7 +3035,7 @@ mod tests {
         assert!(!quiet_can_skip(&quiet_gui, root, &targets));
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
         fs::create_dir_all(contents.join("Resources"))?;
-        fs::write(contents.join("Resources/native-build-complete.txt"), b"1\n")?;
+        complete_native_fixture(root)?;
         assert!(!gui_needs_rebuild(root));
         assert!(!quiet_can_skip(&quiet_gui, root, &targets));
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
@@ -2909,6 +3071,52 @@ mod tests {
     }
 
     #[test]
+    fn native_marker_binds_inputs_across_compilation_and_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let input = native_gui_dir(root).join("main.swift");
+        fs::create_dir_all(input.parent().unwrap())?;
+        fs::write(&input, "version A")?;
+        let contents = native_app_bundle_path(root).join("Contents");
+        fs::create_dir_all(contents.join("MacOS"))?;
+        fs::create_dir_all(contents.join("Resources"))?;
+        fs::write(contents.join("MacOS/Pemia"), "host A")?;
+        let marker = contents.join("Resources/native-build-complete.txt");
+        let before = native_inputs_fingerprint(root)?;
+        fs::write(&input, "version B")?;
+        assert!(record_native_build_completion(root, &before, &marker).is_err());
+        assert!(!marker.exists());
+        // Simulate the old completion marker being written after the source changed.
+        fs::write(&marker, "1\n")?;
+        assert!(gui_needs_rebuild(root));
+        fs::write(&marker, &before)?;
+        assert!(gui_needs_rebuild(root));
+        let current = native_inputs_fingerprint(root)?;
+        record_native_build_completion(root, &current, &marker)?;
+        assert!(!gui_needs_rebuild(root));
+        fs::write(native_gui_dir(root).join("unrelated.tmp"), "not an input")?;
+        assert!(!gui_needs_rebuild(root));
+        let staged = root.join("staged.app");
+        fs::create_dir_all(staged.join("Contents/MacOS"))?;
+        fs::create_dir_all(staged.join("Contents/Resources"))?;
+        fs::write(staged.join("Contents/MacOS/Pemia"), "host A")?;
+        fs::write(
+            staged.join("Contents/Resources/native-build-complete.txt"),
+            &before,
+        )?;
+        assert!(
+            native_bundle_needs_rebuild(root, &staged),
+            "staged marker must match inputs"
+        );
+        fs::write(&input, "version C")?;
+        assert!(
+            gui_needs_rebuild(root),
+            "publication must reject a stale host"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn completed_native_assembly_can_retry_publication_without_rebuild() -> Result<()> {
         let root = tempfile::tempdir()?;
         let assembled = native_app_bundle_path(root.path()).join("Contents");
@@ -2919,7 +3127,7 @@ mod tests {
             fs::write(dir.join("MacOS/Pemia"), b"host")?;
         }
         let marker = "Resources/native-build-complete.txt";
-        fs::write(assembled.join(marker), b"1\n")?;
+        complete_native_fixture(root.path())?;
         assert!(!gui_needs_rebuild(root.path()));
         assert!(gui_needs_publication(root.path()));
         fs::copy(assembled.join(marker), published.join(marker))?;
@@ -2940,7 +3148,7 @@ mod tests {
             fs::write(directory.join("MacOS/Pemia"), b"same native host")?;
         }
         let marker = "Resources/native-build-complete.txt";
-        fs::write(assembled.join(marker), b"1\n")?;
+        complete_native_fixture(project)?;
         fs::copy(assembled.join(marker), published.join(marker))?;
         let release = project.join("target/release/img");
         let resources = published.join("Resources");
@@ -3368,7 +3576,7 @@ mod tests {
         fs::write(&bundle_binary, "app")?;
         let resources = native_app_bundle_path(root).join("Contents/Resources");
         fs::create_dir_all(&resources)?;
-        fs::write(resources.join("native-build-complete.txt"), b"1\n")?;
+        complete_native_fixture(root)?;
         assert!(!gui_needs_rebuild(root));
 
         std::thread::sleep(std::time::Duration::from_millis(20));

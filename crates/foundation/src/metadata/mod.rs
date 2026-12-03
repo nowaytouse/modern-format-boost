@@ -33,6 +33,38 @@ mod source_cleanup;
 mod windows;
 mod xmp_preview;
 mod xmp_sidecar_index;
+pub use xmp_preview::compare_xmp_document_ids;
+
+/// Both relationship previews use the remaining inspection budget and disable
+/// executable `ExifTool` configuration before passing any arguments.
+pub(crate) fn preflight_metadata_output(
+    args: &[&str],
+    paths: &[&Path],
+    deadline: std::time::Instant,
+) -> Option<std::process::Output> {
+    let name = crate::constants::TOOL_EXIFTOOL;
+    let executable = if crate::common_utils::media_tool_binding_applies(name) {
+        crate::common_utils::resolve_tool_path(name)
+    } else {
+        // A separate health check could outlive the preview.
+        crate::common_utils::resolve_tool_path_with_health(name, |_| true)
+    }?;
+    let mut command = std::process::Command::new(executable);
+    command.args(["-config", ""]).args(args);
+    for path in paths {
+        command.arg(crate::safe_path_arg(path).as_ref());
+    }
+    let timeout = deadline
+        .checked_duration_since(std::time::Instant::now())?
+        .min(std::time::Duration::from_millis(500));
+    crate::process_runner::run_command_with_liveness_timeout(
+        &mut command,
+        timeout,
+        timeout,
+        "preflight metadata identifiers",
+    )
+    .ok()
+}
 
 pub use delivery_policy::{
     MetadataDeliveryReport, MetadataLayerOutcome, apply_file_timestamps_for_delivery,
@@ -1148,12 +1180,12 @@ pub fn verify_exact_metadata_copy(src: &Path, dst: &Path) -> io::Result<Metadata
         );
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
+            crate::UnifiedError::analysis_error(format!(
                 "Exact metadata copy mismatch from {} to {}: {}",
                 src.display(),
                 dst.display(),
                 mismatches.join("; ")
-            ),
+            )),
         ))
     }
 }

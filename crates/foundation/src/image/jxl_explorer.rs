@@ -441,59 +441,13 @@ const fn distance_key(distance: f32) -> DistanceKey {
     clamp_explore_distance(distance).to_bits()
 }
 
-/// Trims trailing zeros and decimal point from a string.
-///
-/// Removes unnecessary trailing zeros from decimal strings
-/// to create cleaner, more readable numeric representations.
-///
-/// # Arguments
-/// * `raw` - The raw string to trim
-///
-/// # Returns
-/// Cleaned string without trailing zeros
-fn trim_decimal_string(mut raw: String) -> String {
-    if raw.contains('.') {
-        while raw.ends_with('0') {
-            raw.pop();
-        }
-        if raw.ends_with('.') {
-            raw.pop();
-        }
-    }
-    raw
-}
-
-/// Formats a scalar value for logging with appropriate precision.
-///
-/// Uses different precision levels based on the magnitude of the value
-/// to provide readable output while maintaining accuracy.
-///
-/// # Arguments
-/// * `value` - The scalar value to format
-///
-/// # Returns
-/// Formatted string representation
-fn format_scalar_for_log(value: f64) -> String {
-    let normalized = value.max(0.0);
-    let raw = if normalized >= crate::constants::JXL_EXPLORE_PLATEAU_LIMIT {
-        format!("{normalized:.8}")
-    } else if normalized < crate::constants::JXL_DISTANCE_PLATEAU {
-        format!("{normalized:.6}")
-    } else if normalized < crate::constants::JXL_EXPLORE_FLOOR_LIMIT {
-        format!("{normalized:.4}")
-    } else {
-        format!("{normalized:.3}")
-    };
-
-    trim_decimal_string(raw)
-}
-
+/// Use the same round-trippable coordinate as the encoder argument.
 #[must_use]
 pub fn format_distance_for_log(distance: f32) -> String {
     if !(0.0..=crate::constants::JXL_MAX_DISTANCE).contains(&distance) {
         return format!("invalid({distance})");
     }
-    format_scalar_for_log(f64::from(distance))
+    distance.to_string()
 }
 
 fn size_ratio(size: u64, input_size: u64) -> f64 {
@@ -514,23 +468,20 @@ fn size_ratio_pct(size: u64, input_size: u64) -> f64 {
     size_ratio(size, input_size) * 100.0
 }
 
-fn improvement_ratio(previous_size: u64, current_size: u64, input_size: u64) -> f64 {
-    if input_size == 0 {
-        return f64::NAN;
-    }
-    if current_size >= previous_size {
-        0.0
-    } else {
-        #[cfg(feature = "high-precision")]
-        {
-            (Rational::from(previous_size - current_size) / Rational::from(input_size)).to_f64()
-        }
-        #[cfg(not(feature = "high-precision"))]
-        {
-            crate::numeric_cast::u64_to_f64(previous_size - current_size)
-                / crate::numeric_cast::u64_to_f64(input_size)
-        }
-    }
+fn record_screening_measurement(
+    stage: &'static str,
+    distance: f32,
+    payload: u64,
+    source_payload: u64,
+    policy: crate::exploration_policy::SizePolicy,
+) -> String {
+    let fits = policy.fits(payload, source_payload);
+    // Keep successful measurements observable if a later probe aborts the report.
+    tracing::debug!(target: "mfb.algorithm", stage, distance = %distance, payload_bytes = payload,
+        source_payload_bytes = source_payload, ?policy, fits, "JXL screening measurement");
+    format!(
+        "d={distance} payload_bytes={payload} source_payload_bytes={source_payload} fits={fits}"
+    )
 }
 
 fn exploration_profile(initial_ratio: f64) -> JxlExplorationProfile {
@@ -1405,7 +1356,8 @@ where
     if !distance_limit.is_finite() || !(JXL_EXPLORE_FLOOR..=25.0).contains(&distance_limit) {
         return Err("JXL screening requires a finite distance limit within 0.001..25".into());
     }
-    let ceiling = distance_limit.min(JXL_EXPLORE_CEILING);
+    // The configured limit is inclusive; the perceptual hard ceiling is exclusive.
+    let ceiling = distance_limit.min(JXL_EXPLORE_CEILING.next_down());
     if input_size == 0 {
         return Err("JXL screening requires a nonzero source payload size".to_string());
     }
@@ -1419,6 +1371,13 @@ where
             "JXL screening requires a measured D0 or exploration-floor baseline".to_string(),
         );
     }
+    let supplied = record_screening_measurement(
+        "supplied",
+        measured_distance,
+        measured_size,
+        input_size,
+        size_policy,
+    );
     if measured_distance == 0.0 && size_policy.fits(measured_size, input_size) {
         return Ok(JxlScreeningReport::new(
             None,
@@ -1427,10 +1386,9 @@ where
                 ..JxlScreeningDiagnostics::default()
             },
             JxlScreeningStop::BaselineFits,
-            vec![
-                "Measured D0 already fits the size policy; no lossy screening is required"
-                    .to_string(),
-            ],
+            vec![format!(
+                "Measured D0 already fits the size policy: {supplied}"
+            )],
         ));
     }
     let initial_size = if measured_distance == 0.0 {
@@ -1449,10 +1407,21 @@ where
     if measured_distance == 0.0 {
         session.iterations += 1;
         session.diagnostics.floor_probes = 1;
+        session
+            .log
+            .push(format!("Measured d=0 baseline: {supplied}"));
         session.log.push(format!(
-            "Measured d=0 baseline: {measured_size}B; measured floor d={} separately: {initial_size}B",
-            format_distance_for_log(initial_distance)
+            "Screening floor: {}",
+            record_screening_measurement(
+                "floor",
+                initial_distance,
+                initial_size,
+                input_size,
+                size_policy
+            )
         ));
+    } else {
+        session.log.push(format!("Supplied floor: {supplied}"));
     }
 
     // Condition A (Hard Constraint): If d=0.001 is already safe (<= 100% size),
@@ -1487,22 +1456,11 @@ where
 
     let plan = build_exploration_plan(input_size, initial_size, ceiling)?;
     let pressure_stops = oversize_pressure_stops(ratio);
-    let (band_min, band_max) = profile_distance_range(plan.profile);
     session.log.push(format!(
-        "Adaptive plan ({}, +{pressure_stops:.2} stops) for this file: baseline d={} is {:.1}% of \
-         input, phase 1 will probe {} perceptual-band distances in d={}..{} up to d={}",
+        "Adaptive plan ({}, +{pressure_stops:.2} stops): planned_ladder={:?} target_d={} discovery_limit={ceiling}",
         plan.profile.label(),
-        format_distance_for_log(initial_distance),
-        size_ratio_pct(initial_size, input_size),
-        plan.ladder.len(),
-        format_scalar_for_log(band_min),
-        format_scalar_for_log(band_max),
-        format_distance_for_log(plan.target_distance)
-    ));
-    session.log.push(format!(
-        "Phase 0 baseline: d={} -> {:.1}% of input",
-        format_distance_for_log(initial_distance),
-        size_ratio_pct(initial_size, input_size)
+        plan.ladder,
+        plan.target_distance,
     ));
 
     if near_boundary(initial_size, input_size) {
@@ -1537,23 +1495,18 @@ where
             candidate_distance,
             &mut try_candidate,
         )?;
-        let delta_pct = improvement_ratio(previous_size, size, input_size) * 100.0_f64;
-        let trend = if size < previous_size { "↓" } else { "→" };
-        let status = if near_boundary(size, input_size) {
-            "near break-even"
-        } else if session.fits(size) {
-            "below source"
-        } else {
-            "still oversize"
-        };
-
         session.log.push(format!(
-            "Phase 1 adaptive probe {}/{}: d={} -> {:.1}% of input ({trend} {delta_pct:.1}%, \
-             {status})",
+            "Phase 1 adaptive probe {}/{}: {} change_from_previous_bytes={:+}",
             probe_idx + 1,
             plan.ladder.len(),
-            format_distance_for_log(candidate_distance),
-            size_ratio_pct(size, input_size)
+            record_screening_measurement(
+                "ladder",
+                candidate_distance,
+                size,
+                input_size,
+                size_policy
+            ),
+            i128::from(size) - i128::from(previous_size)
         ));
 
         let current_idx = session.push_candidate(candidate_distance, size, true);
@@ -1589,7 +1542,7 @@ where
         while session.iterations < JXL_EXPLORE_MAX_ITERATIONS {
             let next =
                 canonicalize_generated_distance(f64::from(probe) + f64::from(step))?.min(ceiling);
-            if next >= JXL_EXPLORE_CEILING || next <= probe + f32::EPSILON {
+            if next <= probe {
                 break;
             }
             if session.tested.contains(&distance_key(next)) {
@@ -1601,18 +1554,9 @@ where
 
             let size = session.probe(ScreeningStage::Discovery, next, &mut try_candidate)?;
 
-            let status = if near_boundary(size, input_size) {
-                "near break-even"
-            } else if session.fits(size) {
-                "below source"
-            } else {
-                "still oversize"
-            };
-
             session.log.push(format!(
-                "Phase 2 discovery: d={} -> {:.1}% of input ({status})",
-                format_distance_for_log(next),
-                size_ratio_pct(size, input_size)
+                "Phase 2 discovery: {}",
+                record_screening_measurement("discovery", next, size, input_size, size_policy)
             ));
 
             let probe_idx = session.push_candidate(next, size, false);
@@ -1629,7 +1573,7 @@ where
 
         session.log.push(format!(
             "   🔍 JXL Phase 2 Refinement: Initializing adaptive binary search bracket \
-             [lower={lo:.4}, upper={hi:.4}] with target precision {precision:.4}"
+             [lower={lo}, upper={hi}] with target precision {precision}"
         ));
 
         while session.iterations < JXL_EXPLORE_MAX_ITERATIONS && hi - lo >= precision {
@@ -1646,20 +1590,10 @@ where
 
             let size = session.probe(ScreeningStage::Binary, mid, &mut try_candidate)?;
 
-            let status = if near_boundary(size, input_size) {
-                "NEAR BREAK-EVEN"
-            } else if session.fits(size) {
-                "SAFE (BELOW SOURCE)"
-            } else {
-                "STILL OVERSIZE"
-            };
-
             session.log.push(format!(
-                "      • Binary search iteration {}: probed d={} resulted in {:.1}% of source \
-                 size ({status})",
+                "Binary search iteration {}: {}",
                 session.iterations,
-                format_distance_for_log(mid),
-                size_ratio_pct(size, input_size)
+                record_screening_measurement("binary", mid, size, input_size, size_policy)
             ));
 
             let probe_idx = session.push_candidate(mid, size, false);
@@ -1855,8 +1789,53 @@ mod tests {
         assert_eq!(format_distance_for_log(0.0), "0");
         assert_eq!(format_distance_for_log(0.0001), "0.0001");
         assert_eq!(format_distance_for_log(JXL_EXPLORE_FLOOR), "0.001");
+        for d in [0.303_043_78_f32, 0.303_043_8, JXL_EXPLORE_CEILING] {
+            assert_eq!(format_distance_for_log(d).parse::<f32>(), Ok(d));
+        }
         for distance in [f32::NAN, f32::INFINITY, -0.1] {
             assert!(format_distance_for_log(distance).starts_with("invalid("));
+        }
+    }
+
+    #[test]
+    fn screening_records_exact_payload_and_policy_for_each_measured_distance() {
+        use crate::exploration_policy::SizePolicy;
+        for policy in [
+            SizePolicy::StrictlySmaller,
+            SizePolicy::AllowGrowth { max_extra_bytes: 1 },
+        ] {
+            let mut observed = vec![(0.0, 1400)];
+            let report = screen_jxl_candidates(1000, (0.0, 1400), policy, |d| {
+                let size = if d < 0.01 {
+                    1300
+                } else if d < 0.1 {
+                    1000
+                } else {
+                    1001
+                };
+                observed.push((d, size));
+                Ok(size)
+            })
+            .expect("bounded screening");
+            assert_eq!(
+                usize::try_from(report.diagnostics.measurements()).unwrap(),
+                observed.len()
+            );
+            for (d, size) in observed {
+                let record = format!(
+                    "d={d} payload_bytes={size} source_payload_bytes=1000 fits={}",
+                    policy.fits(size, 1000)
+                );
+                assert_eq!(
+                    report
+                        .log
+                        .iter()
+                        .filter(|line| line.contains(&record))
+                        .count(),
+                    1,
+                    "{record}"
+                );
+            }
         }
     }
 
@@ -2206,6 +2185,41 @@ mod tests {
         // All probed distances must be < 1.0 (never reaches the hard ceiling)
         for &d in &probed {
             assert!(d < 1.0, "probed d={d} must be below d=1.0");
+        }
+    }
+
+    #[test]
+    fn discovery_tests_the_last_permitted_distance_once_before_declaring_no_fit() {
+        let last = JXL_EXPLORE_CEILING.next_down();
+        for fits_at_limit in [false, true] {
+            let mut observed = Vec::new();
+            let report = screen_jxl_candidates(
+                1000,
+                (JXL_EXPLORE_FLOOR, 1190),
+                crate::exploration_policy::SizePolicy::StrictlySmaller,
+                |d| {
+                    observed.push(d);
+                    Ok(if fits_at_limit && d.to_bits() == last.to_bits() {
+                        999
+                    } else {
+                        1000
+                    })
+                },
+            )
+            .unwrap();
+            assert!(observed.iter().all(|d| *d < JXL_EXPLORE_CEILING));
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|d| d.to_bits() == last.to_bits())
+                    .count(),
+                1
+            );
+            assert_eq!(
+                report.screening.map(|s| s.best_distance),
+                fits_at_limit.then_some(last)
+            );
+            assert!(report.diagnostics.measurements() <= JXL_EXPLORE_MAX_ITERATIONS);
         }
     }
 

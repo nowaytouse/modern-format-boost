@@ -13,6 +13,7 @@ mod fast_lossless_jxl;
 pub use fast_lossless_jxl::{
     encode_fast_lossless_jxl, fast_lossless_jxl_fits, verify_fast_lossless_jxl_pixels,
 };
+mod jxl_fallback_probe;
 mod jxl_probe_cache;
 mod jxl_probe_identity;
 
@@ -696,98 +697,28 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
 
                 match cjxl_result {
                     Ok(mut cjxl_proc) => {
-                        let ffmpeg_stderr_thread = ffmpeg_proc.stderr.take().map(|stderr| {
-                            std::thread::spawn(move || {
-                                use std::io::Read;
-                                let mut buf =
-                                    String::with_capacity(crate::constants::STDERR_BUFFER_INITIAL);
-                                if let Err(err) = stderr
-                                    .take(foundation::numeric_cast::usize_to_u64(
-                                        crate::constants::STDERR_BUFFER_MAX,
-                                    ))
-                                    .read_to_string(&mut buf)
-                                {
-                                    log_detail!(&format!(
-                                        "Failed to read FFmpeg stderr output: {err}"
-                                    ));
-                                }
-                                buf
-                            })
-                        });
-
-                        // Drain cjxl stderr in background so cjxl does not block when pipe buffer fills.
-                        let cjxl_stderr_input = input.display().to_string();
-                        let cjxl_stderr_thread =
-                            cjxl_proc.stderr.take().map(|stderr| {
-                                std::thread::spawn(move || {
-                                    use std::io::Read;
-                                    let mut buf = String::with_capacity(
-                                        crate::constants::STDERR_BUFFER_INITIAL,
-                                    );
-                                    if let Err(err) = stderr
-                                        .take(foundation::numeric_cast::usize_to_u64(
-                                            crate::constants::STDERR_BUFFER_MAX,
-                                        ))
-                                        .read_to_string(&mut buf)
-                                    {
-                                        foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                                            "cjxl_stderr_pipe",
-                                            format!(
-                                                "{cjxl_stderr_input}: failed to read cjxl stderr: {err}"
-                                            ),
-                                        );
-                                    }
-                                    buf
-                                })
-                            });
-
+                        use foundation::logging::ChildStderrReader;
+                        let ffmpeg_reader = ChildStderrReader::start(ffmpeg_proc.stderr.take());
+                        let cjxl_reader = ChildStderrReader::start(cjxl_proc.stderr.take());
                         let ffmpeg_status = ffmpeg_proc.wait();
                         let cjxl_status = cjxl_proc.wait();
 
-                        let pipe_input = input.display().to_string();
-                        let ffmpeg_stderr_str = match ffmpeg_stderr_thread {
-                            Some(handle) => match handle.join() {
-                                Ok(res) => res,
-                                Err(p) => {
-                                    let msg = p
-                                        .downcast_ref::<&str>()
-                                        .map(|s| (*s).to_string())
-                                        .or_else(|| p.downcast_ref::<String>().cloned())
-                                        .unwrap_or_else(|| "non-string panic payload".to_string());
-                                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                                        "ffmpeg_stderr_thread_panic",
-                                        format!("{pipe_input}: FFmpeg stderr reader thread panicked: {msg}"),
-                                    );
-                                    return FallbackResult::Finalized(Err(
-                                        ImgQualityError::ConversionError(format!(
-                                            "FFmpeg stderr thread panicked: {msg}"
-                                        )),
-                                    ));
-                                }
-                            },
-                            None => String::new(),
+                        let read = |reader: ChildStderrReader, tool| {
+                            reader.finish().map_err(|err| {
+                                let msg = format!("Failed to capture {tool} stderr: {err}");
+                                foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
+                                    "jxl_stderr_pipe", format!("{}: {msg}", input.display()),
+                                );
+                                ImgQualityError::ConversionError(msg)
+                            })
                         };
-                        let cjxl_stderr_str = match cjxl_stderr_thread {
-                            Some(handle) => match handle.join() {
-                                Ok(res) => res,
-                                Err(p) => {
-                                    let msg = p
-                                        .downcast_ref::<&str>()
-                                        .map(|s| (*s).to_string())
-                                        .or_else(|| p.downcast_ref::<String>().cloned())
-                                        .unwrap_or_else(|| "non-string panic payload".to_string());
-                                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                                        "cjxl_stderr_thread_panic",
-                                        format!("{pipe_input}: cjxl stderr reader thread panicked: {msg}"),
-                                    );
-                                    return FallbackResult::Finalized(Err(
-                                        ImgQualityError::ConversionError(format!(
-                                            "cjxl stderr thread panicked: {msg}"
-                                        )),
-                                    ));
-                                }
-                            },
-                            None => String::new(),
+                        let ffmpeg_stderr_str = match read(ffmpeg_reader, "FFmpeg") {
+                            Ok(diagnostic) => diagnostic,
+                            Err(err) => return FallbackResult::Finalized(Err(err)),
+                        };
+                        let cjxl_stderr_str = match read(cjxl_reader, "cjxl") {
+                            Ok(diagnostic) => diagnostic,
+                            Err(err) => return FallbackResult::Finalized(Err(err)),
                         };
 
                         let ffmpeg_ok = match ffmpeg_status {
@@ -799,10 +730,8 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                                 if !ffmpeg_stderr_str.is_empty() {
                                     let line2 = format!(
                                         "Error: {}",
-                                        foundation::media_conversion_gate::stderr_first_line_label(
-                                            ffmpeg_stderr_str.as_bytes(),
-                                            input,
-                                            "ffmpeg_stderr",
+                                        foundation::media_conversion_gate::encode_stderr_last_line_or_unknown(
+                                            &ffmpeg_stderr_str, "ffmpeg_stderr", "FFmpeg stderr during JXL recovery",
                                         )
                                     );
                                     log_detail!(&line2);
@@ -825,10 +754,8 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                                 if !cjxl_stderr_str.is_empty() {
                                     let line2 = format!(
                                         "Error: {}",
-                                        foundation::media_conversion_gate::stderr_first_line_label(
-                                            cjxl_stderr_str.as_bytes(),
-                                            input,
-                                            "cjxl_stderr",
+                                        foundation::media_conversion_gate::encode_stderr_last_line_or_unknown(
+                                            &cjxl_stderr_str, "cjxl_stderr", "cjxl stderr during JXL recovery",
                                         )
                                     );
                                     log_detail!(&line2);
@@ -933,8 +860,10 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JxlSourceSemantics {
+/// Compression evidence governing JXL distance, independent of encode completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JxlSourceSemantics {
     JpegReconstruction,
     ConfirmedLossless,
     ModernLossy,
@@ -943,7 +872,9 @@ enum JxlSourceSemantics {
     Unknown,
 }
 
-const fn classify_jxl_source_semantics(
+/// Classify only the format and compression evidence supplied.
+#[must_use]
+pub const fn classify_jxl_source_semantics(
     format: &foundation::image_detection::DetectedFormat,
     compression: Option<foundation::image_detection::CompressionType>,
 ) -> JxlSourceSemantics {
@@ -4871,7 +4802,7 @@ fn try_jxl_to_avif_extreme_handoff(
     foundation::infra::static_logs::log_stage(
         foundation::modern_ui::symbols::SEARCH,
         "AVIF",
-        "Extreme handoff: JXL could not beat the source; finding the exact AVIF quality boundary",
+        "Extreme handoff: JXL could not beat the source; searching a bounded set of AVIF qualities",
     );
 
     let jxl_guard = foundation::conversion::TempOutputGuard::new(jxl_temp_output.to_path_buf());
@@ -4917,7 +4848,7 @@ fn try_jxl_to_avif_extreme_handoff(
         (!options.require_output_delivery()).then_some(active_policy),
         |quality| {
             log_detail!(&format!(
-                "JXL->AVIF exact quality probe: q={quality}, speed=0 for {}",
+                "JXL->AVIF quality probe: q={quality}, speed=0 for {}",
                 input.display()
             ));
             let mut reuse_decision = None;
@@ -4964,13 +4895,13 @@ fn try_jxl_to_avif_extreme_handoff(
                     match payload_result {
                         Ok(payload_size) => {
                             log_detail!(&format!(
-                                "JXL->AVIF exact quality probe: q={quality}, complete_file={output_size}B, pure_payload={payload_size}B, source_pure_payload={input_payload_size}B"
+                                "JXL->AVIF quality probe: q={quality}, complete_file={output_size}B, pure_payload={payload_size}B, source_pure_payload={input_payload_size}B"
                             ));
                             Ok(payload_size)
                         }
                         Err(reason) => {
                             log_detail!(&format!(
-                                "JXL->AVIF exact quality probe: q={quality} failed: {reason}"
+                                "JXL->AVIF quality probe: q={quality} failed: {reason}"
                             ));
                             last_error = Some(reason.clone());
                             Err(reason)
@@ -4980,7 +4911,7 @@ fn try_jxl_to_avif_extreme_handoff(
                 Err(err) => {
                     let reason = err.to_string();
                     log_detail!(&format!(
-                        "JXL->AVIF exact quality probe: q={quality} failed: {reason}"
+                        "JXL->AVIF quality probe: q={quality} failed: {reason}"
                     ));
                     last_error = Some(reason.clone());
                     Err(reason)
@@ -4994,7 +4925,7 @@ fn try_jxl_to_avif_extreme_handoff(
             "jxl_to_avif_extreme_exhausted",
             input,
             format!(
-                "final AVIF handoff exhausted after {probe_count} probes; preserving the original source{}",
+                "final AVIF handoff found no usable candidate after {probe_count} bounded probes; preserving the original source{}",
                 last_error
                     .as_deref()
                     .map_or_else(String::new, |reason| format!("; last error: {reason}"))
@@ -5232,7 +5163,7 @@ fn jxl_avif_handoff_exhausted_result(
         Ok(TaskResult::failed(
             input,
             input_size,
-            "Failed: JXL fallback and final AVIF handoff exhausted; source remains unmodified",
+            "Failed: JXL fallback and AVIF handoff did not produce an acceptable output; source remains unmodified",
             JXL_AVIF_HANDOFF_EXHAUSTED_REASON,
         ))
     } else {
@@ -5241,7 +5172,7 @@ fn jxl_avif_handoff_exhausted_result(
         Ok(TaskResult::skipped_custom(
             input,
             input_size,
-            "Skipped: JXL fallback and final AVIF handoff exhausted; source preserved",
+            "Skipped: JXL fallback and AVIF handoff did not produce an acceptable output; source preserved",
             JXL_AVIF_HANDOFF_EXHAUSTED_REASON,
         ))
     }
@@ -5612,18 +5543,54 @@ fn run_direct_jxl_encode_with_policy(
     .map_err(JxlDirectEncodeError::Launch)
 }
 
-fn encode_direct_jxl_probe_command(command: Command) -> std::result::Result<(), String> {
-    let output =
-        run_image_process(command).map_err(|e| format!("Failed to run cjxl probe: {e}"))?;
+#[derive(Default)]
+struct DirectJxlProbeCounts {
+    attempts: u32,
+    started: u32,
+}
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err("cjxl probe failed without stderr output".to_string())
+impl DirectJxlProbeCounts {
+    fn encode(
+        &mut self,
+        mut command: Command,
+        context: JxlProbeContext<'_>,
+    ) -> std::result::Result<(), String> {
+        self.attempts += 1;
+        let child = foundation::process_runner::ManagedProcess::spawn_captured(&mut command)
+            .map_err(|error| {
+                tracing::debug!(target: "mfb.algorithm", stage = context.stage_label,
+                    distance = %context.distance, effort = context.effort,
+                    error_kind = error.downcast_ref::<std::io::Error>().map(|e| tracing::field::debug(e.kind())),
+                    "Direct JXL probe child failed to start");
+                format!("Failed to start cjxl probe: {error}")
+            })?;
+        self.started += 1;
+        let pid = child.pid();
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "mfb.algorithm", pid, stage = context.stage_label,
+            distance = %context.distance, effort = context.effort, "Direct JXL probe child started");
+        let result = child.wait_liveness_timeout_for_short_task(
+            Duration::from_secs(120),
+            foundation::process_runner::image_process_hard_timeout(),
+            "cjxl distance probe",
+        );
+        let status = result.as_ref().ok().map(|output| output.status);
+        tracing::debug!(target: "mfb.algorithm", pid, stage = context.stage_label,
+            distance = %context.distance, effort = context.effort,
+            wait_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            wait_failed = result.is_err(), status = status.map(tracing::field::display),
+            exit_code = status.and_then(|value| value.code()), success = status.map(|value| value.success()),
+            "Direct JXL probe child finished");
+        let output = result.map_err(|e| format!("Failed to wait for cjxl probe: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else if output.stderr.trim().is_empty() {
+            Err(format!(
+                "cjxl probe failed ({}) without stderr output",
+                output.status
+            ))
         } else {
-            Err(stderr)
+            Err(output.stderr.trim().to_owned())
         }
     }
 }
@@ -5663,13 +5630,14 @@ struct JxlProbeEncoding {
 }
 
 fn encode_jxl_probe_to_output(context: JxlProbeContext<'_>) -> std::result::Result<u64, String> {
-    let mut direct_launches = 0;
+    let mut direct_launches = DirectJxlProbeCounts::default();
     let mut fallback_requests = 0;
     encode_jxl_probe_observed(
         context,
         context.command(),
         &mut direct_launches,
         &mut fallback_requests,
+        |_, _| Ok(None),
     )
     .map(|result| result.payload_size)
 }
@@ -5677,8 +5645,14 @@ fn encode_jxl_probe_to_output(context: JxlProbeContext<'_>) -> std::result::Resu
 fn encode_jxl_probe_observed(
     context: JxlProbeContext<'_>,
     command: Command,
-    direct_launch_attempts: &mut u32,
+    direct_counts: &mut DirectJxlProbeCounts,
     fallback_probe_requests: &mut u32,
+    mut fallback_attempt: impl FnMut(
+        foundation::jxl_utils::ImagemagickCjxlPipelineRequest<'_>,
+        &mut Option<u64>,
+    ) -> std::io::Result<
+        Option<foundation::jxl_utils::ImagemagickPipelineResult>,
+    >,
 ) -> std::result::Result<JxlProbeEncoding, String> {
     let JxlProbeContext {
         input,
@@ -5703,8 +5677,7 @@ fn encode_jxl_probe_observed(
         let command = command
             .take()
             .ok_or("cjxl probe command already consumed")?;
-        *direct_launch_attempts += 1;
-        encode_direct_jxl_probe_command(command)?;
+        direct_counts.encode(command, context)?;
         verify_jxl_health(output)
             .map_err(|err| format!("Health check failed after direct cjxl probe: {err}"))?;
         let payload =
@@ -5726,15 +5699,20 @@ fn encode_jxl_probe_observed(
             foundation::jxl_explorer::format_distance_for_log(candidate_distance),
             effort
         ));
-        foundation::jxl_utils::try_imagemagick_fallback_with_effort(
+        let mut verified_payload = None;
+        foundation::jxl_utils::try_imagemagick_fallback_observed(
             input,
             output,
             candidate_distance,
             effort,
             max_threads,
             flags,
+            |request| fallback_attempt(request, &mut verified_payload),
         )
         .map_err(|e| e.to_string())?;
+        if let Some(payload) = verified_payload {
+            return Ok(payload);
+        }
         verify_jxl_health(output).map_err(|err| {
             format!("Health check failed after ImageMagick exploration probe: {err}")
         })?;
@@ -5755,10 +5733,12 @@ fn encode_jxl_probe_observed(
 }
 
 struct JxlProbeRunner {
+    large_fallback_stream: bool,
+    prepared_encoder_launches: u32,
     identity: jxl_probe_identity::JxlProbeIdentity,
     cache: jxl_probe_cache::JxlProbeCache,
     fatal_error: Option<String>,
-    direct_launch_attempts: u32,
+    direct: DirectJxlProbeCounts,
     fallback_probe_requests: u32,
     reuse_hits: u32,
     revalidation_failures: u32,
@@ -5767,6 +5747,8 @@ struct JxlProbeRunner {
 impl JxlProbeRunner {
     fn new(context: JxlProbeContext<'_>) -> std::io::Result<Self> {
         Ok(Self {
+            large_fallback_stream: false,
+            prepared_encoder_launches: 0,
             identity: jxl_probe_identity::JxlProbeIdentity::new(
                 context.input,
                 context.actual_input,
@@ -5776,7 +5758,7 @@ impl JxlProbeRunner {
             // Per-file disposable budget; eviction only causes the original probe to run again.
             cache: jxl_probe_cache::JxlProbeCache::new(16, 64 * 1024 * 1024),
             fatal_error: None,
-            direct_launch_attempts: 0,
+            direct: DirectJxlProbeCounts::default(),
             fallback_probe_requests: 0,
             reuse_hits: 0,
             revalidation_failures: 0,
@@ -5835,17 +5817,7 @@ impl JxlProbeRunner {
         let cached = self.cache.take(&key, context.output);
         if let Some(expected_payload) = self.critical(cached)? {
             // Reusing encoder bytes never reuses permission to bypass health or final gates.
-            let validated = (|| -> std::result::Result<u64, String> {
-                verify_jxl_health(context.output).map_err(|error| error.to_string())?;
-                let payload = foundation::image::static_payload::jxl(context.output)
-                    .map_err(|error| error.to_string())?;
-                if payload != expected_payload || payload == 0 {
-                    return Err(
-                        "retained candidate payload changed during revalidation".to_string()
-                    );
-                }
-                Ok(payload)
-            })();
+            let validated = jxl_fallback_probe::validate_payload(context.output, expected_payload);
             self.check_cancelled()?;
             let unchanged = self.identity.validate(&command);
             self.critical(unchanged)?;
@@ -5868,12 +5840,30 @@ impl JxlProbeRunner {
             }
         }
 
+        let mut fallback_key = None;
+        let mut direct_counts = std::mem::take(&mut self.direct);
+        let mut fallback_requests = 0;
         let encoded = encode_jxl_probe_observed(
             context,
             command,
-            &mut self.direct_launch_attempts,
-            &mut self.fallback_probe_requests,
+            &mut direct_counts,
+            &mut fallback_requests,
+            |request, verified_payload| {
+                let result = self.prepared_fallback(
+                    context,
+                    &key,
+                    request,
+                    &mut fallback_key,
+                    verified_payload,
+                );
+                if let Err(error) = &result {
+                    self.fatal_error.get_or_insert_with(|| error.to_string());
+                }
+                result
+            },
         );
+        self.direct = direct_counts;
+        self.fallback_probe_requests += fallback_requests;
         let unchanged = self.identity.validate(&context.command());
         self.critical(unchanged)?;
         self.check_cancelled()?;
@@ -5881,10 +5871,10 @@ impl JxlProbeRunner {
         if retain {
             if encoded.direct {
                 self.retain(key, context.output, encoded.payload_size)?;
+            } else if let Some(key) = fallback_key {
+                self.retain(key, context.output, encoded.payload_size)?;
             } else {
-                log_detail!(
-                    "JXL fallback probe not retained: its complete pipeline identity is unavailable"
-                );
+                log_detail!("JXL fallback probe recomputes on its streaming route");
                 let cleanup = foundation::io_utils::safe_remove_file(context.output);
                 self.critical(cleanup)?;
             }
@@ -5903,15 +5893,17 @@ impl JxlProbeRunner {
         let stats = self.cache.stats();
         let summary = format!(
             "JXL candidate reuse: requests={} verified_hits={} invalidated={} evicted={} \
-             revalidation_failures={} retained_bytes_at_finish={} direct_launch_attempts={} \
-             fallback_probe_requests={}; fallback requests are not pipeline process counts",
+             revalidation_failures={} retained_bytes_at_finish={} direct_launch_attempts={} direct_encoder_launches={} \
+             prepared_encoder_launches={} fallback_probe_requests={}; fallback requests are not pipeline process counts",
             stats.requests,
             self.reuse_hits,
             stats.invalidated,
             stats.evicted,
             self.revalidation_failures,
             stats.retained_bytes,
-            self.direct_launch_attempts,
+            self.direct.attempts,
+            self.direct.started,
+            self.prepared_encoder_launches,
             self.fallback_probe_requests,
         );
         if let Err(error) = self.cache.clear() {
@@ -6000,6 +5992,22 @@ fn compare_jxl_finalists(
         .then_with(|| left_size.cmp(&right_size))
 }
 
+fn verified_jxl_payload_detail(
+    stage: &'static str,
+    effort: u8,
+    distance: f32,
+    payload_bytes: u64,
+    source_payload_bytes: u64,
+    policy: foundation::exploration_policy::SizePolicy,
+) -> String {
+    let fits = policy.fits(payload_bytes, source_payload_bytes);
+    tracing::debug!(target: "mfb.algorithm", stage, effort, distance = %distance,
+        payload_bytes, source_payload_bytes, ?policy, fits, "JXL candidate payload verified");
+    format!(
+        "e={effort} d={distance} payload_bytes={payload_bytes} source_payload_bytes={source_payload_bytes} fits={fits}"
+    )
+}
+
 fn describe_jxl_finalist_pass(
     finalist: &foundation::jxl_explorer::JxlScreenedCandidate,
     screening: &foundation::jxl_explorer::JxlScreeningResult,
@@ -6014,9 +6022,10 @@ fn describe_jxl_finalist_pass(
     } else {
         "refined"
     };
-    let role = if finalist.distance <= foundation::constants::JXL_EXPLORE_FLOOR + f32::EPSILON {
+    let role = if finalist.distance.to_bits() == foundation::constants::JXL_EXPLORE_FLOOR.to_bits()
+    {
         "rechecking the required floor"
-    } else if (finalist.distance - screening.best_distance).abs() < f32::EPSILON {
+    } else if finalist.distance.to_bits() == screening.best_distance.to_bits() {
         "rechecking the screened leader"
     } else if ratio_pct.is_some_and(|pct| pct <= foundation::constants::JXL_BREAK_EVEN_RATIO_PCT) {
         "verifying a break-even candidate"
@@ -6039,6 +6048,11 @@ fn try_explore_ultimate_jxl_distance(
     icc_path: Option<&Path>,
     color_info: Option<&ColorInfo>,
 ) -> Result<Option<foundation::jxl_explorer::JxlExploreResult>> {
+    let _span = tracing::debug_span!(target: "mfb.algorithm", "jxl_distance_search",
+        search_id = %foundation::conversion::next_temp_output_suffix(),
+        source_payload_bytes = input_size, screening_effort = exploration_effort
+    )
+    .entered();
     let context = JxlProbeContext {
         input,
         actual_input,
@@ -6152,11 +6166,7 @@ fn try_explore_jxl_distance_in_domain(
     };
 
     for line in &report.log {
-        log_detail!(&format!(
-            "{} {}",
-            foundation::infra::static_logs::messages::LABEL_PHASE_1,
-            line
-        ));
+        log_detail!(line);
     }
     let Some(screening) = report.screening else {
         return Ok(None);
@@ -6201,11 +6211,13 @@ fn try_explore_jxl_distance_in_domain(
         match finalist_result {
             Ok(size) => {
                 finalized_sizes.push((finalist.distance, size));
-                log_detail!(&format!(
-                    "{} ↳ e{} Result: {} efficiency",
-                    foundation::infra::static_logs::messages::LABEL_PHASE_2,
+                log_detail!(&verified_jxl_payload_detail(
+                    "finalist",
                     exploration_effort,
-                    format_output_size_ratio_pct(input_size, size),
+                    finalist.distance,
+                    size,
+                    input_size,
+                    active_policy,
                 ));
                 let replace_best = best_final.as_ref().is_none_or(|(best_idx, best_size, _)| {
                     let best_f = match screening.finalists.get(*best_idx) {
@@ -6277,7 +6289,7 @@ fn try_explore_jxl_distance_in_domain(
             &best_path,
         );
         log_detail!(&format!(
-            "All verified finalists exceed input size (best={} of input); skipping JXL",
+            "No verified finalist meets the size policy (candidate={best_size}B, source={input_size}B, {} of input); skipping JXL",
             format_output_size_ratio_pct(input_size, best_size),
         ));
         return Ok(None);
@@ -6366,7 +6378,14 @@ fn try_explore_jxl_distance_in_domain(
 
             match refinement_result {
                 Ok(size) => {
-                    let pct_label = format_output_size_ratio_pct(input_size, size);
+                    let detail = verified_jxl_payload_detail(
+                        "refinement",
+                        exploration_effort,
+                        candidate_distance,
+                        size,
+                        input_size,
+                        active_policy,
+                    );
 
                     if compare_jxl_finalists(
                         input_size,
@@ -6378,10 +6397,8 @@ fn try_explore_jxl_distance_in_domain(
                     ) == std::cmp::Ordering::Less
                     {
                         log_detail!(&format!(
-                            "{} d={} -> {} of input (higher quality within size gate)",
+                            "{} {detail} (higher quality within size gate)",
                             foundation::modern_ui::symbols::pick("✓", "[+]"),
-                            foundation::jxl_explorer::format_distance_for_log(candidate_distance),
-                            pct_label
                         ));
                         accepted_distance = candidate_distance;
                         accepted_size = size;
@@ -6395,10 +6412,8 @@ fn try_explore_jxl_distance_in_domain(
                     } else {
                         lower_bound = candidate_distance;
                         log_detail!(&format!(
-                            "{} d={} -> {} of input (outside size gate; tightening bracket)",
+                            "{} {detail} (outside size gate; tightening bracket)",
                             foundation::modern_ui::symbols::pick("✗", "[x]"),
-                            foundation::jxl_explorer::format_distance_for_log(candidate_distance),
-                            pct_label
                         ));
                         foundation::media_conversion_gate::delivery_remove_file_or_audit(
                             "jxl continued nonwinner cleanup",
@@ -6461,18 +6476,15 @@ fn try_explore_jxl_distance_in_domain(
         &summary
     );
     log.push(summary);
-    log.push(format!(
-        "Accepted e{} candidate d={} -> {} of input",
+    let accepted = format!(
+        "Accepted e{} candidate d={} payload_bytes={accepted_size} source_payload_bytes={input_size}",
         exploration_effort,
         foundation::jxl_explorer::format_distance_for_log(accepted_distance),
-        format_output_size_ratio_pct(input_size, accepted_size),
-    ));
-
+    );
     if foundation::progress_mode::is_verbose_mode() {
-        for line in &log {
-            foundation::log_detail!(line);
-        }
+        foundation::log_detail!(&accepted);
     }
+    log.push(accepted);
     let result = foundation::jxl_explorer::JxlExploreResult {
         encoder_domain: foundation::exploration_policy::EncoderDomain::jxl(exploration_effort),
         outcome: foundation::exploration_policy::ExplorationOutcome::ExploredOptimized,
@@ -9585,6 +9597,33 @@ exit 1
         assert_eq!(fallback_calls.get(), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn jxl_probe_counts_os_starts_independently_of_the_exit_status() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let missing = root.path().join("absent");
+        let context = JxlProbeContext {
+            input: &missing,
+            actual_input: &missing,
+            output: &missing,
+            distance: 0.04,
+            effort: 2,
+            max_threads: 1,
+            flags: ConvertFlags::empty(),
+            icc_path: None,
+            color_info: None,
+            stage_label: "synthetic probe",
+        };
+        let mut counts = DirectJxlProbeCounts::default();
+        assert!(counts.encode(Command::new(&missing), context).is_err());
+        assert_eq!((counts.attempts, counts.started), (1, 0));
+        let mut reject = Command::new("/bin/sh");
+        reject.args(["-c", "printf rejected >&2; exit 17"]);
+        assert_eq!(counts.encode(reject, context).unwrap_err(), "rejected");
+        assert_eq!((counts.attempts, counts.started), (2, 1));
+        Ok(())
+    }
+
     #[test]
     fn jxl_probe_reuse_preserves_real_candidates_and_reduces_encoder_launches() -> anyhow::Result<()>
     {
@@ -9658,7 +9697,8 @@ exit 1
                     foundation::common_utils::calculate_blake3_hash(&output)?,
                 ));
             }
-            assert_eq!(probes.direct_launch_attempts, if enabled { 3 } else { 6 });
+            assert_eq!(probes.direct.started, if enabled { 3 } else { 6 });
+            assert_eq!(probes.direct.attempts, probes.direct.started);
             assert_eq!(probes.reuse_hits, if enabled { 3 } else { 0 });
             assert_eq!(probes.fallback_probe_requests, 0);
             let summary = probes
@@ -9674,6 +9714,223 @@ exit 1
         assert_eq!(
             comparisons[0], comparisons[1],
             "reuse changed a measured payload or complete JXL"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_fallback_reuse_requires_current_prepared_bytes_and_intact_candidate()
+    -> anyhow::Result<()> {
+        const CHILD: &str = "PEMIA_TEST_PREPARED_JXL";
+        if std::env::var_os(CHILD).is_none() {
+            for tool in ["cjxl", "djxl", "jxlinfo", "magick"] {
+                if !test_tool_available(tool) {
+                    eprintln!("JXL fallback regression unavailable: {tool} is missing");
+                    return Ok(());
+                }
+            }
+            let fixture = tempdir()?;
+            let prepared_override = fixture.path().join("override.png");
+            let mut test = Command::new(std::env::current_exe()?);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let wrapper = fixture.path().join("magick");
+                fs::write(
+                    &wrapper,
+                    r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'png:-' ] && [ -f "$PEMIA_TEST_PREPARED_JXL" ]; then
+        exec /bin/cat "$PEMIA_TEST_PREPARED_JXL"
+    fi
+done
+exec "$PEMIA_TEST_REAL_MAGICK" "$@"
+"#,
+                )?;
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+                let real =
+                    foundation::common_utils::resolve_tool_path("magick").expect("tool checked");
+                test.env("MFB_TOOL_MAGICK", wrapper)
+                    .env("PEMIA_TEST_REAL_MAGICK", real);
+                let info_wrapper = fixture.path().join("jxlinfo");
+                fs::write(
+                    &info_wrapper,
+                    r#"#!/bin/sh
+case "$1" in */finalist.jxl) printf '1' >> "$1.health" ;; esac
+exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
+"#,
+                )?;
+                fs::set_permissions(&info_wrapper, fs::Permissions::from_mode(0o700))?;
+                let info =
+                    foundation::common_utils::resolve_tool_path("jxlinfo").expect("tool checked");
+                test.env("MFB_TOOL_JXLINFO", info_wrapper)
+                    .env("PEMIA_TEST_REAL_JXLINFO", info);
+            }
+            let child = test
+                .args(["--exact", "lossless_converter::tests::jxl_fallback_reuse_requires_current_prepared_bytes_and_intact_candidate", "--nocapture"])
+                .env(CHILD, &prepared_override)
+                .env("MFB_HOME_ROOT", fixture.path())
+                .env("MFB_LOG_DIR", fixture.path().join("logs"))
+                .env("PEMIA_FILE_LOG_LEVEL", "debug")
+                .env_remove("RUST_LOG")
+                .env("SOURCE_DATE_EPOCH", "1600000000")
+                .output()?;
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let mut starts = std::collections::BTreeMap::new();
+            let mut exits = std::collections::BTreeMap::new();
+            for file in fs::read_dir(fixture.path().join("logs"))? {
+                let path = file?.path();
+                if path.extension().is_none_or(|ext| ext != "jsonl") {
+                    continue;
+                }
+                for line in fs::read_to_string(path)?.lines() {
+                    let event: serde_json::Value = serde_json::from_str(line)?;
+                    let fields = &event["fields"];
+                    if fields["stage"] != "streaming pipeline" {
+                        continue;
+                    }
+                    let records = match fields["message"].as_str() {
+                        Some("JXL fallback child started") => &mut starts,
+                        Some("JXL fallback child wait returned") => {
+                            assert_eq!(fields["exit_code"], 0);
+                            assert!(fields["wait_us"].is_u64());
+                            &mut exits
+                        }
+                        _ => continue,
+                    };
+                    let tool = fields["tool"].as_str().expect("tool");
+                    let pid = fields["pid"].as_u64().expect("child PID");
+                    assert!(records.insert(tool.to_owned(), pid).is_none());
+                }
+            }
+            assert!(starts.contains_key("magick") && starts.contains_key("cjxl"));
+            assert_eq!(starts, exits);
+            return Ok(());
+        }
+        foundation::logging::init("img", &foundation::logging::LogConfig::default())?;
+        let root = tempdir()?;
+        let input = root.path().join("source.png");
+        image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 7) as u8, 127])
+        })
+        .save(&input)?;
+        // Keep direct failure deterministic across codec versions.
+        let direct = root.path().join("unsupported");
+        fs::write(&direct, b"unsupported synthetic encoder input")?;
+        let first = root.path().join("screen.jxl");
+        let second = root.path().join("finalist.jxl");
+        let context = JxlProbeContext {
+            input: &input,
+            actual_input: &direct,
+            output: &first,
+            distance: 0.0,
+            effort: 1,
+            max_threads: 1,
+            flags: ConvertFlags::ALLOW_EXPERT_OPTIONS,
+            icc_path: None,
+            color_info: None,
+            stage_label: "fallback evidence",
+        };
+        let override_path = PathBuf::from(std::env::var_os(CHILD).expect("isolated test fixture"));
+        let mut cases = vec!["unchanged", "corrupt"];
+        if cfg!(unix) {
+            cases.push("prepared-changed");
+        }
+        for case in cases {
+            let reuse = case == "unchanged";
+            let mut probes = JxlProbeRunner::new(context)?;
+            let first_size = probes.run(context, true).map_err(anyhow::Error::msg)?;
+            let baseline = fs::read(&first)?;
+            if case == "corrupt" {
+                fs::write(&first, b"corrupted retained JXL")?;
+            }
+            if case == "prepared-changed" {
+                // The same admitted source and command now feed cjxl another valid PNG serialization.
+                fs::copy(&input, &override_path)?;
+            }
+            let second_size = probes
+                .run(
+                    JxlProbeContext {
+                        output: &second,
+                        ..context
+                    },
+                    false,
+                )
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(probes.direct.started, 2);
+            assert_eq!(probes.direct.attempts, probes.direct.started);
+            assert_eq!(probes.fallback_probe_requests, 2);
+            assert_eq!(probes.prepared_encoder_launches, if reuse { 1 } else { 2 });
+            assert_eq!(probes.reuse_hits, u32::from(reuse));
+            #[cfg(unix)]
+            if reuse {
+                assert_eq!(fs::read(second.with_extension("jxl.health"))?, b"1");
+            }
+            if case != "prepared-changed" {
+                assert_eq!(first_size, second_size);
+                assert_eq!(baseline, fs::read(&second)?);
+            }
+            let decoded = root.path().join("decoded.png");
+            assert!(
+                Command::new("djxl")
+                    .arg(&second)
+                    .arg(&decoded)
+                    .status()?
+                    .success()
+            );
+            assert_eq!(
+                image::open(decoded)?.to_rgb8(),
+                image::open(&input)?.to_rgb8()
+            );
+            fs::remove_file(&second)?;
+            probes
+                .finish(&context.command())
+                .map_err(anyhow::Error::msg)?;
+        }
+        if override_path.exists() {
+            fs::remove_file(&override_path)?;
+        }
+        let mut random = 0x8911a238_u32;
+        image::RgbImage::from_fn(640, 640, |_, _| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let [r, g, b, _] = random.to_le_bytes();
+            image::Rgb([r, g, b])
+        })
+        .save(&input)?;
+        let mut probes = JxlProbeRunner::new(context)?;
+        probes.run(context, false).map_err(anyhow::Error::msg)?;
+        assert!(probes.large_fallback_stream);
+        probes
+            .run(
+                JxlProbeContext {
+                    output: &second,
+                    ..context
+                },
+                false,
+            )
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(probes.fallback_probe_requests, 2);
+        assert_eq!(probes.prepared_encoder_launches, 1);
+        assert_eq!(fs::read(&first)?, fs::read(&second)?);
+        let decoded = root.path().join("large.png");
+        assert!(
+            Command::new("djxl")
+                .arg(&first)
+                .arg(&decoded)
+                .status()?
+                .success()
+        );
+        assert_eq!(
+            image::open(decoded)?.to_rgb8(),
+            image::open(input)?.to_rgb8()
         );
         Ok(())
     }
@@ -9711,7 +9968,7 @@ exit 1
             &mut probes,
         )?;
         assert!(result.is_none());
-        assert_eq!(probes.direct_launch_attempts, 0);
+        assert_eq!(probes.direct.attempts, 0);
         let error = probes
             .finish(&context.command())
             .expect_err("lost identity must remain fatal");
@@ -9755,7 +10012,7 @@ exit 1
                 )
                 .expect_err("cancelled search must not consume a retained candidate");
             assert!(error.contains("cancelled"), "{error}");
-            assert_eq!(probes.direct_launch_attempts, 1);
+            assert_eq!(probes.direct.started, 1);
             assert_eq!(probes.reuse_hits, 0);
             assert!(probes.finish(&context.command()).is_err());
             assert!(!first.exists());

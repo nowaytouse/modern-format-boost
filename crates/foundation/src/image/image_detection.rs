@@ -361,35 +361,38 @@ pub struct DetectionResult {
 /// # Errors
 /// Returns an error if the file cannot be read or the format is unknown.
 pub fn detect_format_from_bytes(path: &Path) -> Result<DetectedFormat> {
-    use crate::image::format_detect::FormatKind;
+    Ok(crate::image::format_detect::detect_true_format(path)?.into())
+}
 
-    Ok(
-        match crate::image::format_detect::detect_true_format(path)? {
-            FormatKind::Jpeg => DetectedFormat::JPEG,
-            FormatKind::Png => DetectedFormat::PNG,
-            FormatKind::Heic => DetectedFormat::HEIC,
-            FormatKind::Heif => DetectedFormat::HEIF,
-            FormatKind::Avif => DetectedFormat::AVIF,
-            FormatKind::WebP => DetectedFormat::WebP,
-            FormatKind::Gif => DetectedFormat::GIF,
-            FormatKind::Bmp => DetectedFormat::BMP,
-            FormatKind::Jxl => DetectedFormat::JXL,
-            FormatKind::Tiff => DetectedFormat::TIFF,
-            FormatKind::Qoi => DetectedFormat::QOI,
-            FormatKind::Jp2 => DetectedFormat::JP2,
-            FormatKind::Ico => DetectedFormat::ICO,
-            FormatKind::Exr => DetectedFormat::EXR,
-            FormatKind::Flif => DetectedFormat::FLIF,
-            FormatKind::Psd => DetectedFormat::PSD,
-            FormatKind::Pnm => DetectedFormat::PNM,
-            FormatKind::Dds => DetectedFormat::DDS,
-            FormatKind::Mp4 => DetectedFormat::MP4,
-            FormatKind::Mov => DetectedFormat::MOV,
-            FormatKind::Mkv => DetectedFormat::MKV,
-            FormatKind::Webm => DetectedFormat::WEBM,
-            FormatKind::Unknown => DetectedFormat::Unknown("Unknown format".to_string()),
-        },
-    )
+impl From<crate::image::format_detect::FormatKind> for DetectedFormat {
+    fn from(kind: crate::image::format_detect::FormatKind) -> Self {
+        use crate::image::format_detect::FormatKind;
+        match kind {
+            FormatKind::Jpeg => Self::JPEG,
+            FormatKind::Png => Self::PNG,
+            FormatKind::Heic => Self::HEIC,
+            FormatKind::Heif => Self::HEIF,
+            FormatKind::Avif => Self::AVIF,
+            FormatKind::WebP => Self::WebP,
+            FormatKind::Gif => Self::GIF,
+            FormatKind::Bmp => Self::BMP,
+            FormatKind::Jxl => Self::JXL,
+            FormatKind::Tiff => Self::TIFF,
+            FormatKind::Qoi => Self::QOI,
+            FormatKind::Jp2 => Self::JP2,
+            FormatKind::Ico => Self::ICO,
+            FormatKind::Exr => Self::EXR,
+            FormatKind::Flif => Self::FLIF,
+            FormatKind::Psd => Self::PSD,
+            FormatKind::Pnm => Self::PNM,
+            FormatKind::Dds => Self::DDS,
+            FormatKind::Mp4 => Self::MP4,
+            FormatKind::Mov => Self::MOV,
+            FormatKind::Mkv => Self::MKV,
+            FormatKind::Webm => Self::WEBM,
+            FormatKind::Unknown => Self::Unknown("Unknown format".to_string()),
+        }
+    }
 }
 
 /// Extract FPS from AVIF using ffprobe fallback.

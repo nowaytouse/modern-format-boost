@@ -222,6 +222,7 @@ struct PlannedInvocation {
     run_id: String,
     invocation_id: String,
     arguments_sha256: String,
+    planned_xmp: String,
     queue_index: usize,
     queue_total: usize,
 }
@@ -281,14 +282,18 @@ pub fn persist_standard_file_plans(
         .context("commit standard media file plans before worker admission")
 }
 
-/// Record only the suffix still owned by the scheduler after it stops dispatching.
-/// An item already handed to a worker cannot be certified here, even if no PID was recorded.
+/// Bind the untaken suffix plus a plan returned before its worker invocation was requested.
+/// A missing PID for an already requested invocation cannot certify that it never started.
 pub fn record_undispatched_file_plans(
     remaining: impl Iterator<Item = LaunchCommand>,
     session: &dyn WorkerSession,
+    admission_stop: Option<&WorkerAdmissionStopped>,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
-    let mut pending = remaining.filter_map(|command| command.planned_invocation);
+    let unrequested = admission_stop.and_then(|stop| stop.unrequested_plan.clone());
+    let mut pending = unrequested
+        .into_iter()
+        .chain(remaining.filter_map(|command| command.planned_invocation));
     let Some(first) = pending.next() else {
         return Ok(());
     };
@@ -304,7 +309,11 @@ pub fn record_undispatched_file_plans(
                 && next < total,
             "undispatched media suffix is not the planned queue"
         );
-        for field in [&plan.invocation_id, &plan.arguments_sha256] {
+        for field in [
+            &plan.invocation_id,
+            &plan.arguments_sha256,
+            &plan.planned_xmp,
+        ] {
             digest.update(field.as_bytes());
             digest.update([0]);
         }
@@ -312,7 +321,7 @@ pub fn record_undispatched_file_plans(
     }
     anyhow::ensure!(next == total, "undispatched media suffix is incomplete");
     session.append_history_event("MFB_HISTORY_FILE_QUEUE_STOP", serde_json::json!({
-        "schema_version": 2, "scope": "undispatched_standard_media_tail", "run_id": session.run_id(),
+        "schema_version": 3, "scope": "undispatched_standard_media_tail", "run_id": session.run_id(),
         "first_index": first_index, "queue_total": total, "tail_sha256": sha256_hex(digest),
     }))
 }
@@ -488,17 +497,48 @@ impl<'a> WorkerOutputStorage<'a> {
 }
 
 #[derive(Debug)]
-pub struct WorkerAdmissionStopped(io::Error);
+struct SourceLeafSymlink;
+
+impl std::fmt::Display for SourceLeafSymlink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("standard media input is a symbolic link; source retained")
+    }
+}
+
+/// A planned file failed admission before spawn and the launcher committed that decision.
+#[derive(Debug)]
+pub struct FileAdmissionRejected;
+
+impl std::fmt::Display for FileAdmissionRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("planned file rejected before worker launch")
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerAdmissionStopped {
+    cause: io::Error,
+    unrequested_plan: Option<PlannedInvocation>,
+}
+
+impl WorkerAdmissionStopped {
+    fn after_request(cause: io::Error) -> Self {
+        Self {
+            cause,
+            unrequested_plan: None,
+        }
+    }
+}
 
 impl std::fmt::Display for WorkerAdmissionStopped {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "worker admission stopped: {}", self.0)
+        write!(formatter, "worker admission stopped: {}", self.cause)
     }
 }
 
 impl std::error::Error for WorkerAdmissionStopped {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.cause)
     }
 }
 
@@ -640,6 +680,18 @@ impl LaunchCommand {
             "standard media worker argument differs from its scanned source"
         );
         let proof: PlannedSource = serde_json::from_str(&encoded[1])?;
+        let mut xmp_arguments = self
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--planned-xmp");
+        let planned_xmp = &xmp_arguments
+            .next()
+            .context("standard media plan has no XMP observation")?[1];
+        anyhow::ensure!(
+            xmp_arguments.next().is_none(),
+            "duplicate planned XMP observation"
+        );
+        foundation::batch::planned_source::validate_xmp_plan_argument(planned_xmp, source.path())?;
         let invocation_id = next_invocation_id(session.stamp())?;
         let arguments_sha256 = self.arguments_sha256();
         let relative = !source.path().is_absolute()
@@ -656,9 +708,10 @@ impl LaunchCommand {
             _ => bail!("standard media plan requires an image or video worker"),
         };
         let receipt = serde_json::json!({
-            "schema_version": 2, "run_id": run_id, "invocation_id": invocation_id,
+            "schema_version": 3, "run_id": run_id, "invocation_id": invocation_id,
             "pipeline": pipeline, "action": action,
-            "input_argument": input, "source": proof, "target": target,
+            "input_argument": input, "source": proof, "target": target, "planned_xmp": planned_xmp,
+            "img_fidelity": if pipeline == "img" { crate::infra::preflight_plan::ImgFidelityPlan::from_scan(source) } else { None },
             "queue_index": queue_index, "queue_total": queue_total,
             "working_directory": relative.then(std::env::current_dir).transpose()?,
             "arguments_sha256": arguments_sha256,
@@ -667,6 +720,7 @@ impl LaunchCommand {
             run_id: run_id.to_owned(),
             invocation_id,
             arguments_sha256,
+            planned_xmp: planned_xmp.clone(),
             queue_index,
             queue_total,
         });
@@ -806,10 +860,17 @@ impl LaunchCommand {
             let [source] = self.sources.as_slice() else {
                 anyhow::bail!("planned XMP launch requires exactly one discovered media source");
             };
-            let result = foundation::batch::planned_source::verify_xmp_claim_before_launch(
-                &pair[1],
-                source.path(),
-            );
+            let result = (|| {
+                if foundation::conversion::input_file_is_symlink(source.path())? {
+                    return Err(
+                        anyhow::anyhow!("{}", source.path().display()).context(SourceLeafSymlink)
+                    );
+                }
+                foundation::batch::planned_source::verify_xmp_claim_before_launch(
+                    &pair[1],
+                    source.path(),
+                )
+            })();
             if let Err(error) = result {
                 return Err(match invocation_error {
                     Some(invocation_error) => anyhow::anyhow!(
@@ -915,7 +976,10 @@ impl LaunchCommand {
                 launch_env.push((foundation::tool_snapshot::MANIFEST_ENV.into(), bound));
             }
         }
-        foundation::batch_control::checkpoint().map_err(WorkerAdmissionStopped)?;
+        foundation::batch_control::checkpoint().map_err(|cause| WorkerAdmissionStopped {
+            cause,
+            unrequested_plan: self.planned_invocation.clone(),
+        })?;
         if self.program.components().count() > 1 && !self.program.is_file() {
             bail!(
                 "Rust CLI binary missing: {}. Build it with `cargo build -p {}` first.",
@@ -991,8 +1055,32 @@ impl LaunchCommand {
                     .and_then(|value| value.run_id.as_deref()),
             ));
             env_overrides.push(("MFB_INVOCATION_ID", invocation_id));
-            self.verify_sources_unchanged(invocation_error.as_ref())?;
-            foundation::batch_control::checkpoint().map_err(WorkerAdmissionStopped)?;
+            if let Err(error) = self.verify_sources_unchanged(invocation_error.as_ref()) {
+                let reason = if error.is::<SourceLeafSymlink>() {
+                    Some("source_leaf_symlink")
+                } else if error
+                    .downcast_ref::<foundation::UnifiedError>()
+                    .is_some_and(foundation::UnifiedError::is_recoverable)
+                {
+                    Some("source_admission_changed")
+                } else {
+                    None
+                };
+                if invocation_error.is_none()
+                    && let Some(plan) = &self.planned_invocation
+                    && let Some(reason) = reason
+                {
+                    session.append_history_event("MFB_HISTORY_FILE_ADMISSION", serde_json::json!({
+                        "schema_version": 1, "run_id": plan.run_id, "invocation_id": plan.invocation_id,
+                        "pipeline": expected_pipeline, "state": "rejected_before_spawn",
+                        "reason_code": reason,
+                    })).with_context(|| format!("record refused file admission after {error:#}"))?;
+                    return Err(error.context(FileAdmissionRejected));
+                }
+                return Err(error);
+            }
+            foundation::batch_control::checkpoint()
+                .map_err(WorkerAdmissionStopped::after_request)?;
             set_child_active(true);
             let mut session_log_error = None;
             let mut observed_records = Some(0_u64);
@@ -1232,7 +1320,8 @@ impl LaunchCommand {
             stats
         } else {
             self.verify_sources_unchanged(invocation_error.as_ref())?;
-            foundation::batch_control::checkpoint().map_err(WorkerAdmissionStopped)?;
+            foundation::batch_control::checkpoint()
+                .map_err(WorkerAdmissionStopped::after_request)?;
             foundation::infra::production_lock::inherit_active_lease(&mut cmd)
                 .context("attach active production task lease to worker")?;
             let mut child = cmd

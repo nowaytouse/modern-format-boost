@@ -1427,7 +1427,8 @@ pub fn determine_output_path_with_base(
                 input,
                 Some(base_dir),
                 Some(dir),
-            );
+            )
+            .map_err(|error| error.to_string())?;
             fs::create_dir_all(&out_subdir).map_err(|e| {
                 format!(
                     "Failed to create output directory {}: {}",
@@ -2052,8 +2053,7 @@ fn commit_validated_candidate(
                 "In-place candidate filesystem metadata preservation was partial",
             ));
         }
-        crate::metadata::verify_exact_metadata_copy(temp, &staged)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        crate::metadata::verify_exact_metadata_copy(temp, &staged)?;
     } else {
         crate::io_utils::robust_move(temp, &staged)?;
     }
@@ -2278,15 +2278,11 @@ fn prepare_output_metadata(
 
             // CONTRACT: per-file delivery metadata verification — catch source/output
             // pair misalignment (wrong temp metadata, ordering bugs) before release.
-            crate::metadata::verify_exact_metadata_copy(src, output).map_err(|e| {
+            crate::metadata::verify_exact_metadata_copy(src, output).inspect_err(|_| {
                 crate::media_conversion_gate::delivery_remove_file_or_audit(
                     "exact metadata mismatch output cleanup",
                     output,
                 );
-                std::io::Error::other(format!(
-                    "Delivery metadata verification failed for {}: {e}",
-                    output.display()
-                ))
             })?;
             // A reconstructible JXL keeps the source JPEG (including private
             // MakerNote/MPF payloads) inside JBRD. ExifTool does not necessarily
@@ -2300,15 +2296,11 @@ fn prepare_output_metadata(
                     output,
                     metadata_output_policy_for_delivery(src, output)?,
                 )
-                .map_err(|e| {
+                .inspect_err(|_| {
                     crate::media_conversion_gate::delivery_remove_file_or_audit(
                         "embedded metadata mismatch output cleanup",
                         output,
                     );
-                    std::io::Error::other(format!(
-                        "Delivery embedded metadata verification failed for {}: {e}",
-                        output.display()
-                    ))
                 })?;
             }
         }
@@ -2588,18 +2580,20 @@ fn audit_orientation_pixel_verification_for_delivery(
             ));
         }
         Ok(crate::image::orientation::PixelDiffResult::Mismatch { max_delta, channel }) => {
-            let contract = if format == crate::image::format_detect::FormatKind::Jxl {
-                " Strict JXL delivery requires exact decoded samples; changed samples need a separately validated lossy acceptance contract."
-            } else {
-                ""
-            };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Delivery orientation pixel verification mismatch for {}: max delta {max_delta}, channel {channel}; source retained.{contract}",
-                    output.display()
-                ),
-            ));
+            let message = format!(
+                "Delivery orientation pixel verification mismatch for {}: max delta {max_delta}, channel {channel}; source retained.",
+                output.display()
+            );
+            let kind = std::io::ErrorKind::InvalidData;
+            if format == crate::image::format_detect::FormatKind::Jxl {
+                return Err(std::io::Error::new(
+                    kind,
+                    crate::UnifiedError::conversion_error(format!(
+                        "{message} Strict JXL delivery requires exact decoded samples; changed samples need a separately validated lossy acceptance contract."
+                    )),
+                ));
+            }
+            return Err(std::io::Error::new(kind, message));
         }
         Err(err) => {
             return Err(std::io::Error::other(format!(
@@ -3604,6 +3598,11 @@ pub fn check_size_tolerance(
         .transpose()
 }
 
+/// Observe the selected file itself, preserving supported directory aliases.
+pub fn input_file_is_symlink(input: &Path) -> std::io::Result<bool> {
+    Ok(fs::symlink_metadata(input)?.file_type().is_symlink())
+}
+
 /// Validate input file for conversion.
 /// Checks:
 /// - File exists and is a regular file (not directory or special file)
@@ -3634,7 +3633,7 @@ pub fn validate_input_file(input: &Path) -> Result<(), String> {
     }
 
     // Check if it's a symbolic link (security risk)
-    if input.is_symlink() {
+    if input_file_is_symlink(input).map_err(|error| error.to_string())? {
         return Err(
             crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_SYMLINK
                 .replace("{}", &input.display().to_string()),
@@ -4738,6 +4737,13 @@ mod tests {
             if let Some(expected_error) = expected_error {
                 let error = result.expect_err("wrong pixels must not be reported as delivered");
                 assert!(error.to_string().contains(expected_error), "{error}");
+                if matches!(label, "wrong" | "in-place" | "lossy-distance") {
+                    let rejection = crate::UnifiedError::from(error);
+                    assert!(rejection.is_recoverable(), "{rejection}");
+                    let reported = anyhow::Error::new(rejection);
+                    assert!(!crate::BatchErrorMode::LogAndContinue.should_abort_error(&reported));
+                    assert!(crate::BatchErrorMode::FailFast.should_abort_error(&reported));
+                }
                 assert_eq!(
                     output.exists(),
                     in_place,

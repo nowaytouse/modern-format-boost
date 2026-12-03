@@ -351,10 +351,13 @@ fn run_fast_vid(cli: &Cli, args: &FastVidArgs) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     foundation::entry_guard::assert_product_cli_entry("vid").context("vid entry guard")?;
     let cli = Cli::parse();
-    cli.planned_source.verify_for_input(match &cli.command {
-        Commands::Run { input, .. } => Some(input.as_path()),
-        _ => None,
-    })?;
+    cli.planned_source.admit_worker_input(
+        "vid",
+        match &cli.command {
+            Commands::Run { input, .. } => Some(input.as_path()),
+            _ => None,
+        },
+    )?;
     if let Commands::Config { command } = &cli.command {
         return inspect_config(&cli, command);
     }
@@ -640,9 +643,15 @@ fn main() -> anyhow::Result<()> {
                         &input,
                     ),
                     resume,
-                    protect_destructive_dirs: delete_original || in_place,
+                    source_may_be_removed: delete_original || in_place,
                     prune_empty_source_dirs: delete_original,
                     error_mode: foundation::BatchErrorMode::current(),
+                    force: config.force(),
+                    delivery_settings_id: delivery_settings_id(
+                        &config,
+                        recursive,
+                        foundation::runtime_config::active(),
+                    )?,
                 },
                 |file| {
                     auto_convert_with_cache(file, &config, cache.as_ref())
@@ -860,6 +869,41 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn delivery_settings_id(
+    config: &ConversionConfig,
+    recursive: bool,
+    runtime: Option<&foundation::runtime_config::RuntimeConfig>,
+) -> anyhow::Result<String> {
+    let settings = serde_json::to_vec(&(
+        "standard-vid-delivery-v1",
+        config
+            .output_dir
+            .as_deref()
+            .map(|p| p.as_os_str().as_encoded_bytes()),
+        config
+            .base_dir
+            .as_deref()
+            .map(|p| p.as_os_str().as_encoded_bytes()),
+        recursive,
+        config.flags.difference(ConfigFlags::FORCE).bits(),
+        config.min_ssim,
+        config.codec,
+        runtime.map(|config| {
+            (
+                &config.vid,
+                &config.tools.policy,
+                config
+                    .tools
+                    .paths
+                    .iter()
+                    .map(|(name, path)| (name, path.as_os_str().as_encoded_bytes()))
+                    .collect::<Vec<_>>(),
+            )
+        }),
+    ))?;
+    Ok(foundation::common_utils::blake3_hex(&settings))
+}
+
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn build_conversion_config(
     output_dir: Option<PathBuf>,
@@ -969,6 +1013,31 @@ mod cli_tests {
     use clap::Parser;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn video_delivery_settings_bind_codec_and_output_layout() -> anyhow::Result<()> {
+        let mut config = super::ConversionConfig::default();
+        let runtime = foundation::runtime_config::RuntimeConfig::default();
+        let original = super::delivery_settings_id(&config, false, Some(&runtime))?;
+        config.flags.insert(super::ConfigFlags::FORCE);
+        config.child_threads = 8;
+        assert_eq!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config.codec = super::SelectedCodec::Av1;
+        assert_ne!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config.codec = super::SelectedCodec::Hevc;
+        config.base_dir = Some(PathBuf::from("different-layout"));
+        assert_ne!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        Ok(())
+    }
 
     #[test]
     fn fast_vid_forwards_original_gif_custody_and_preview_to_its_sibling() -> anyhow::Result<()> {

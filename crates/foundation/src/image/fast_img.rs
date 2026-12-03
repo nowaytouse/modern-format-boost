@@ -10247,8 +10247,8 @@ mod photos_import_bench;
 #[path = "fast_img_finish.rs"]
 mod finish_checkpoint;
 pub use finish_checkpoint::{
-    VerifiedFailedRetryFinish, VerifiedOutputPhotosCustody, verify_failed_retry_finish,
-    verify_output_photos_custody,
+    VerifiedFailedRetryFinish, VerifiedOutputPhotosCustody, inspect_saved_photos_originals,
+    verify_failed_retry_finish, verify_output_photos_custody,
 };
 
 #[path = "photos_submission.rs"]

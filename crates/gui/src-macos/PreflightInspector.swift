@@ -1,5 +1,24 @@
 import AppKit
 
+/// Scan-time JXL constraints for an IMG input. No encoder or verification result is implied.
+struct ImgFidelityPlanEvidence: Decodable {
+    let source_format: String
+    let source_semantics: String
+
+    var valid: Bool {
+        switch source_format {
+        case "jpeg": return source_semantics == "jpeg_reconstruction"
+        case "png": return source_semantics == "confirmed_lossless"
+        case "heic", "heif", "avif", "webp", "gif", "bmp", "jxl", "tiff", "qoi", "jp2", "ico", "exr",
+             "flif", "psd", "pnm", "dds", "mp4", "mov", "mkv", "webm":
+            return source_semantics == "unknown"
+        default: return false
+        }
+    }
+
+    var description: String { localized("img.fidelity.plan." + source_semantics, source_format.uppercased()) }
+}
+
 private enum PreflightXmpXml: String, Decodable {
     case checked, rejected, unavailable
 }
@@ -11,6 +30,8 @@ private struct PreflightEntry: Decodable {
     let bytes: UInt64
     let content_blake3: String
     let xmp_xml: PreflightXmpXml?
+    let img_fidelity: ImgFidelityPlanEvidence?
+    let source_leaf_symlink: Bool?
     let action: String
     let reason: String
 }
@@ -36,6 +57,7 @@ private struct PreflightPlan: Decodable {
     let filtered_media: Int
     let sidecars: Int
     let other_files: Int
+    let excluded_non_regular_count: Int?
     let selected_media_bytes: UInt64
     let entries: [PreflightEntry]
     let relationships: [PreflightRelationship]
@@ -80,6 +102,15 @@ private struct PreflightWorker: Decodable {
 private struct PreflightHostMemory: Decodable {
     let available_bytes: UInt64
     let total_bytes: UInt64
+}
+
+func xmpFilenameKey(_ path: String, removingExtension: Bool) -> Data {
+    let bytes = Data(path.utf8)
+    let filename = bytes.lastIndex(of: 47).map { bytes.index(after: $0) } ?? bytes.startIndex
+    let suffix = removingExtension ? bytes[filename...].lastIndex(of: 46).flatMap { $0 > filename ? $0 : nil } : nil
+    var key = Data(bytes[..<filename])
+    key.append(contentsOf: String(decoding: bytes[filename..<(suffix ?? bytes.endIndex)], as: UTF8.self).lowercased().utf8)
+    return key
 }
 
 private struct PreflightSnapshot: Decodable {
@@ -131,7 +162,7 @@ private struct PreflightSnapshot: Decodable {
             try require(false, "report shape")
             throw NSError(domain: "MFBPreflight", code: 1)
         }
-        try require((3...8).contains(schema), "unsupported preflight schema")
+        try require((3...14).contains(schema), "unsupported preflight schema")
         var reportKeys = ["schema_version", "scope", "read_only", "execution_started", "plans", "workers"]
         if schema >= 6 {
             reportKeys.append("scratch_storage")
@@ -152,6 +183,7 @@ private struct PreflightSnapshot: Decodable {
             var planKeys = ["input", "output_requested", "in_place_requested", "files_discovered",
                 "selected_images", "selected_videos", "filtered_media", "sidecars", "other_files",
                 "selected_media_bytes", "entries", "relationships", "storage"]
+            if plan.keys.contains("excluded_non_regular_count") { planKeys.append("excluded_non_regular_count") }
             if schema >= 6 { planKeys.append("storage_scope") }
             if schema >= 8 {
                 planKeys.append("disk_admission")
@@ -177,6 +209,18 @@ private struct PreflightSnapshot: Decodable {
             for entry in entries {
                 var expected = ["relative_path", "route", "selected", "bytes", "content_blake3", "action", "reason"]
                 if schema >= 4 { expected.append("xmp_xml") }
+                if schema >= 11 && entry.keys.contains("source_leaf_symlink") {
+                    try require(entry["source_leaf_symlink"] as? Bool == true, "invalid symbolic-link observation")
+                    expected.append("source_leaf_symlink")
+                }
+                if schema >= 12, entry.keys.contains("img_fidelity") {
+                    guard let evidence = entry["img_fidelity"] as? [String: Any] else {
+                        throw NSError(domain: "MFBPreflight", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Invalid IMG fidelity evidence"])
+                    }
+                    try keys(evidence, ["source_format", "source_semantics"])
+                    expected.append("img_fidelity")
+                }
                 try keys(entry, expected)
             }
             for relationship in relationships {
@@ -188,10 +232,17 @@ private struct PreflightSnapshot: Decodable {
             try keys(worker, ["name", "path", "status", "bytes", "executable_check"])
         }
         let snapshot = try JSONDecoder().decode(Self.self, from: data)
-        try require(snapshot.schema_version == schema && snapshot.scope == "launcher_routing_snapshot"
+        let overview = schema == 10
+        try require(snapshot.schema_version == schema
+            && snapshot.scope == (overview ? "launcher_routing_overview" : "launcher_routing_snapshot")
             && snapshot.read_only && !snapshot.execution_started, "read-only schema")
         try require(snapshot.plans.count == 1, "one selected input is required")
         let plan = snapshot.plans[0]
+        if let count = plan.excluded_non_regular_count {
+            try require(count > 0 && (schema == 10 || schema >= 14), "invalid excluded special entry count")
+        } else if schema >= 14 {
+            try require(false, "missing excluded special entry count")
+        }
         try require(pathKey(plan.input) == pathKey(expectedInput) && plan.input.hasPrefix("/")
             && !plan.input.contains("\0"), "input identity")
         if let output = plan.output_requested {
@@ -235,8 +286,21 @@ private struct PreflightSnapshot: Decodable {
         } else if plan.storage.status == "observed" {
             try require(plan.in_place_requested || plan.output_requested != nil, "storage destination is unbound")
         }
-        try require(plan.entries.count <= 2_000 && plan.files_discovered == plan.entries.count,
-            "inventory exceeds 2,000 entries or is incomplete")
+        if overview {
+            try require(plan.entries.isEmpty && plan.relationships.isEmpty && plan.files_discovered > 0,
+                "overview must omit all file details")
+            var total = 0
+            for count in [plan.selected_images, plan.selected_videos, plan.filtered_media, plan.sidecars, plan.other_files] {
+                let (next, overflow) = total.addingReportingOverflow(count)
+                try require(count >= 0 && !overflow, "invalid routing count")
+                total = next
+            }
+            try require(total == plan.files_discovered && (plan.selected_images > 0 || plan.selected_videos > 0
+                || plan.selected_media_bytes == 0), "overview totals do not reconcile")
+        } else {
+            try require(plan.entries.count <= 2_000 && plan.files_discovered == plan.entries.count,
+                "inventory exceeds 2,000 entries or is incomplete")
+        }
         var byPath: [Data: PreflightEntry] = [:]
         var byStem: [Data: [PreflightEntry]] = [:]
         var liveByStem: [Data: [PreflightEntry]] = [:]
@@ -252,6 +316,10 @@ private struct PreflightSnapshot: Decodable {
             if schema >= 4 {
                 try require((entry.xmp_xml != nil) == (entry.route == "sidecar"), "XMP content observation")
             }
+            if entry.source_leaf_symlink != nil {
+                try require(entry.source_leaf_symlink == true && entry.selected && ["image", "video"].contains(entry.route),
+                    "invalid media link observation")
+            }
             let action: String
             let reason: String
             switch entry.route {
@@ -263,8 +331,13 @@ private struct PreflightSnapshot: Decodable {
                     let addition = selectedBytes.addingReportingOverflow(entry.bytes)
                     try require(!addition.overflow, "selected byte total overflow")
                     selectedBytes = addition.partialValue
-                    action = entry.route == "image" ? "submit_img" : "submit_vid"
-                    reason = entry.route == "image" ? "content_routed_to_image_worker" : "content_routed_to_video_worker"
+                    if entry.source_leaf_symlink == true {
+                        action = "retain"
+                        reason = "source_leaf_symlink"
+                    } else {
+                        action = entry.route == "image" ? "submit_img" : "submit_vid"
+                        reason = entry.route == "image" ? "content_routed_to_image_worker" : "content_routed_to_video_worker"
+                    }
                 } else {
                     filtered += 1
                     action = "retain"
@@ -286,10 +359,27 @@ private struct PreflightSnapshot: Decodable {
                 continue
             }
             try require(entry.action == action && entry.reason == reason, "routing action")
+            if let evidence = entry.img_fidelity {
+                try require(action == "submit_img" && evidence.valid, "IMG format-level fidelity constraint")
+            }
         }
-        try require(images == plan.selected_images && videos == plan.selected_videos
+        try require(overview || (images == plan.selected_images && videos == plan.selected_videos
             && filtered == plan.filtered_media && sidecars == plan.sidecars && other == plan.other_files
-            && selectedBytes == plan.selected_media_bytes, "counts or bytes do not reconcile")
+            && selectedBytes == plan.selected_media_bytes), "counts or bytes do not reconcile")
+        var adjacentMedia: [Data: [PreflightEntry]] = [:]
+        var sidecarKeys: [Data: Int] = [:]
+        if schema >= 9 {
+            for entry in plan.entries where entry.route == "image" || entry.route == "video" {
+                let name = xmpFilenameKey(entry.relative_path, removingExtension: false)
+                let stem = xmpFilenameKey(entry.relative_path, removingExtension: true)
+                adjacentMedia[name, default: []].append(entry)
+                if stem != name { adjacentMedia[stem, default: []].append(entry) }
+            }
+            for entry in plan.entries where entry.route == "sidecar" {
+                try require(entry.relative_path.lowercased().hasSuffix(".xmp"), "invalid XMP sidecar name")
+                sidecarKeys[xmpFilenameKey(entry.relative_path, removingExtension: true), default: 0] += 1
+            }
+        }
         var observedSources = Set<Data>()
         for relationship in plan.relationships {
             let key = pathKey(relationship.source_relative_path)
@@ -304,15 +394,27 @@ private struct PreflightSnapshot: Decodable {
             switch relationship.kind {
             case "xmp_filename":
                 try require(source.route == "sidecar", "sidecar relationship route")
-                let stem = stemKey(source.relative_path)
-                if let exact = byPath[stem], exact.route == "image" || exact.route == "video" {
-                    candidates = [exact]
-                    basis = "exact_filename"
+                if schema >= 9 {
+                    candidates = adjacentMedia[xmpFilenameKey(source.relative_path, removingExtension: true)] ?? []
+                    basis = "adjacent_xmp_name"
+                    if candidates.count == 1, let candidate = candidates.first {
+                        let name = xmpFilenameKey(candidate.relative_path, removingExtension: false)
+                        let stem = xmpFilenameKey(candidate.relative_path, removingExtension: true)
+                        ambiguous = (sidecarKeys[name] ?? 0) + (stem == name ? 0 : (sidecarKeys[stem] ?? 0)) > 1
+                    } else {
+                        ambiguous = candidates.count > 1
+                    }
                 } else {
-                    candidates = byStem[stem] ?? []
-                    basis = "same_directory_stem"
+                    let stem = stemKey(source.relative_path)
+                    if let exact = byPath[stem], exact.route == "image" || exact.route == "video" {
+                        candidates = [exact]
+                        basis = "exact_filename"
+                    } else {
+                        candidates = byStem[stem] ?? []
+                        basis = "same_directory_stem"
+                    }
+                    ambiguous = candidates.count > 1
                 }
-                ambiguous = candidates.count > 1
             case "live_photo_filename":
                 try require(source.route == "image", "Live Photo filename source is not an image")
                 let group = liveByStem[liveKey(source.relative_path)] ?? []
@@ -330,6 +432,11 @@ private struct PreflightSnapshot: Decodable {
                 try require(schema >= 5 && relationship.kind == "live_photo_filename" && status == "candidate"
                     && ["identifier_match", "identifier_mismatch", "identifier_unavailable"].contains(relationship.status)
                     && relationship.verified == (relationship.status == "identifier_match"), "invalid Live Photo identifier evidence")
+            } else if relationship.match_basis == "xmp_document_id" {
+                try require(schema >= 13 && relationship.kind == "xmp_filename" && status == "candidate"
+                    && source.xmp_xml == .checked && candidates.first?.source_leaf_symlink != true
+                    && ["document_id_text_match", "document_id_text_differ"].contains(relationship.status)
+                    && !relationship.verified, "invalid XMP document ID observation")
             } else {
                 try require(relationship.match_basis == basis && relationship.status == status
                     && !relationship.verified, "invalid filename relationship evidence")
@@ -343,7 +450,7 @@ private struct PreflightSnapshot: Decodable {
                 && (liveByStem[liveKey(entry.relative_path)] ?? []).contains { $0.route == "video" })
         }.map { pathKey($0.relative_path) })
         try require(observedSources == expectedSources, "filename observations are incomplete")
-        let expectedWorkers = Set((images > 0 ? ["img"] : []) + (videos > 0 ? ["vid"] : []))
+        let expectedWorkers = Set((plan.selected_images > 0 ? ["img"] : []) + (plan.selected_videos > 0 ? ["vid"] : []))
         try require(Set(snapshot.workers.map(\.name)) == expectedWorkers
             && snapshot.workers.count == expectedWorkers.count, "worker observations are incomplete")
         for worker in snapshot.workers {
@@ -512,6 +619,12 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     func showReport(data: Data, expectedInput: String) throws {
+        try loadReport(data: data, expectedInput: expectedInput)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func loadReport(data: Data, expectedInput: String) throws {
         let snapshot = try PreflightSnapshot.decode(data, expectedInput: expectedInput)
         let plan = snapshot.plans[0]
         self.plan = plan
@@ -526,6 +639,9 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             + text("Other", "其他文件", "その他") + ": \(plan.other_files)  · "
             + text("Selected bytes", "选中媒体字节", "対象メディアのバイト") + ": \(plan.selected_media_bytes)\n\(mode)  · "
             + text("Output", "输出", "出力") + ": \(output)"
+        if let count = plan.excluded_non_regular_count {
+            summary.stringValue += "\n" + text("Excluded special entries (not opened or processed)", "已排除特殊条目（未打开或处理）", "除外された特殊項目（開かず処理しません）") + ": \(count)"
+        }
         summary.toolTip = summary.stringValue
         summary.setAccessibilityLabel(summary.stringValue)
         workers.stringValue = snapshot.workers.map { worker in
@@ -538,10 +654,8 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             minimum: plan.disk_admission?.minimum_free_bytes ?? snapshot.launcher_minimum_free_bytes,
             gateStatus: plan.disk_admission?.status, scratch: snapshot.scratch_storage,
             memory: snapshot.host_memory, showMemory: snapshot.schema_version >= 7 && (plan.selected_images > 0 || plan.selected_videos > 0))
-        search.isEnabled = true
+        search.isEnabled = snapshot.schema_version != 10
         applyFilter()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
     }
 
     private func displayStorage(_ observation: PreflightStorage, scope: String?, minimum: UInt64?,
@@ -655,6 +769,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     private func reasonText(_ value: String) -> String {
         switch value {
         case "content_routed_to_image_worker": return text("Image content identified", "内容识别为图像", "内容を画像と識別")
+        case "source_leaf_symlink": return text("Selected file is a symbolic link; its original is retained", "选中的文件是符号链接，保留原件", "選択したファイルはシンボリックリンクのため元のファイルを保持")
         case "content_routed_to_video_worker": return text("Video content identified", "内容识别为视频", "内容を動画と識別")
         case "excluded_by_selected_media_filter": return text("Outside selected media filter", "不在选定媒体范围内", "選択したメディア範囲の対象外")
         case "metadata_sidecar_not_a_separate_media_task": return text("Metadata, not a separate media task", "附属元数据，不单独转码", "付属メタデータ・単独の変換対象ではありません")
@@ -675,8 +790,15 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         table.deselectAll(nil)
         table.reloadData()
         detail.string = ""
-        status.stringValue = text("Showing", "显示", "表示") + " \(rows.count) / \(plan?.entries.count ?? 0)  · "
-            + text("Routing snapshot only · No encoding or delivery proof", "仅为路由快照 · 不是编码或交付证明", "経路のスナップショットのみ · エンコード・引き渡しの証明ではありません")
+        if let plan, plan.entries.isEmpty && plan.files_discovered > 0 {
+            status.stringValue = text("Summary only · All files counted", "仅显示概览 · 已统计全部文件", "概要のみ · 全ファイルを集計済み")
+            detail.string = text("File details exceed the display limit. Select an individual file or a smaller folder to inspect its details.",
+                "逐文件明细超过显示上限。选择单个文件或较小的子目录可查看明细。",
+                "ファイルの詳細が表示上限を超えています。個別のファイルまたは小さいフォルダを選択して詳細を確認してください。")
+        } else {
+            status.stringValue = text("Showing", "显示", "表示") + " \(rows.count) / \(plan?.entries.count ?? 0)  · "
+                + text("Routing snapshot only · No encoding or delivery proof", "仅为路由快照 · 不是编码或交付证明", "経路のスナップショットのみ · エンコード・引き渡しの証明ではありません")
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -731,9 +853,14 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         let relationships = plan.relationships.filter {
             Data($0.source_relative_path.utf8) == key || ($0.match_basis == "apple_content_identifier"
                 && $0.candidate_relative_paths.contains { Data($0.utf8) == key })
+                || (["adjacent_xmp_name", "xmp_document_id"].contains($0.match_basis) && (entry.route == "image" || entry.route == "video")
+                    && [xmpFilenameKey(entry.relative_path, removingExtension: false),
+                        xmpFilenameKey(entry.relative_path, removingExtension: true)]
+                        .contains(xmpFilenameKey($0.source_relative_path, removingExtension: true)))
         }
         var lines = [Self.displayPath(entry.relative_path), "\(routeText(entry.route))  · \(actionText(entry.action))  · \(entry.bytes) "
             + text("bytes", "字节", "バイト"), reasonText(entry.reason)]
+        if let evidence = entry.img_fidelity { lines.append(evidence.description) }
         lines.append(text("Scanned content fingerprint", "扫描时的内容指纹", "スキャン時の内容指紋") + " (BLAKE3):")
         lines.append(entry.content_blake3)
         lines.append(text("Records the bytes read during this scan; final media verification is still required.",
@@ -745,9 +872,10 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         for relationship in relationships {
             let kind = relationship.kind == "xmp_filename" ? "XMP" : "Live Photo"
             lines.append("\(kind): \(relationshipText(relationship.status))")
-            let relatedPaths = entry.route == "video" ? [relationship.source_relative_path] : relationship.candidate_relative_paths
+            let reverse = relationship.kind == "xmp_filename" && entry.route != "sidecar"
+            let relatedPaths = reverse || entry.route == "video" ? [relationship.source_relative_path] : relationship.candidate_relative_paths
             lines += relatedPaths.map(Self.displayPath)
-            if relationship.candidates_truncated {
+            if relationship.candidates_truncated && !reverse {
                 lines.append(text("Showing 64 of \(relationship.candidate_count) candidates",
                     "共 \(relationship.candidate_count) 个候选，显示前 64 个",
                     "候補 \(relationship.candidate_count) 件のうち64件を表示"))
@@ -758,6 +886,10 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
 
     private func relationshipText(_ status: String) -> String {
         switch status {
+        case "document_id_text_match":
+            return text("Document ID tags match. Ownership remains unverified.", "文档标识相同，归属待核验。", "文書識別子は一致。関連付けは未確認です。")
+        case "document_id_text_differ":
+            return text("Document ID tags differ. Ownership remains unverified.", "文档标识不同，归属待核验。", "文書識別子は異なります。関連付けは未確認です。")
         case "identifier_match":
             return text("Apple content identifiers match", "Apple 内容标识一致", "Appleのコンテンツ識別子が一致")
         case "identifier_mismatch":
@@ -791,8 +923,8 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         callback?()
     }
 
-    private static func fixture() -> [String: Any] {
-        let media = "\u{56fe}\u{50cf}\n\""
+    private static func fixture(directory: String = "") -> [String: Any] {
+        let media = directory + "\u{56fe}\u{50cf}\n\""
         func entry(_ path: String, _ route: String, _ action: String, _ reason: String) -> [String: Any] {
             ["relative_path": path, "route": route, "selected": route != "sidecar", "bytes": 4,
                 "content_blake3": String(repeating: "a", count: 64),
@@ -954,6 +1086,155 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         volumePlan["disk_admission"] = ["status": "required", "minimum_free_bytes": UInt64(2_147_483_656)] as [String: Any]
         volumeReport["plans"] = [volumePlan]
         check("volume-scoped minimum", volumeReport, accepted: true)
+        var overview = volumeReport
+        overview["schema_version"] = 10
+        overview["scope"] = "launcher_routing_overview"
+        var aggregate = volumePlan
+        aggregate["files_discovered"] = 2_001
+        aggregate["other_files"] = 1_998
+        aggregate["entries"] = []
+        aggregate["relationships"] = []
+        overview["plans"] = [aggregate]
+        check("overview of 2,001 files", overview, accepted: true)
+        var specialReport = overview
+        var specialPlan = aggregate
+        specialPlan["excluded_non_regular_count"] = 3
+        specialReport["plans"] = [specialPlan]
+        check("excluded special entries", specialReport, accepted: true)
+        specialPlan["excluded_non_regular_count"] = -1
+        specialReport["plans"] = [specialPlan]
+        check("invalid excluded special entry count", specialReport)
+        var badOverview = aggregate
+        badOverview["entries"] = entries
+        overview["plans"] = [badOverview]
+        check("overview cannot contain partial rows", overview)
+        badOverview = aggregate
+        badOverview["other_files"] = 1
+        overview["plans"] = [badOverview]
+        check("overview with conflicting totals", overview)
+        badOverview["other_files"] = Int.max
+        overview["plans"] = [badOverview]
+        check("overview with overflowing totals", overview)
+        func xmpReport(_ media: [String], _ sidecars: [String], _ matches: [[String]], _ statuses: [String]) -> [String: Any] {
+            var report = volumeReport
+            report["schema_version"] = 9
+            var fixturePlan = volumePlan
+            let mediaEntries: [[String: Any]] = media.map { name in
+                var entry = entries[1]; entry["relative_path"] = name; return entry
+            }
+            let sidecarEntries: [[String: Any]] = sidecars.map { name in
+                var entry = entries[2]; entry["relative_path"] = name; return entry
+            }
+            fixturePlan["entries"] = mediaEntries + sidecarEntries
+            fixturePlan["files_discovered"] = media.count + sidecars.count
+            fixturePlan["selected_images"] = 0
+            fixturePlan["selected_videos"] = media.count
+            fixturePlan["sidecars"] = sidecars.count
+            fixturePlan["selected_media_bytes"] = media.count * 4
+            fixturePlan["disk_admission"] = ["status": "required", "minimum_free_bytes": UInt64(2_147_483_648 + media.count * 4)] as [String: Any]
+            fixturePlan["relationships"] = sidecars.enumerated().map { index, sidecar in
+                ["kind": "xmp_filename", "source_relative_path": sidecar, "match_basis": "adjacent_xmp_name",
+                 "status": statuses[index], "candidate_relative_paths": matches[index], "candidate_count": matches[index].count,
+                 "candidates_truncated": false, "verified": false] as [String: Any]
+            }
+            report["plans"] = [fixturePlan]
+            report["workers"] = [(["name": "vid", "path": "/synthetic/bin/vid", "status": "available", "bytes": 4,
+                                   "executable_check": "unix_mode_bits"] as [String: Any])]
+            return report
+        }
+        var linked = xmpReport(["linked.mov"], [], [], [])
+        var specialSnapshot = linked
+        specialSnapshot["schema_version"] = 14
+        if var specialPlan = (specialSnapshot["plans"] as? [[String: Any]])?.first {
+            specialPlan["excluded_non_regular_count"] = 3
+            specialSnapshot["plans"] = [specialPlan]
+            check("special entries in detailed report", specialSnapshot, accepted: true)
+        } else { failures.append("invalid special-entry fixture") }
+        var documentReport = xmpReport(["clip.mov"], ["clip.xmp"], [["clip.mov"]], ["candidate"])
+        if var fixture = (documentReport["plans"] as? [[String: Any]])?.first,
+           var relation = (fixture["relationships"] as? [[String: Any]])?.first {
+            relation["match_basis"] = "xmp_document_id"
+            for (version, status, verified, accepted) in [(13, "document_id_text_match", false, true),
+                (13, "document_id_text_differ", false, true), (13, "document_id_text_match", true, false),
+                (12, "document_id_text_match", false, false)] {
+                documentReport["schema_version"] = version
+                relation["status"] = status
+                relation["verified"] = verified
+                fixture["relationships"] = [relation]
+                documentReport["plans"] = [fixture]
+                check("XMP document ID \(version) \(status) \(verified)", documentReport, accepted: accepted)
+            }
+        } else { failures.append("invalid XMP document ID fixture") }
+        var fidelityReport = xmpReport(["misnamed.mov"], [], [], [])
+        fidelityReport["schema_version"] = 12
+        if var imagePlan = (fidelityReport["plans"] as? [[String: Any]])?.first,
+           var image = (imagePlan["entries"] as? [[String: Any]])?.first {
+            let jpeg = ["source_format": "jpeg", "source_semantics": "jpeg_reconstruction"]
+            image["img_fidelity"] = jpeg
+            imagePlan["entries"] = [image]
+            fidelityReport["plans"] = [imagePlan]
+            check("video cannot claim IMG fidelity", fidelityReport)
+            image["route"] = "image"
+            image["action"] = "submit_img"
+            image["reason"] = "content_routed_to_image_worker"
+            imagePlan["selected_images"] = 1
+            imagePlan["selected_videos"] = 0
+            fidelityReport["workers"] = [["name": "img", "path": "/synthetic/bin/img", "status": "available",
+                "bytes": 4, "executable_check": "unix_mode_bits"] as [String: Any]]
+            for (format, semantics, accepted) in [("jpeg", "jpeg_reconstruction", true), ("png", "confirmed_lossless", true),
+                  ("webp", "unknown", true), ("avif", "confirmed_lossless", false), ("jpeg", "unknown", false)] {
+                image["img_fidelity"] = ["source_format": format, "source_semantics": semantics]
+                imagePlan["entries"] = [image]
+                fidelityReport["plans"] = [imagePlan]
+                check("scan-only fidelity \(format) \(semantics)", fidelityReport, accepted: accepted)
+            }
+        } else { failures.append("invalid IMG fidelity fixture") }
+        linked["schema_version"] = 11
+        if var linkPlan = (linked["plans"] as? [[String: Any]])?.first,
+           var link = (linkPlan["entries"] as? [[String: Any]])?.first {
+            link["source_leaf_symlink"] = true
+            link["action"] = "retain"
+            link["reason"] = "source_leaf_symlink"
+            linkPlan["entries"] = [link]
+            linked["plans"] = [linkPlan]
+            check("selected media link is retained", linked, accepted: true)
+            link["action"] = "submit_vid"
+            linkPlan["entries"] = [link]
+            linked["plans"] = [linkPlan]
+            check("selected media link cannot be submitted", linked)
+        } else {
+            failures.append("invalid link fixture")
+        }
+        let caseReport = xmpReport(["clip.mp4"], ["CLIP.Mp4.XMP"], [["clip.mp4"]], ["candidate"])
+        check("v9 case-insensitive full name", caseReport, accepted: true)
+        do {
+            let panel = PreflightInspectorPanel(language: "en")
+            try panel.loadReport(data: JSONSerialization.data(withJSONObject: caseReport), expectedInput: "/synthetic/preflight")
+            panel.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            panel.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
+            if !panel.detail.string.contains("CLIP.Mp4.XMP") || !panel.detail.string.contains(panel.relationshipText("candidate")) {
+                failures.append("v9 media detail omitted the candidate XMP")
+            }
+            try panel.loadReport(data: JSONSerialization.data(withJSONObject: original), expectedInput: "/synthetic/preflight")
+            panel.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            panel.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
+            if panel.detail.string.contains(".jpg.xmp") { failures.append("legacy media detail gained reverse XMP evidence") }
+        } catch { failures.append("XMP media detail fixture failed: \(error.localizedDescription)") }
+        check("v9 Unicode lowercase", xmpReport(["Ä.MP4"], ["ä.mp4.xmp"], [["Ä.MP4"]], ["candidate"]), accepted: true)
+        check("v9 full name and another stem", xmpReport(["clip.mp4", "clip.mp4.mov"], ["clip.mp4.xmp"],
+            [["clip.mp4", "clip.mp4.mov"]], ["ambiguous"]), accepted: true)
+        check("v9 shared stem", xmpReport(["clip.mp4", "clip.mov"], ["clip.xmp"],
+            [["clip.mp4", "clip.mov"]], ["ambiguous"]), accepted: true)
+        check("v9 duplicate sidecars", xmpReport(["clip.mp4"], ["clip.xmp", "CLIP.MP4.XMP"],
+            [["clip.mp4"], ["clip.mp4"]], ["ambiguous", "ambiguous"]), accepted: true)
+        check("v9 duplicate sidecars cannot claim uniqueness", xmpReport(["clip.mp4"], ["clip.xmp", "CLIP.MP4.XMP"],
+            [["clip.mp4"], ["clip.mp4"]], ["candidate", "candidate"]))
+        check("v9 XMP-suffixed media route", xmpReport(["clip.xmp"], ["clip.xmp.xmp"], [["clip.xmp"]], ["candidate"]), accepted: true)
+        check("v9 extensionless media counted once", xmpReport(["clip"], ["clip.xmp"], [["clip"]], ["candidate"]), accepted: true)
+        check("v9 directory bytes remain distinct", xmpReport(["A/clip.mp4"], ["a/clip.xmp"], [[]], ["unmatched"]), accepted: true)
+        check("v9 Unicode directory bytes remain distinct", xmpReport(["é/clip.mp4"], ["e\u{0301}/clip.xmp"], [[]], ["unmatched"]), accepted: true)
+        check("v9 candidate order must match inventory", xmpReport(["clip.mp4", "clip.mov"], ["clip.xmp"],
+            [["clip.mov", "clip.mp4"]], ["ambiguous"]))
         volumePlan["disk_admission"] = ["status": "required", "minimum_free_bytes": UInt64(2_147_483_655)] as [String: Any]
         volumeReport["plans"] = [volumePlan]
         check("understated volume minimum", volumeReport)
@@ -1076,7 +1357,8 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
 
     func showTestFixture() {
         do {
-            try showReport(data: JSONSerialization.data(withJSONObject: Self.fixture()), expectedInput: "/synthetic/preflight")
+            let directory = String(repeating: "synthetic-long-directory/", count: 12)
+            try showReport(data: JSONSerialization.data(withJSONObject: Self.fixture(directory: directory)), expectedInput: "/synthetic/preflight")
         } catch { showError(error.localizedDescription) }
     }
 }

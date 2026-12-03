@@ -4,12 +4,14 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use dev::infra::drag_drop::{
     INTEGRITY_SUMMARY_JSON_PREFIX, INTEGRITY_UNAVAILABLE_JSON_PREFIX, IntegritySummaryMachine,
-    IntegrityUnavailableMachine, IntegrityUnavailableReason,
+    IntegrityUnavailableMachine, IntegrityUnavailableReason, ScannedDirectory,
+    visit_source_entries,
 };
 use dev::infra::ui_tokens::pick_symbol;
 use dev::media::scope::{
-    SKIP_EXTS, classify_missing_entry, detect_true_format, integrity_stem_key,
-    load_rust_outcomes_from_logs, load_session_routing, true_format_matches_processing_mode,
+    SKIP_EXTS, classify_missing_entry, detect_regular_media_format, detect_true_format,
+    integrity_stem_key, load_rust_outcomes_from_logs, load_session_routing,
+    true_format_matches_processing_mode,
 };
 use foundation::common_utils::calculate_blake3_hash;
 use foundation::delivery_codec_strategy::FastVidOriginal;
@@ -32,7 +34,11 @@ struct Args {
     #[arg(long = "verify", num_args = 1..=2, help = "Source and/or optimized directories for integrity check.")]
     verify: Option<Vec<PathBuf>>,
 
-    #[arg(short = 'o', long = "output", help = "Custom output report path.")]
+    #[arg(
+        short = 'o',
+        long = "output",
+        help = "Write the completed report to a new file at this path."
+    )]
     output: Option<PathBuf>,
 
     #[arg(
@@ -175,52 +181,114 @@ fn file_content_blake3(path: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
+fn verification_inventory_bytes(files: &BTreeMap<String, Vec<PathBuf>>) -> Result<u64> {
+    let mut bytes = 0_u64;
+    for path in files.values().flatten() {
+        foundation::batch_control::checkpoint()?;
+        let metadata = path
+            .symlink_metadata()
+            .with_context(|| format!("measure verification file {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "verification file changed type: {}",
+            path.display()
+        );
+        bytes = bytes
+            .checked_add(metadata.len())
+            .context("verification byte count overflow")?;
+    }
+    Ok(bytes)
+}
+
+type MediaFilesByStem = BTreeMap<String, Vec<PathBuf>>;
+
+fn record_media_candidate(
+    directory: &Path,
+    path: &Path,
+    read_path: &Path,
+    processing_mode: &str,
+    result: &mut MediaFilesByStem,
+) -> Result<()> {
+    if path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+    {
+        return Ok(());
+    }
+    if let Some(ext) = path.extension().and_then(|ext| ext.to_str())
+        && SKIP_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return Ok(());
+    }
+    let true_format = detect_regular_media_format(read_path)
+        .with_context(|| format!("inspect verification candidate {}", path.display()))?;
+    if true_format == "unknown"
+        || !true_format_matches_processing_mode(read_path, &true_format, processing_mode)?
+    {
+        return Ok(());
+    }
+    let relative = path.strip_prefix(directory)?;
+    anyhow::ensure!(
+        relative.to_str().is_some(),
+        "media path cannot be represented in verification report"
+    );
+    result
+        .entry(integrity_stem_key(relative))
+        .or_default()
+        .push(path.to_path_buf());
+    Ok(())
+}
+
+fn collect_source_media_files(
+    directory: &Path,
+    processing_mode: &str,
+) -> Result<(MediaFilesByStem, Vec<ScannedDirectory>)> {
+    let mut result = BTreeMap::new();
+    let directories = visit_source_entries(directory, |path, approved_parent, metadata| {
+        if metadata.is_file() {
+            let parent = approved_parent.context(IntegrityUnavailableReason::DirectoryPair)?;
+            // Read the leaf without following it, even inside an approved directory alias.
+            let read_path =
+                parent.join(path.file_name().context("verification entry has no name")?);
+            record_media_candidate(directory, path, &read_path, processing_mode, &mut result)?;
+        }
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        !directories.is_empty(),
+        IntegrityUnavailableReason::DirectoryPair
+    );
+    Ok((result, directories))
+}
+
 fn collect_media_files(
     directory: &Path,
     processing_mode: &str,
-) -> Result<BTreeMap<String, Vec<PathBuf>>> {
-    let mut result: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    let canonical_dir = directory.canonicalize().context("canonicalize directory")?;
-    for entry in walkdir::WalkDir::new(&canonical_dir) {
+) -> Result<(MediaFilesByStem, Vec<ScannedDirectory>)> {
+    let mut result = BTreeMap::new();
+    let root = ScannedDirectory::observe_output(directory)
+        .context(IntegrityUnavailableReason::DirectoryPair)?;
+    let canonical = root.resolved().to_path_buf();
+    let mut directories = vec![root];
+    for entry in WalkDir::new(&canonical) {
         foundation::batch_control::checkpoint()?;
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => return Err(anyhow::anyhow!("Walkdir error: {err}")),
-        };
-        let full = entry.path();
-        if full.is_file() {
-            let fname = match full.file_name().and_then(|f| f.to_str()) {
-                Some(f) => f,
-                None => continue,
-            };
-            if fname.starts_with('.') {
-                continue;
-            }
-            if let Some(ext) = full.extension().and_then(|e| e.to_str()) {
-                let ext_lower = ext.to_lowercase();
-                if SKIP_EXTS.contains(&ext_lower.as_str()) {
-                    continue;
-                }
-            }
-            let true_format = detect_true_format(full)?;
-            if true_format == "unknown" {
-                continue;
-            }
-            if !true_format_matches_processing_mode(full, &true_format, processing_mode)? {
-                continue;
-            }
-            let rel = match full.strip_prefix(&canonical_dir) {
-                Ok(r) => r,
-                Err(err) => return Err(anyhow::anyhow!("Strip prefix error: {err}")),
-            };
-            let key = integrity_stem_key(rel);
-            result.entry(key).or_default().push(full.to_path_buf());
+        let entry = entry.context("walk verification output directory")?;
+        if entry.file_type().is_dir() && entry.depth() > 0 {
+            directories.push(ScannedDirectory::observe_output(entry.path())?);
+        } else if entry.file_type().is_file() || entry.file_type().is_symlink() {
+            record_media_candidate(
+                &canonical,
+                entry.path(),
+                entry.path(),
+                processing_mode,
+                &mut result,
+            )?;
         }
     }
-    Ok(result)
+    Ok((result, directories))
 }
 
-fn collect_regular_files(directory: &Path) -> Result<Vec<PathBuf>> {
+fn collect_fast_input_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     let canonical = directory.canonicalize().context("canonicalize")?;
     for (index, entry) in walkdir::WalkDir::new(&canonical).into_iter().enumerate() {
@@ -231,8 +299,9 @@ fn collect_regular_files(directory: &Path) -> Result<Vec<PathBuf>> {
             Ok(e) => e,
             Err(err) => return Err(anyhow::anyhow!("Walkdir error: {err}")),
         };
-        if entry.path().is_file() {
-            result.push(entry.path().to_path_buf());
+        // Fast processing admits regular directory entries, never a linked source.
+        if entry.file_type().is_file() {
+            result.push(entry.into_path());
         }
     }
     Ok(result)
@@ -240,6 +309,22 @@ fn collect_regular_files(directory: &Path) -> Result<Vec<PathBuf>> {
 
 fn is_true_jpeg_file(path: &Path) -> Result<bool> {
     Ok(detect_true_format(path)? == "jpeg")
+}
+
+fn publish_verification_report(path: &Path, report: &str) -> Result<()> {
+    use std::io::Write;
+
+    let path = std::path::absolute(path)?;
+    let parent = path.parent().context("verification report has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(report.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(&path)
+        .with_context(|| format!("publish a new verification report at {}", path.display()))?;
+    foundation::io_utils::sync_parent_directory(&path)?;
+    Ok(())
 }
 
 fn resolve_verify_dirs(verify_args: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
@@ -279,7 +364,7 @@ fn choose_primary_output(paths: &[PathBuf]) -> Result<PathBuf> {
     ];
     let mut detected = HashMap::new();
     for path in paths {
-        let fmt = detect_true_format(path)?;
+        let fmt = detect_regular_media_format(path)?;
         detected.insert(path.clone(), fmt);
     }
     for true_format in &priority {
@@ -385,6 +470,8 @@ fn integrity_count_status(stats: &IntegrityStats) -> String {
             direction,
             explained
         );
+    } else if delta == 0 {
+        delta_text = "MISMATCH (equal file counts, verification requirements unmet)".to_owned();
     } else {
         let direction = if delta > 0 { "more" } else { "fewer" };
         let explained = stats.explained_gaps;
@@ -1025,7 +1112,7 @@ fn run_fast_img_delivery_check_for_scope(
             }
             paths
         } else {
-            collect_regular_files(&source_dir)?
+            collect_fast_input_files(&source_dir)?
         }
     } else {
         Vec::new()
@@ -1931,7 +2018,7 @@ fn run_fast_img_restore_check(
                 Err(error) => return Err(error).context("inspect selected restore source file"),
             }
         }
-        None if source_dir_exists => collect_regular_files(&source_dir)?,
+        None if source_dir_exists => collect_fast_input_files(&source_dir)?,
         None => Vec::new(),
     };
     let selected_source_missing = selected_name.is_some() && source_files.is_empty();
@@ -1953,7 +2040,7 @@ fn run_fast_img_restore_check(
             source_probe_errors.push((path, anyhow::anyhow!("{error}")));
             continue;
         }
-        match detect_true_format(&path) {
+        match detect_regular_media_format(&path) {
             Ok(true_format) => {
                 if true_format == strategy {
                     let rel = path.strip_prefix(&source_dir)?;
@@ -1990,8 +2077,19 @@ fn run_fast_img_restore_check(
     let mut restored_xmp_candidates = Vec::new();
     let mut non_jpeg_outputs = Vec::new();
     let mut restored_probe_errors = Vec::new();
-    for path in collect_regular_files(&restored_dir)? {
+    let mut outputs = WalkDir::new(&restored_dir).min_depth(1);
+    if selected_name.is_some() {
+        // A single selected source can only own outputs in the root with its own stem.
+        outputs = outputs.max_depth(1);
+    }
+    for entry in outputs {
         foundation::batch_control::checkpoint()?;
+        let entry = entry.context("walk restored output directory")?;
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let path = entry.into_path();
         if path
             .file_name()
             .and_then(|f| f.to_str())
@@ -2009,6 +2107,10 @@ fn run_fast_img_restore_check(
         {
             continue;
         }
+        if !kind.is_file() {
+            non_jpeg_outputs.push((path, "not a regular output file".to_owned()));
+            continue;
+        }
         if let Err(error) = validate_no_symlink_components(&restored_dir, rel) {
             restored_probe_errors.push((path, anyhow::anyhow!("{error}")));
             continue;
@@ -2024,7 +2126,7 @@ fn run_fast_img_restore_check(
             restored_xmp_candidates.push(path);
             continue;
         }
-        match detect_true_format(&path) {
+        match detect_regular_media_format(&path) {
             Ok(true_format) => {
                 if true_format == "jpeg" {
                     let rel = path.strip_prefix(&restored_dir)?;
@@ -2525,14 +2627,19 @@ fn run_integrity_check(
 
     let _uncached = foundation::common_utils::UncachedVerificationScope::new()
         .context(IntegrityUnavailableReason::UncachedVerification)?;
-    let source_root = source_dir
-        .canonicalize()
-        .context(IntegrityUnavailableReason::DirectoryPair)?;
-    let output_root = optimized_dir
-        .canonicalize()
-        .context(IntegrityUnavailableReason::DirectoryPair)?;
-    let source_files = collect_media_files(&source_root, processing_mode)?;
-    let optimized_files = collect_media_files(&output_root, processing_mode)?;
+    let (source_files, source_directories) =
+        collect_source_media_files(source_dir, processing_mode)?;
+    let (optimized_files, output_directories) =
+        collect_media_files(optimized_dir, processing_mode)?;
+    let output_root = output_directories
+        .first()
+        .context(IntegrityUnavailableReason::DirectoryPair)?
+        .resolved();
+    let overlaps_source = source_directories.iter().any(|directory| {
+        let source = directory.resolved();
+        source.starts_with(output_root) || output_root.starts_with(source)
+    });
+    anyhow::ensure!(!overlaps_source, IntegrityUnavailableReason::DirectoryPair);
 
     let mut src_collisions = BTreeMap::new();
     for (k, v) in &source_files {
@@ -2560,23 +2667,22 @@ fn run_integrity_check(
     let delta = opt_count as isize - src_count as isize;
     stats.count_delta = delta;
 
-    let mut log_paths = Vec::new();
-    if let Some(explicit) = explicit_log_paths {
-        log_paths.extend(explicit.iter().cloned());
+    let log_paths = if let Some(explicit) = explicit_log_paths {
+        collect_selected_logs(explicit, is_processor_run_log)?
     } else if let Some(bundle) = bundle_log_dir {
-        log_paths.extend(collect_bundle_run_logs(bundle)?);
-    }
-
-    let routing = match load_session_routing(session_audit_paths) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Warning: Failed to load session routing: {e}");
-            HashMap::new()
-        }
+        collect_selected_logs(&[bundle.to_owned()], is_processor_run_log)?
+    } else {
+        Vec::new()
     };
+
+    let routing = load_session_routing(session_audit_paths)
+        .context("read selected session routing evidence")?;
     foundation::batch_control::checkpoint()?;
     let rust_outcomes = match load_rust_outcomes_from_logs(&log_paths, Some(source_dir)) {
         Ok(o) => o,
+        Err(error) if explicit_log_paths.is_some() => {
+            return Err(error.context("read selected processor outcomes"));
+        }
         Err(e) => {
             eprintln!("Warning: Failed to load rust outcomes: {e}");
             HashMap::new()
@@ -2584,8 +2690,7 @@ fn run_integrity_check(
     };
 
     foundation::batch_control::checkpoint()?;
-    let source_dir = source_root.as_path();
-    let optimized_dir = output_root.as_path();
+    let optimized_dir = output_root;
     let mut true_missing = Vec::new();
     let mut pipeline_handoff = Vec::new();
     let mut vid_pipeline_failed = Vec::new();
@@ -2598,7 +2703,12 @@ fn run_integrity_check(
         foundation::batch_control::checkpoint()?;
         if optimized_files.contains_key(key) {
             let opt_paths = &optimized_files[key];
-            if src_paths.len() == 1 && opt_paths.len() == 1 {
+            // A folded key locates possible collisions; the worker preserves the relative stem.
+            if src_paths.len() == 1
+                && opt_paths.len() == 1
+                && src_paths[0].strip_prefix(source_dir)?.with_extension("")
+                    == opt_paths[0].strip_prefix(optimized_dir)?.with_extension("")
+            {
                 matched.push((key.clone(), src_paths[0].clone(), opt_paths[0].clone()));
             } else if src_paths.len() == 1 && opt_paths.len() > 1 {
                 let primary = choose_primary_output(opt_paths)?;
@@ -2645,22 +2755,8 @@ fn run_integrity_check(
     stats.vid_pipeline_unverified = vid_pipeline_unverified.len();
     stats.extra = extra.len();
 
-    for paths in source_files.values() {
-        for p in paths {
-            stats.source_total_size += match fs::metadata(p) {
-                Ok(m) => m.len(),
-                Err(_err) => 0,
-            };
-        }
-    }
-    for paths in optimized_files.values() {
-        for p in paths {
-            stats.optimized_total_size += match fs::metadata(p) {
-                Ok(m) => m.len(),
-                Err(_err) => 0,
-            };
-        }
-    }
+    stats.source_total_size = verification_inventory_bytes(&source_files)?;
+    stats.optimized_total_size = verification_inventory_bytes(&optimized_files)?;
 
     let integrity_failures =
         true_missing.len() + vid_pipeline_failed.len() + vid_pipeline_unverified.len();
@@ -2838,37 +2934,56 @@ fn run_integrity_check(
     stats.count_matches_with_handoff = !stats.has_warnings && delta == -expected;
     stats.count_fully_explained = stats.count_matches_with_handoff;
 
+    ScannedDirectory::verify_all(&source_directories)?;
+    ScannedDirectory::verify_all(&output_directories)?;
     Ok(stats)
 }
 
-fn collect_bundle_run_logs(log_dir: &Path) -> Result<Vec<PathBuf>> {
-    if !log_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut paths = HashSet::new();
-    for entry in WalkDir::new(log_dir).into_iter().filter_map(Result::ok) {
-        foundation::batch_control::checkpoint()?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_run_log = (name.starts_with("img_run_") || name.starts_with("vid_run_"))
-            && name.ends_with(".log");
-        let is_jsonl =
-            (name.starts_with("img_") || name.starts_with("vid_")) && name.ends_with(".jsonl");
-        if is_run_log || is_jsonl {
-            paths.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-        }
-    }
-    let mut sorted: Vec<_> = paths.into_iter().collect();
-    sorted.sort();
-    Ok(sorted)
+fn is_processor_run_log(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    ((name.starts_with("img_run_") || name.starts_with("vid_run_")) && name.ends_with(".log"))
+        || ((name.starts_with("img_") || name.starts_with("vid_")) && name.ends_with(".jsonl"))
 }
 
-#[derive(Debug, Clone)]
+fn collect_selected_logs(
+    inputs: &[PathBuf],
+    include: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for input in inputs {
+        let path = input
+            .canonicalize()
+            .with_context(|| format!("resolve selected log {}", input.display()))?;
+        if path.is_dir() {
+            for entry in WalkDir::new(&path).sort_by_file_name() {
+                foundation::batch_control::checkpoint()?;
+                let entry = entry
+                    .with_context(|| format!("scan selected log directory {}", path.display()))?;
+                if entry.file_type().is_file()
+                    && include(entry.path())
+                    && seen.insert(entry.path().to_owned())
+                {
+                    files.push(entry.into_path());
+                }
+            }
+        } else {
+            anyhow::ensure!(
+                path.is_file(),
+                "selected log is not a regular file: {}",
+                input.display()
+            );
+            if seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LogConversionEntry {
     log: String,
     source: String,
@@ -2877,23 +2992,41 @@ struct LogConversionEntry {
     details: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LogUncertainEntry {
     file: String,
     reason: String,
     probability: String,
     log: String,
-    matching_folders: Vec<String>,
 }
 
 fn path_within_filter(path_str: &str, filter_dir_abs: Option<&Path>) -> bool {
     let Some(filter) = filter_dir_abs else {
         return true;
     };
-    match Path::new(path_str).canonicalize() {
-        Ok(abs) => abs.starts_with(filter),
-        Err(_) => true,
+    let path = Path::new(path_str);
+    match path.canonicalize() {
+        Ok(abs) => return abs.starts_with(filter),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
+    // Deleted sources can still belong to this run. Resolve the deepest existing
+    // ancestor so a sibling, dangling link or ambiguous relative record cannot match.
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => return ancestor.canonicalize().is_ok_and(|p| p.starts_with(filter)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn source_has_modern_true_format(source: &str) -> Result<bool> {
@@ -2902,14 +3035,17 @@ fn source_has_modern_true_format(source: &str) -> Result<bool> {
     Ok(modern.contains(&fmt.as_str()))
 }
 
-fn parse_conversion_line(line: &str) -> Option<(String, String, String, bool)> {
+fn parse_conversion_line(line: &str) -> Option<(String, String, String, &'static str)> {
     let arrow_idx = line.find('→')?;
-    let source = line[..arrow_idx]
-        .split('>')
-        .next_back()
-        .unwrap_or(&line[..arrow_idx])
-        .trim()
-        .to_string();
+    let prefix = line[..arrow_idx].trim();
+    let source = if Path::new(prefix).is_absolute() {
+        prefix
+    } else {
+        prefix
+            .rsplit_once("> ")
+            .map_or(prefix, |(_, file)| file.trim())
+    }
+    .to_owned();
     let rest = line[arrow_idx + '→'.len_utf8()..].trim();
     let open_paren = rest.rfind('(')?;
     let close_paren = rest.rfind(')')?;
@@ -2918,8 +3054,12 @@ fn parse_conversion_line(line: &str) -> Option<(String, String, String, bool)> {
     }
     let target = rest[..open_paren].trim().to_string();
     let details = rest[open_paren + 1..close_paren].trim().to_string();
-    let success = line.contains('✅');
-    Some((source, target, details, success))
+    let status = match rest[close_paren + 1..].trim() {
+        "✅" => "SUCCESS",
+        "❌" => "FAILED",
+        _ => "UNKNOWN",
+    };
+    Some((source, target, details, status))
 }
 
 fn parse_logs(
@@ -2928,73 +3068,82 @@ fn parse_logs(
     filter_dir: Option<&Path>,
 ) -> Result<(usize, usize)> {
     let target_formats = ["GIF", "MOV", "MP4", "HEVC", "AV1"];
-    let log_dir_path = dev::infra::log_paths::unified_log_dir();
     let filter_dir_abs = match filter_dir {
         Some(d) => Some(d.canonicalize()?),
         None => None,
     };
 
-    let mut results = Vec::new();
-    let mut uncertain_cases: Vec<LogUncertainEntry> = Vec::new();
-    let mut source_probe_errors = Vec::new();
-
-    let mut files = Vec::new();
-    for path in log_paths {
-        if path.is_dir() {
-            for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
-                foundation::batch_control::checkpoint()?;
-                let p = entry.path();
-                if p.is_file()
-                    && (p.extension().and_then(|e| e.to_str()) == Some("log")
-                        || p.file_name().and_then(|n| n.to_str()) == Some("error"))
-                {
-                    files.push(p.to_path_buf());
-                }
-            }
-        } else if path.is_file() {
-            files.push(path.clone());
+    let mut unique_results = Vec::new();
+    let mut seen_results = HashSet::new();
+    let mut record_result = |entry: LogConversionEntry| {
+        if seen_results.insert(entry.clone()) {
+            unique_results.push(entry);
         }
-    }
+    };
+    let mut unique_uncertain = Vec::new();
+    let mut seen_uncertain = HashSet::new();
+    let mut unique_probe_errors = Vec::new();
+    let mut seen_errors = HashSet::new();
+    let mut record_probe_error = |entry: (String, String, String)| {
+        if seen_errors.insert(entry.clone()) {
+            unique_probe_errors.push(entry);
+        }
+    };
 
-    for log_file in files {
+    let files = collect_selected_logs(log_paths, |p| {
+        p.extension().is_some_and(|ext| ext == "log")
+            || p.file_name().is_some_and(|name| name == "error")
+    })?;
+
+    let mut seen_names = HashSet::new();
+    let duplicate_names: HashSet<_> = files
+        .iter()
+        .filter_map(|f| f.file_name())
+        .filter(|name| !seen_names.insert(*name))
+        .collect();
+    for log_file in &files {
         foundation::batch_control::checkpoint()?;
-        let log_name = log_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("log")
-            .to_string();
-        let content = fs::read_to_string(&log_file)
+        let log_name = match log_file.file_name() {
+            Some(name) if !duplicate_names.contains(name) => name.to_string_lossy().into_owned(),
+            _ => log_file.display().to_string(),
+        };
+        let file = foundation::io_utils::open_regular_nofollow(log_file)
             .with_context(|| format!("log file unreadable: {}", log_file.display()))?;
-        let mut current_file: Option<String> = None;
-        for (index, raw_line) in content.lines().enumerate() {
+        let mut reader = std::io::BufReader::new(file);
+        let mut raw_line = String::new();
+        let mut current_file = None;
+        let mut in_selected_directory = true;
+        for index in 0_usize.. {
             if index % 256 == 0 {
                 foundation::batch_control::checkpoint()?;
+            }
+            raw_line.clear();
+            let read = std::io::BufRead::read_line(&mut reader, &mut raw_line)
+                .with_context(|| format!("log file unreadable: {}", log_file.display()))?;
+            if read == 0 {
+                break;
             }
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
             if let Some(stripped) = line.strip_prefix("checking ") {
-                current_file = Some(stripped.trim().to_string());
+                let file = stripped.trim();
+                in_selected_directory = path_within_filter(file, filter_dir_abs.as_deref());
+                current_file = Some(file.to_owned());
             }
-            if let Some(ref cur) = current_file
-                && !path_within_filter(cur, filter_dir_abs.as_deref())
-            {
+            if !in_selected_directory {
                 continue;
             }
 
-            if let Some((source, target, details, success)) = parse_conversion_line(line) {
+            if let Some((source, target, details, status)) = parse_conversion_line(line) {
                 if !path_within_filter(&source, filter_dir_abs.as_deref()) {
                     continue;
                 }
                 let source_is_modern = match source_has_modern_true_format(&source) {
                     Ok(v) => v,
                     Err(err) => {
-                        source_probe_errors.push((
-                            source.clone(),
-                            log_name.clone(),
-                            err.to_string(),
-                        ));
+                        record_probe_error((source.clone(), log_name.clone(), err.to_string()));
                         false
                     }
                 };
@@ -3005,15 +3154,11 @@ fn parse_logs(
                         .iter()
                         .any(|f| upper_target.contains(f) || upper_details.contains(f))
                 {
-                    results.push(LogConversionEntry {
+                    record_result(LogConversionEntry {
                         log: log_name.clone(),
                         source,
                         target,
-                        status: if success {
-                            "SUCCESS".to_string()
-                        } else {
-                            "FAILED".to_string()
-                        },
+                        status: status.to_owned(),
                         details,
                     });
                 }
@@ -3027,11 +3172,7 @@ fn parse_logs(
                     let source_is_modern = match source_has_modern_true_format(&source) {
                         Ok(v) => v,
                         Err(err) => {
-                            source_probe_errors.push((
-                                source.clone(),
-                                log_name.clone(),
-                                err.to_string(),
-                            ));
+                            record_probe_error((source.clone(), log_name.clone(), err.to_string()));
                             false
                         }
                     };
@@ -3045,7 +3186,7 @@ fn parse_logs(
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        results.push(LogConversionEntry {
+                        record_result(LogConversionEntry {
                             log: log_name.clone(),
                             source,
                             target: format!("CONVERTED TO {mid}"),
@@ -3084,68 +3225,16 @@ fn parse_logs(
                 } else {
                     "N/A".to_string()
                 };
-                if !uncertain_cases
-                    .iter()
-                    .any(|c| c.file == *cur && c.log == log_name)
-                {
-                    let stem = Path::new(cur)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let matching_folders = if log_dir_path.is_dir() {
-                        fs::read_dir(&log_dir_path)?
-                            .filter_map(Result::ok)
-                            .filter_map(|entry| {
-                                let p = entry.path();
-                                if p.is_dir()
-                                    && p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| n.contains(stem))
-                                {
-                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    uncertain_cases.push(LogUncertainEntry {
-                        file: cur.clone(),
-                        reason,
-                        probability: prob,
-                        log: log_name.clone(),
-                        matching_folders,
-                    });
+                let observation = LogUncertainEntry {
+                    file: cur.clone(),
+                    reason,
+                    probability: prob,
+                    log: log_name.clone(),
+                };
+                if seen_uncertain.insert(observation.clone()) {
+                    unique_uncertain.push(observation);
                 }
             }
-        }
-    }
-
-    let mut unique_results = Vec::new();
-    let mut seen_res = HashSet::new();
-    for r in results {
-        let key = (r.source.clone(), r.target.clone());
-        if seen_res.insert(key) {
-            unique_results.push(r);
-        }
-    }
-
-    let mut unique_uncertain = Vec::new();
-    let mut seen_unc = HashSet::new();
-    for c in uncertain_cases {
-        if seen_unc.insert(c.file.clone()) {
-            unique_uncertain.push(c);
-        }
-    }
-
-    let mut unique_probe_errors = Vec::new();
-    let mut seen_probe = HashSet::new();
-    for (source, log_name, detail) in source_probe_errors {
-        let key = (source.clone(), log_name.clone(), detail.clone());
-        if seen_probe.insert(key) {
-            unique_probe_errors.push((source, log_name, detail));
         }
     }
 
@@ -3162,9 +3251,6 @@ fn parse_logs(
                 c.probability,
                 c.log
             ));
-            if !c.matching_folders.is_empty() {
-                report.push_str(&format!("    FOLDERS: {}\n", c.matching_folders.join(", ")));
-            }
             report.push_str(&format!("{}\n", "-".repeat(40)));
         }
         report.push('\n');
@@ -3365,19 +3451,14 @@ fn main() -> Result<()> {
         foundation::batch_control::checkpoint().map_err(Into::into),
         args.print_integrity_json,
     )?;
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let output_report = if let Some(ref p) = args.output {
-        p.clone()
-    } else {
+    let output_report = args.output.clone().unwrap_or_else(|| {
         let log_dir = dev::infra::log_paths::unified_log_dir();
-        log_dir.join(format!("diagnostic_report_{timestamp}.txt"))
-    };
-    if let Some(parent) = output_report.parent() {
-        report_integrity_unavailable(
-            fs::create_dir_all(parent).context(IntegrityUnavailableReason::Report),
-            args.print_integrity_json,
-        )?;
-    }
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
+        log_dir.join(format!(
+            "diagnostic_report_{timestamp}_{}.txt",
+            std::process::id()
+        ))
+    });
 
     let mut report = String::new();
     report.push_str("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
@@ -3390,40 +3471,12 @@ fn main() -> Result<()> {
 
     let mut source_dir_context = None;
     let mut integrity_stats = None;
-    let session_audit_paths = args
-        .session_audit
-        .iter()
-        .map(|p| match p.canonicalize() {
-            Ok(c) => c,
-            Err(_) => p.clone(),
-        })
-        .collect::<Vec<_>>();
-    let mut bundle_log_dir = Some(dev::infra::log_paths::unified_log_dir());
-    let mut explicit_log_paths = None;
-
-    if !args.logs.is_empty() {
-        let mut files = Vec::new();
-        for p in &args.logs {
-            if p.is_file() {
-                files.push(match p.canonicalize() {
-                    Ok(c) => c,
-                    Err(_) => p.clone(),
-                });
-            }
-        }
-        if files.is_empty() {
-            let first_log = match args.logs[0].canonicalize() {
-                Ok(c) => c,
-                Err(_) => args.logs[0].clone(),
-            };
-            if first_log.is_dir() {
-                bundle_log_dir = Some(first_log);
-            }
-        } else {
-            explicit_log_paths = Some(files);
-            bundle_log_dir = None;
-        }
-    }
+    let bundle_log_dir = args
+        .logs
+        .is_empty()
+        .then(dev::infra::log_paths::unified_log_dir)
+        .filter(|dir| dir.is_dir());
+    let explicit_log_paths = (!args.logs.is_empty()).then_some(args.logs.as_slice());
 
     if let Some(ref verify_args) = args.verify {
         if (args.fast_img_photos_cleanup_recovery.is_some()
@@ -3477,39 +3530,35 @@ fn main() -> Result<()> {
                         &opt,
                         &mut report,
                         &args.mode,
-                        &session_audit_paths,
+                        &args.session_audit,
                         bundle_log_dir.as_deref(),
-                        explicit_log_paths.as_deref(),
+                        explicit_log_paths,
                     ),
                     args.print_integrity_json,
                 )?);
             }
         } else {
-            report.push_str(&format!(
-                "{} Error: Could not resolve paired directory for {}\n\n",
-                pick_symbol("❌", "[ERROR]"),
-                verify_args[0].display()
-            ));
+            return report_integrity_unavailable(
+                Err(anyhow::Error::new(
+                    IntegrityUnavailableReason::DirectoryPair,
+                )),
+                args.print_integrity_json,
+            );
         }
     }
 
-    let mut log_inputs = args
-        .logs
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>();
+    let mut log_inputs = args.logs.clone();
     if log_inputs.is_empty()
         && !args.fast_img_delivery
         && !args.fast_img_restore
         && let Some(ref dir) = bundle_log_dir
     {
-        log_inputs.push(dir.to_string_lossy().to_string());
+        log_inputs.push(dir.clone());
     }
 
     if !log_inputs.is_empty() {
-        let log_paths_buf = log_inputs.iter().map(PathBuf::from).collect::<Vec<_>>();
         let (conv_count, unc_count) = report_integrity_unavailable(
-            parse_logs(&log_paths_buf, &mut report, source_dir_context.as_deref()),
+            parse_logs(&log_inputs, &mut report, source_dir_context.as_deref()),
             args.print_integrity_json,
         )?;
         println!(
@@ -3525,7 +3574,8 @@ fn main() -> Result<()> {
         args.print_integrity_json,
     )?;
     report_integrity_unavailable(
-        fs::write(&output_report, &report).context(IntegrityUnavailableReason::Report),
+        publish_verification_report(&output_report, &report)
+            .context(IntegrityUnavailableReason::Report),
         args.print_integrity_json,
     )?;
     if args.print_integrity_summary {
@@ -3937,6 +3987,11 @@ mod tests {
             "EXPLAINED (1 fewer; all 1 listed below)"
         );
         stats.count_fully_explained = false;
+        stats.count_delta = 0;
+        assert_eq!(
+            integrity_count_status(&stats),
+            "MISMATCH (equal file counts, verification requirements unmet)"
+        );
         stats.count_delta = -3;
         assert_eq!(
             integrity_count_status(&stats),
@@ -3985,8 +4040,14 @@ mod tests {
         fs::write(temp.path().join("img_run_20260101.log"), "log").unwrap();
         fs::write(nested.join("vid_run_20260101.log"), "log").unwrap();
         fs::write(nested.join("img_trace.jsonl"), "{}\n").unwrap();
-        let paths = collect_bundle_run_logs(temp.path()).unwrap();
+        let selected = vec![temp.path().to_owned(), nested.join("img_trace.jsonl")];
+        let paths = collect_selected_logs(&selected, is_processor_run_log).unwrap();
         assert_eq!(paths.len(), 3);
+        let missing = temp.path().join("missing.log");
+        assert!(
+            collect_selected_logs(std::slice::from_ref(&missing), is_processor_run_log).is_err()
+        );
+        assert!(parse_logs(&[missing], &mut String::new(), None).is_err());
     }
 
     #[test]
@@ -4010,6 +4071,76 @@ mod tests {
         assert!(report.contains("MODERN TO LEGACY CONVERSIONS"));
         assert!(report.contains("LOOP INTENT EDGE CASES"));
         let _ = conv;
+    }
+
+    #[test]
+    fn log_diagnostics_keep_distinct_outcomes_and_read_only_terminal_status() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let media = temp.path().join("✅ > sample.avif");
+        fs::write(&media, b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00avif")?;
+        let file = media.display();
+        let first = temp.path().join("one");
+        let second = temp.path().join("two");
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        fs::write(
+            first.join("trace.log"),
+            format!(
+                "{file} → GIF (same details) ❌\n{file} → GIF (same details) ❌\n{file} → GIF (same details) ✅\n{file} → GIF (✅ in details)\n"
+            ),
+        )?;
+        fs::write(
+            second.join("trace.log"),
+            format!("{file} → GIF (same details) ❌\n"),
+        )?;
+        let mut report = String::new();
+        assert_eq!(
+            parse_logs(&[first, second], &mut report, Some(temp.path()))?,
+            (4, 0)
+        );
+        assert_eq!(report.matches("STATUS: SUCCESS").count(), 1);
+        assert_eq!(report.matches("STATUS: FAILED").count(), 2);
+        assert_eq!(report.matches("STATUS: UNKNOWN").count(), 1);
+        assert!(report.contains("one/trace.log") && report.contains("two/trace.log"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_diagnostics_keep_only_provable_deleted_sources() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("chosen");
+        let other = temp.path().join("chosen-sibling");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other)?;
+        std::os::unix::fs::symlink(&other, root.join("outside"))?;
+        std::os::unix::fs::symlink(other.join("absent"), root.join("dangling"))?;
+        let canonical = root.canonicalize()?;
+        let in_scope = |p: &Path| path_within_filter(p.to_str().unwrap(), Some(&canonical));
+        assert!(in_scope(&root.join("removed/nested.jpg")));
+        for unbound in [
+            other.join("removed.jpg"),
+            root.join("outside/removed.jpg"),
+            root.join("dangling/item.jpg"),
+            root.join("../chosen-sibling/removed.jpg"),
+            PathBuf::from("unbound-relative.jpg"),
+        ] {
+            assert!(!in_scope(&unbound), "{unbound:?}");
+        }
+        let log = temp.path().join("img_run_scope.log");
+        fs::write(
+            &log,
+            format!(
+                "checking {}/inside.jpg\nTree uncertain (inside)\nchecking {}/unrelated.jpg\nTree uncertain (outside)\n",
+                root.display(),
+                other.display()
+            ),
+        )?;
+        let mut report = String::new();
+        assert_eq!(parse_logs(&[log], &mut report, Some(&root))?, (0, 1));
+        assert!(report.contains("inside.jpg"));
+        assert!(!report.contains("unrelated.jpg"));
+        Ok(())
     }
 
     #[test]
@@ -4688,6 +4819,173 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert!(stats.has_warnings);
         assert!(!integrity_count_status(&stats).starts_with("MATCH"));
         assert!(!report.contains("INTEGRITY CHECKS CLEAN"));
+        for name in [" one.jpg", "ONE.jpg"] {
+            let renamed = output.join(name);
+            fs::rename(output.join("different.jpg"), &renamed)?;
+            let stats = run_integrity_check(
+                &source,
+                &output,
+                &mut String::new(),
+                "images_only",
+                &[],
+                None,
+                None,
+            )?;
+            assert_eq!((stats.matched, stats.ambiguous), (0, 1));
+            assert!(!integrity_count_status(&stats).starts_with("MATCH"));
+            fs::rename(&renamed, output.join("different.jpg"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standard_verification_requires_readable_selected_audits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let output = temp.path().join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let audit = temp.path().join("session.jsonl");
+        let check = |audits: &[PathBuf], logs: Option<&[PathBuf]>| {
+            run_integrity_check(
+                &source,
+                &output,
+                &mut String::new(),
+                "images_only",
+                audits,
+                None,
+                logs,
+            )
+        };
+        assert!(check(std::slice::from_ref(&audit), None).is_err());
+        fs::write(&audit, [0xff])?;
+        assert!(check(std::slice::from_ref(&audit), None).is_err());
+        assert!(check(&[], Some(std::slice::from_ref(&audit))).is_err());
+        for malformed in [
+            r#"{"event":"SESSION_STA"#,
+            r#" {"event":"ROUTED pipeline=image path=sample"#,
+            "ROUTED pipeline=image path=sample\nROUTED pipeline=video path=sample",
+        ] {
+            fs::write(&audit, malformed)?;
+            assert!(check(std::slice::from_ref(&audit), None).is_err());
+        }
+        fs::write(
+            &audit,
+            "{\"event\":\"SESSION_STARTED\"}\nROUTED pipeline=image path=sample\nROUTED pipeline=img path=sample\n",
+        )?;
+        assert!(!check(std::slice::from_ref(&audit), None)?.has_warnings);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_verifier_preserves_directory_aliases_only_on_input() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let selection = temp.path().join("selection");
+        let output = temp.path().join("output");
+        let target = temp.path().join("target");
+        fs::create_dir(&source)?;
+        fs::create_dir(&target)?;
+        fs::create_dir_all(output.join("album"))?;
+        let picture = target.join("picture.bin");
+        fs::write(&picture, b"\xff\xd8\xff\xe0synthetic")?;
+        symlink(&source, &selection)?;
+        symlink(&target, source.join("album"))?;
+        fs::copy(&picture, output.join("album/picture.jpg"))?;
+        let check_pair = |src: &Path, out: &Path| {
+            run_integrity_check(src, out, &mut String::new(), "images_only", &[], None, None)
+        };
+        let output_alias = temp.path().join("output-alias");
+        symlink(&output, &output_alias)?;
+        assert!(check_pair(&source, &output_alias).is_err());
+        assert!(check_pair(&selection, &source).is_err());
+        assert!(check_pair(&source, &target).is_err());
+        assert!(check_pair(&output, &output.join("album")).is_err());
+
+        let (_, output_snapshot) = collect_media_files(&output, "images_only")?;
+        fs::write(output.join("album/added"), b"external addition")?;
+        assert!(ScannedDirectory::verify_all(&output_snapshot).is_err());
+        fs::remove_file(output.join("album/added"))?;
+        let check = || {
+            run_integrity_check(
+                &selection,
+                &output,
+                &mut String::new(),
+                "images_only",
+                &[],
+                None,
+                None,
+            )
+        };
+
+        let stats = check()?;
+        assert_eq!(stats.matched, 1);
+        assert_eq!(stats.integrity_failures, 0);
+        assert_eq!(stats.source_total_size, picture.metadata()?.len());
+        let (_, directories) = collect_source_media_files(&selection, "images_only")?;
+
+        let other = temp.path().join("other");
+        fs::create_dir(&other)?;
+        fs::copy(&picture, other.join("picture.bin"))?;
+        fs::remove_file(source.join("album"))?;
+        symlink(&other, source.join("album"))?;
+        assert!(ScannedDirectory::verify_all(&directories).is_err());
+
+        symlink(&picture, source.join("leaf.jpg"))?;
+        assert!(check().is_err());
+        fs::remove_file(source.join("leaf.jpg"))?;
+        fs::remove_file(output.join("album/picture.jpg"))?;
+        fs::remove_dir(output.join("album"))?;
+        symlink(&target, output.join("album"))?;
+        assert!(check().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_verifier_rejects_linked_and_disappearing_media() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("out");
+        fs::create_dir(&root)?;
+        let outside = temp.path().join("outside.jpg");
+        fs::write(&outside, b"\xff\xd8\xff\xe0synthetic")?;
+        let candidate = root.join("output.jpg");
+        std::os::unix::fs::symlink(&outside, &candidate)?;
+        assert!(collect_media_files(&root, "images_only").is_err());
+        fs::remove_file(&candidate)?;
+        fs::copy(&outside, &candidate)?;
+        let (files, _) = collect_media_files(&root, "images_only")?;
+        assert_eq!(
+            verification_inventory_bytes(&files)?,
+            outside.metadata()?.len()
+        );
+        fs::remove_file(&candidate)?;
+        assert!(verification_inventory_bytes(&files).is_err());
+        std::os::unix::fs::symlink(&outside, &candidate)?;
+        assert!(verification_inventory_bytes(&files).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn report_publication_preserves_existing_files_and_completed_reports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let report = temp.path().join("reports/verification.txt");
+        publish_verification_report(&report, "first observation")?;
+        assert!(publish_verification_report(&report, "second observation").is_err());
+        let other = temp.path().join("alias.txt");
+        fs::hard_link(&report, &other)?;
+        assert!(publish_verification_report(&other, "changed").is_err());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("linked.txt");
+            std::os::unix::fs::symlink(&report, &link)?;
+            assert!(publish_verification_report(&link, "changed").is_err());
+            assert!(link.is_symlink());
+        }
+        assert_eq!(fs::read_to_string(report)?, "first observation");
         Ok(())
     }
 
@@ -5755,6 +6053,49 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert!(report.contains("\"nested/camera.JXL\": unknown (legacy manifest)"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn restore_inventory_rejects_in_scope_links_and_special_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let restored = temp.path().join("restored");
+        fs::create_dir(&source)?;
+        fs::create_dir(&restored)?;
+        let jpeg = restored.join("a.jpg");
+        let jxl = source.join("a.jxl");
+        fs::write(&jpeg, b"\xff\xd8\xff\xe0output")?;
+        fs::write(&jxl, b"\xff\x0asource")?;
+        fs::write(
+            restored.join(".mfb_restore_jpeg_manifest.tsv"),
+            format!(
+                "source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted\n612e6a786c\t612e6a7067\t{}\t{}\tfalse\n",
+                calculate_blake3_hash(&jxl)?,
+                calculate_blake3_hash(&jpeg)?,
+            ),
+        )?;
+        symlink(&jpeg, source.join("unadmitted.jpg"))?;
+        let check = |selection: &Path, single| {
+            run_fast_img_restore_check(selection, &restored, &mut String::new(), "jxl", single)
+        };
+        assert_eq!(integrity_count_status(&check(&source, false)?), "MATCH");
+        symlink(temp.path().join("missing"), restored.join("sibling.jpg"))?;
+        assert!(check(&source, false)?.has_warnings);
+        assert_eq!(integrity_count_status(&check(&jxl, true)?), "MATCH");
+        symlink(temp.path().join("missing"), restored.join("a.xmp"))?;
+        assert!(check(&jxl, true)?.has_warnings);
+        fs::remove_file(restored.join("a.xmp"))?;
+        let fifo = restored.join("a.xmp");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(check(&jxl, true)?.has_warnings);
+        Ok(())
+    }
+
     #[test]
     #[serial]
     fn test_fast_img_restore_check_rechecks_selected_deleted_source_and_current_jpeg_bytes()
@@ -6125,7 +6466,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         fs::write(&disguised_jpeg, b"\xff\xd8\xff\xe0jpeg").unwrap();
         fs::write(&fake_jpeg, b"not an image").unwrap();
 
-        let collected = collect_media_files(&source, "images_only").unwrap();
+        let (collected, _) = collect_media_files(&source, "images_only").unwrap();
         assert!(collected.contains_key("camera"));
         assert_eq!(
             collected.get("camera").unwrap(),

@@ -13,8 +13,9 @@ use crate::runtime_config::CachePolicy;
 
 mod state_location;
 pub use state_location::{
-    FormalStateMigrationReceipt, FormalStateRecoveryPreview, FormalStateRecoveryReceipt,
-    MissingCoreDatabase, formal_store_path_at, inspect_formal_state_recovery,
+    CoreBackupOrigin, FormalStateMigrationReceipt, FormalStateRecoveryPreview,
+    FormalStateRecoveryReceipt, MissingCoreDatabase, check_core_backup_origin,
+    formal_store_path_at, inspect_formal_state_recovery, is_core_root_receipt_name,
     migrate_formal_state_location, restore_formal_state_snapshot_to,
     verify_formal_store_connection,
 };
@@ -1679,7 +1680,7 @@ fn store_location(write: bool) -> Result<state_location::StoreLocation> {
     } else {
         crate::process_lock::inspect_mfb_root_path()?
     };
-    state_location::resolve(&root)
+    state_location::resolve(&root, write)
 }
 
 /// Resolve the same formal store path without creating its root or storage.

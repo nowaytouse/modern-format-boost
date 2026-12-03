@@ -23,7 +23,7 @@ pub mod planned_source;
 // Advisory discovery freshness, not a content hash or delivery proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CachedFileIdentity {
+pub(crate) struct CachedFileIdentity {
     size: u64,
     modified_time: SystemTime,
     #[cfg(unix)]
@@ -35,7 +35,7 @@ struct CachedFileIdentity {
 }
 
 impl CachedFileIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
@@ -65,26 +65,41 @@ pub struct DiscoveredSource {
     resolved: PathBuf,
     identity: CachedFileIdentity,
     content_blake3: blake3::Hash,
+    format: Option<crate::format_detect::FormatKind>,
 }
 
 impl DiscoveredSource {
     pub fn from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        Self::observe(path, metadata, false)
+    }
+
+    /// Observe the media header on the same open file used for the complete digest.
+    /// # Errors
+    /// Returns an error if the file changes or its contents cannot be read.
+    pub fn from_media_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        Self::observe(path, metadata, true)
+    }
+
+    fn observe(path: &Path, metadata: &fs::Metadata, probe_format: bool) -> io::Result<Self> {
         let resolved = fs::canonicalize(path)?;
         let identity = CachedFileIdentity::from_metadata(metadata)?;
-        let content_blake3 = Self::read_content_hash(path, &resolved, &identity)?;
+        let (content_blake3, format) =
+            Self::read_content(path, &resolved, &identity, probe_format)?;
         Ok(Self {
             path: path.to_path_buf(),
             resolved,
             identity,
             content_blake3,
+            format,
         })
     }
 
-    fn read_content_hash(
+    fn read_content(
         path: &Path,
         resolved: &Path,
         identity: &CachedFileIdentity,
-    ) -> io::Result<blake3::Hash> {
+        probe_format: bool,
+    ) -> io::Result<(blake3::Hash, Option<crate::format_detect::FormatKind>)> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -99,6 +114,15 @@ impl DiscoveredSource {
                 "Source changed before content observation",
             ));
         }
+        let format = if probe_format {
+            use std::io::Seek;
+            let kind = crate::format_detect::detect_open_format(path, &mut file)
+                .map_err(io::Error::other)?;
+            file.rewind()?;
+            Some(kind)
+        } else {
+            None
+        };
         let mut hasher = blake3::Hasher::new();
         let bytes = io::copy(&mut file, &mut hasher)?;
         if bytes != identity.size
@@ -110,12 +134,17 @@ impl DiscoveredSource {
                 "Source changed during content observation",
             ));
         }
-        Ok(hasher.finalize())
+        Ok((hasher.finalize(), format))
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[must_use]
+    pub const fn observed_format(&self) -> Option<crate::format_detect::FormatKind> {
+        self.format
     }
 
     #[must_use]
@@ -174,7 +203,7 @@ impl DiscoveredSource {
     /// Workers must still validate the actual input and final artifact they consume.
     pub fn verify_unchanged(&self) -> io::Result<()> {
         self.verify_discovery_metadata()?;
-        if Self::read_content_hash(&self.path, &self.resolved, &self.identity)?
+        if Self::read_content(&self.path, &self.resolved, &self.identity, false)?.0
             != self.content_blake3
         {
             return Err(io::Error::other(format!(
@@ -211,8 +240,8 @@ impl AdmittedImageFile {
     /// Returns an error if the file changed or cannot be read consistently.
     pub fn content_blake3(&self) -> io::Result<String> {
         let resolved = fs::canonicalize(&self.path)?;
-        DiscoveredSource::read_content_hash(&self.path, &resolved, &self.identity)
-            .map(|hash| hash.to_hex().to_string())
+        DiscoveredSource::read_content(&self.path, &resolved, &self.identity, false)
+            .map(|(hash, _)| hash.to_hex().to_string())
     }
 
     /// Check the discovery identity without following a new symlink at the source.

@@ -25,10 +25,16 @@ pub struct RoutingPlan {
     pub other_files: usize,
     pub selected_media_bytes: u64,
     pub entries: Vec<PlannedEntry>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub excluded_non_regular_count: usize,
     pub relationships: Vec<RelationshipObservation>,
     pub storage: StorageObservation,
     pub storage_scope: StorageScope,
     pub disk_admission: DiskAdmission,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// The minimum includes the selected media for all plans on this destination volume.
@@ -149,8 +155,34 @@ pub struct PlannedEntry {
     pub bytes: u64,
     pub content_blake3: String,
     pub xmp_xml: Option<XmpXmlObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub img_fidelity: Option<ImgFidelityPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_leaf_symlink: Option<bool>,
     pub action: &'static str,
     pub reason: &'static str,
+}
+
+/// Format-level constraints. The worker resolves compression, associated assets and actual routing.
+#[derive(Debug, Serialize)]
+pub struct ImgFidelityPlan {
+    source_format: foundation::format_detect::FormatKind,
+    source_semantics: img::lossless_converter::JxlSourceSemantics,
+}
+
+impl ImgFidelityPlan {
+    #[must_use]
+    pub fn from_scan(source: &foundation::batch::DiscoveredSource) -> Option<Self> {
+        let source_format = source
+            .observed_format()
+            .filter(|format| format.is_known_media())?;
+        let source_semantics =
+            img::lossless_converter::classify_jxl_source_semantics(&source_format.into(), None);
+        Some(Self {
+            source_format,
+            source_semantics,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,7 +196,7 @@ pub enum XmpXmlObservation {
 // Keep the additional XML work bounded even on a large sidecar inventory.
 const MAX_XMP_PREVIEW_FILES: usize = 128;
 
-/// Filename candidates with optional Live Photo identifier evidence.
+/// Filename candidates with optional metadata identifier evidence.
 /// These observations never authorize delivery or cleanup.
 #[derive(Debug, Serialize)]
 pub struct RelationshipObservation {
@@ -180,13 +212,13 @@ pub struct RelationshipObservation {
 
 // Bound ambiguous groups without hiding their full candidate counts.
 const MAX_RELATIONSHIP_CANDIDATES: usize = 64;
-const MAX_LIVE_PHOTO_PREVIEW_PAIRS: usize = 8;
-const MAX_LIVE_PHOTO_PREVIEW_TIME: Duration = Duration::from_secs(2);
+const MAX_IDENTIFIER_PREVIEW_PAIRS: usize = 8;
+const MAX_IDENTIFIER_PREVIEW_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct StemCandidates<'a> {
     image_count: usize,
-    videos: Vec<&'a PlannedEntry>,
+    videos: Vec<&'a Path>,
 }
 
 fn live_stem_key(path: &Path) -> Option<PathBuf> {
@@ -197,7 +229,7 @@ fn observe_relationship(
     kind: &'static str,
     source: &PlannedEntry,
     match_basis: &'static str,
-    candidates: &[&PlannedEntry],
+    candidates: &[&Path],
     ambiguous: bool,
 ) -> RelationshipObservation {
     RelationshipObservation {
@@ -214,7 +246,7 @@ fn observe_relationship(
         candidate_relative_paths: candidates
             .iter()
             .take(MAX_RELATIONSHIP_CANDIDATES)
-            .map(|entry| entry.relative_path.clone())
+            .map(|path| path.to_path_buf())
             .collect(),
         candidate_count: candidates.len(),
         candidates_truncated: candidates.len() > MAX_RELATIONSHIP_CANDIDATES,
@@ -223,16 +255,19 @@ fn observe_relationship(
 }
 
 fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservation> {
-    let mut by_filename = BTreeMap::new();
-    let mut by_stem: BTreeMap<PathBuf, Vec<&PlannedEntry>> = BTreeMap::new();
+    let xmp_matches = foundation::batch::planned_source::PlannedXmpIndex::new(
+        entries
+            .iter()
+            .filter(|item| item.route == ScanRoute::Sidecar)
+            .map(|item| item.relative_path.as_path()),
+        entries
+            .iter()
+            .filter(|item| matches!(item.route, ScanRoute::Image | ScanRoute::Video))
+            .map(|item| item.relative_path.as_path()),
+    );
     let mut live_by_stem: BTreeMap<PathBuf, StemCandidates<'_>> = BTreeMap::new();
     for entry in entries {
         if matches!(entry.route, ScanRoute::Image | ScanRoute::Video) {
-            by_filename.insert(entry.relative_path.as_path(), entry);
-            by_stem
-                .entry(entry.relative_path.with_extension(""))
-                .or_default()
-                .push(entry);
             let Some(stem) = live_stem_key(&entry.relative_path) else {
                 continue;
             };
@@ -240,34 +275,22 @@ fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservati
             if entry.route == ScanRoute::Image {
                 group.image_count += 1;
             } else {
-                group.videos.push(entry);
+                group.videos.push(&entry.relative_path);
             }
         }
     }
     let mut observations = Vec::new();
     for entry in entries {
-        let stem_path = entry.relative_path.with_extension("");
         match entry.route {
             ScanRoute::Sidecar => {
-                let exact = by_filename.get(stem_path.as_path());
-                if let Some(candidate) = exact {
-                    observations.push(observe_relationship(
-                        "xmp_filename",
-                        entry,
-                        "exact_filename",
-                        std::slice::from_ref(candidate),
-                        false,
-                    ));
-                } else {
-                    let candidates = by_stem.get(&stem_path).map_or(&[][..], Vec::as_slice);
-                    observations.push(observe_relationship(
-                        "xmp_filename",
-                        entry,
-                        "same_directory_stem",
-                        candidates,
-                        false,
-                    ));
-                }
+                let (candidates, ambiguous) = xmp_matches.media_candidates(&entry.relative_path);
+                observations.push(observe_relationship(
+                    "xmp_filename",
+                    entry,
+                    "adjacent_xmp_name",
+                    candidates,
+                    ambiguous,
+                ));
             }
             ScanRoute::Image => {
                 if let Some(group) =
@@ -289,58 +312,104 @@ fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservati
     observations
 }
 
-fn enrich_live_photo_relationships(
+fn enrich_relationships(
     observations: &mut [RelationshipObservation],
     scanned: &[ScanEntry],
-    probe: impl Fn(&Path, &Path, Instant) -> LivePhotoIdentifierEvidence,
+    entries: &[PlannedEntry],
+    probe_live_photo: impl Fn(&Path, &Path, Instant) -> LivePhotoIdentifierEvidence,
+    probe_xmp: impl Fn(&Path, &Path, Instant) -> Option<bool>,
 ) {
-    let mut candidates = observations
-        .iter_mut()
-        .filter(|item| item.kind == "live_photo_filename" && item.status == "candidate")
-        .take(MAX_LIVE_PHOTO_PREVIEW_PAIRS)
-        .peekable();
-    if candidates.peek().is_none() {
+    if !observations.iter().any(|item| item.status == "candidate") {
         return;
     }
     let sources: BTreeMap<_, _> = scanned
         .iter()
         .map(|entry| (entry.relative_path.as_path(), &entry.source))
         .collect();
-    let deadline = Instant::now() + MAX_LIVE_PHOTO_PREVIEW_TIME;
-    for observation in candidates {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let (Some(image), Some(video)) = (
-            sources.get(observation.source_relative_path.as_path()),
-            observation
-                .candidate_relative_paths
-                .first()
-                .and_then(|candidate| sources.get(candidate.as_path())),
-        ) else {
-            continue;
-        };
-        let metadata_current = || {
-            image.verify_discovery_metadata().is_ok() && video.verify_discovery_metadata().is_ok()
-        };
-        let evidence = if metadata_current() {
-            let evidence = probe(image.path(), video.path(), deadline);
-            if metadata_current() {
-                evidence
-            } else {
-                LivePhotoIdentifierEvidence::Unavailable
+    let checked_sidecars: std::collections::BTreeSet<_> = entries
+        .iter()
+        .filter(|entry| entry.xmp_xml == Some(XmpXmlObservation::Checked))
+        .map(|entry| entry.relative_path.as_path())
+        .collect();
+    let deadline = Instant::now() + MAX_IDENTIFIER_PREVIEW_TIME;
+    let mut remaining = MAX_IDENTIFIER_PREVIEW_PAIRS;
+    // Live Photo keeps its existing priority. Both kinds share the same total budget.
+    for kind in ["live_photo_filename", "xmp_filename"] {
+        let candidates = observations
+            .iter_mut()
+            .filter(|item| {
+                item.kind == kind
+                    && item.status == "candidate"
+                    && (kind != "xmp_filename"
+                        || checked_sidecars.contains(item.source_relative_path.as_path()))
+            })
+            .take(remaining);
+        for observation in candidates {
+            if Instant::now() >= deadline {
+                return;
             }
-        } else {
-            LivePhotoIdentifierEvidence::Unavailable
-        };
-        observation.match_basis = "apple_content_identifier";
-        observation.status = match evidence {
-            LivePhotoIdentifierEvidence::Match => "identifier_match",
-            LivePhotoIdentifierEvidence::Mismatch => "identifier_mismatch",
-            LivePhotoIdentifierEvidence::Unavailable => "identifier_unavailable",
-        };
-        observation.verified = evidence == LivePhotoIdentifierEvidence::Match;
+            let (Some(first), Some(second)) = (
+                sources.get(observation.source_relative_path.as_path()),
+                observation
+                    .candidate_relative_paths
+                    .first()
+                    .and_then(|path| sources.get(path.as_path())),
+            ) else {
+                continue;
+            };
+            remaining -= 1;
+            let current = || {
+                [first, second].into_iter().all(|source| {
+                    std::fs::symlink_metadata(source.path())
+                        .is_ok_and(|metadata| metadata.is_file())
+                        && source.verify_discovery_metadata().is_ok()
+                })
+            };
+            if kind == "xmp_filename" {
+                if current()
+                    && let Some(equal) = probe_xmp(first.path(), second.path(), deadline)
+                    && current()
+                {
+                    observation.match_basis = "xmp_document_id";
+                    observation.status = if equal {
+                        "document_id_text_match"
+                    } else {
+                        "document_id_text_differ"
+                    };
+                }
+            } else {
+                let evidence = if current() {
+                    let observed = probe_live_photo(first.path(), second.path(), deadline);
+                    if current() {
+                        observed
+                    } else {
+                        LivePhotoIdentifierEvidence::Unavailable
+                    }
+                } else {
+                    LivePhotoIdentifierEvidence::Unavailable
+                };
+                observation.match_basis = "apple_content_identifier";
+                observation.status = match evidence {
+                    LivePhotoIdentifierEvidence::Match => "identifier_match",
+                    LivePhotoIdentifierEvidence::Mismatch => "identifier_mismatch",
+                    LivePhotoIdentifierEvidence::Unavailable => "identifier_unavailable",
+                };
+                observation.verified = evidence == LivePhotoIdentifierEvidence::Match;
+            }
+        }
     }
+}
+
+fn verify_scanned_sources(scanned: &[ScanEntry]) -> Result<()> {
+    for entry in scanned {
+        entry.source.verify_discovery_metadata().with_context(|| {
+            format!(
+                "preflight source changed before plan publication: {}",
+                entry.source.path().display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl RoutingPlan {
@@ -357,7 +426,13 @@ impl RoutingPlan {
         let mut remaining_xmp_files = MAX_XMP_PREVIEW_FILES;
         let mut remaining_xmp_bytes = MAX_XMP_PREVIEW_BYTES;
         for entry in &scan.entries {
+            let leaf_link = entry.selected
+                && matches!(entry.route, ScanRoute::Image | ScanRoute::Video)
+                && foundation::conversion::input_file_is_symlink(entry.source.path())?;
             let (action, reason) = match (entry.route, entry.selected) {
+                (ScanRoute::Image | ScanRoute::Video, true) if leaf_link => {
+                    ("retain", "source_leaf_symlink")
+                }
                 (ScanRoute::Image, true) => (SUBMIT_IMG, "content_routed_to_image_worker"),
                 (ScanRoute::Video, true) => (SUBMIT_VID, "content_routed_to_video_worker"),
                 (ScanRoute::Image | ScanRoute::Video, false) => {
@@ -403,6 +478,12 @@ impl RoutingPlan {
                 bytes: entry.source.bytes(),
                 content_blake3: entry.source.content_blake3(),
                 xmp_xml,
+                img_fidelity: if action == SUBMIT_IMG {
+                    ImgFidelityPlan::from_scan(&entry.source)
+                } else {
+                    None
+                },
+                source_leaf_symlink: leaf_link.then_some(true),
                 action,
                 reason,
             });
@@ -432,7 +513,14 @@ impl RoutingPlan {
             "preflight inventory categories do not reconcile"
         );
         let mut relationships = filename_relationships(&entries);
-        enrich_live_photo_relationships(&mut relationships, &scan.entries, inspect_identifier_pair);
+        enrich_relationships(
+            &mut relationships,
+            &scan.entries,
+            &entries,
+            inspect_identifier_pair,
+            foundation::metadata::compare_xmp_document_ids,
+        );
+        verify_scanned_sources(&scan.entries)?;
         scan.verify_directories()?;
         Ok(Self {
             input: input.to_path_buf(),
@@ -446,6 +534,7 @@ impl RoutingPlan {
             other_files: scan.other_count,
             selected_media_bytes: scan.media_total_size,
             entries,
+            excluded_non_regular_count: scan.excluded_non_regular_count,
             relationships,
             storage: StorageObservation::default(),
             disk_admission: DiskAdmission::Unknown,
@@ -564,6 +653,37 @@ impl WorkerObservation {
 }
 
 impl PreflightReport {
+    /// The native inspector accepts one input, up to 2,000 detail rows and 1 MiB.
+    /// Oversize snapshots retain the totals computed from the entire inventory.
+    pub fn into_inspector_json(mut self) -> Result<Vec<u8>> {
+        ensure!(
+            self.plans.len() == 1,
+            "the routing inspector requires one input"
+        );
+        let mut buffer = vec![0; 1_048_576];
+        let mut writer = std::io::Cursor::new(buffer.as_mut_slice());
+        if self.plans[0].entries.len() <= 2_000 {
+            match serde_json::to_writer(&mut writer, &self) {
+                Ok(()) => {
+                    let used = usize::try_from(writer.position())?;
+                    buffer.truncate(used);
+                    return Ok(buffer);
+                }
+                Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.schema_version = 10;
+        self.scope = "launcher_routing_overview";
+        self.plans[0].entries.clear();
+        self.plans[0].relationships.clear();
+        writer.set_position(0);
+        serde_json::to_writer(&mut writer, &self).context("encode bounded routing overview")?;
+        let used = usize::try_from(writer.position())?;
+        buffer.truncate(used);
+        Ok(buffer)
+    }
+
     pub fn new(
         mut plans: Vec<RoutingPlan>,
         workers: Vec<WorkerObservation>,
@@ -607,8 +727,33 @@ impl PreflightReport {
                 }
             }
         }
+        let has_xmp_document_id = plans.iter().any(|plan| {
+            plan.relationships
+                .iter()
+                .any(|item| item.match_basis == "xmp_document_id")
+        });
+        let has_img_fidelity = plans.iter().any(|plan| {
+            plan.entries
+                .iter()
+                .any(|entry| entry.img_fidelity.is_some())
+        });
+        let reports_leaf_links = plans.iter().any(|plan| {
+            plan.entries
+                .iter()
+                .any(|entry| entry.source_leaf_symlink == Some(true))
+        });
         Ok(Self {
-            schema_version: 8,
+            schema_version: if plans.iter().any(|plan| plan.excluded_non_regular_count > 0) {
+                14
+            } else if has_xmp_document_id {
+                13
+            } else if has_img_fidelity {
+                12
+            } else if reports_leaf_links {
+                11
+            } else {
+                9
+            },
             scope: "launcher_routing_snapshot",
             read_only: true,
             execution_started: false,
@@ -771,10 +916,70 @@ mod tests {
             selected: false,
             bytes: 1,
             content_blake3: blake3::hash(b"x").to_hex().to_string(),
+            img_fidelity: None,
             xmp_xml: None,
+            source_leaf_symlink: None,
             action: "retain",
             reason: "synthetic_inventory",
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routing_distinguishes_media_leaf_links_from_directory_aliases() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("real");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("regular.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        symlink(dir.join("regular.jpg"), dir.join("linked.jpg"))?;
+        let alias = tmp.path().join("alias");
+        symlink(&dir, &alias)?;
+        let plan = RoutingPlan::inspect(&alias, None, ProcessingFilter::ImagesOnly, true)?;
+        assert_eq!(plan.selected_images, 2);
+        for entry in &plan.entries {
+            if entry.relative_path == Path::new("linked.jpg") {
+                assert_eq!(entry.source_leaf_symlink, Some(true));
+                assert_eq!(
+                    (entry.action, entry.reason),
+                    ("retain", "source_leaf_symlink")
+                );
+            } else {
+                assert_eq!(entry.relative_path, Path::new("regular.jpg"));
+                assert_eq!(entry.source_leaf_symlink, None);
+                assert_eq!(entry.action, SUBMIT_IMG);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_keeps_complete_counts_at_row_and_byte_limits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (rows, name_length, overview) in
+            [(2_000, 4, false), (2_001, 4, true), (1_000, 1_000, true)]
+        {
+            let mut plan = RoutingPlan::inspect(temp.path(), None, ProcessingFilter::Both, true)?;
+            plan.files_discovered = rows;
+            plan.other_files = rows;
+            let prefix = "a".repeat(name_length);
+            plan.entries = (0..rows)
+                .map(|i| planned(format!("{prefix}{i}"), ScanRoute::CopyOnly))
+                .collect();
+            let bytes = PreflightReport::new(vec![plan], vec![], || unreachable!())?
+                .into_inspector_json()?;
+            assert!(bytes.len() <= 1_048_576);
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["schema_version"], if overview { 10 } else { 9 });
+            let plan = &json["plans"][0];
+            assert_eq!(plan["files_discovered"], rows);
+            assert_eq!(plan["other_files"], rows);
+            assert_eq!(
+                plan["entries"].as_array().unwrap().len(),
+                if overview { 0 } else { rows }
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -816,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn sidecars_use_exact_names_before_same_directory_stems() -> Result<()> {
+    fn sidecars_use_the_same_names_and_ambiguity_rules_as_worker_admission() -> Result<()> {
         let entries = vec![
             planned("one/photo.jpg", ScanRoute::Image),
             planned("one/photo.png", ScanRoute::Image),
@@ -834,15 +1039,16 @@ mod tests {
         ];
         let observations = filename_relationships(&entries);
         assert_eq!(observations.len(), 7);
-        assert_eq!(observations[0].match_basis, "exact_filename");
-        assert_eq!(observations[0].status, "candidate");
+        assert_eq!(observations[0].match_basis, "adjacent_xmp_name");
+        assert_eq!(observations[0].status, "ambiguous");
         assert_eq!(
             observations[0].candidate_relative_paths,
             [PathBuf::from("one/photo.jpg")]
         );
         assert_eq!(observations[1].status, "ambiguous");
         assert_eq!(observations[1].candidate_count, 2);
-        assert_eq!(observations[2].status, "unmatched");
+        assert_eq!(observations[2].status, "ambiguous");
+        assert_eq!(observations[2].candidate_count, 2);
         assert_eq!(
             observations[3].candidate_relative_paths,
             [PathBuf::from("two/photo.jpg")]
@@ -865,6 +1071,34 @@ mod tests {
             "one/\u{56fe}\u{50cf}\n\".xmp"
         );
         Ok(())
+    }
+
+    #[test]
+    fn xmp_index_keeps_compound_and_stem_collisions_and_handles_directory_case() {
+        let entries = [
+            planned("a/VÍDEO.MP4", ScanRoute::Video),
+            planned("a/vídeo.mp4.jpg", ScanRoute::Image),
+            planned("a/Vídeo.Mp4.XMP", ScanRoute::Sidecar),
+            planned("A/Vídeo.mp4", ScanRoute::Video),
+            planned("A/vídeo.mp4.xmp", ScanRoute::Sidecar),
+            planned("b/CLIP", ScanRoute::Video),
+            planned("b/clip.xmp", ScanRoute::Sidecar),
+        ];
+        let groups = filename_relationships(&entries);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].status, "ambiguous");
+        assert_eq!(
+            groups[0].candidate_relative_paths,
+            [
+                entries[0].relative_path.clone(),
+                entries[1].relative_path.clone()
+            ]
+        );
+        for candidate in &groups[1..] {
+            assert_eq!(candidate.status, "candidate");
+            assert_eq!(candidate.candidate_count, 1);
+        }
+        assert!(groups.iter().all(|group| !group.verified));
     }
 
     #[test]
@@ -920,11 +1154,83 @@ mod tests {
     }
 
     #[test]
+    fn xmp_preview_requires_unique_checked_current_inputs_and_never_proves_ownership() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::write(
+                temp.path().join(format!("{name}.jpg")),
+                b"\xff\xd8\xff\xe0synthetic",
+            )?;
+            fs::write(
+                temp.path().join(format!("{name}.xmp")),
+                if name == "d" { "<bad>" } else { "<x/>" },
+            )?;
+        }
+        fs::write(temp.path().join("e.jpg.xmp"), "<x/>")?;
+        let scan = inspect_content(temp.path(), ProcessingFilter::Both)?;
+        verify_scanned_sources(&scan.entries)?;
+        let entries: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut planned = planned(
+                    entry.relative_path.to_string_lossy().into_owned(),
+                    entry.route,
+                );
+                if entry.route == ScanRoute::Sidecar {
+                    planned.xmp_xml = Some(if entry.source.validate_xmp_xml().is_ok() {
+                        XmpXmlObservation::Checked
+                    } else {
+                        XmpXmlObservation::Rejected
+                    });
+                }
+                planned
+            })
+            .collect();
+        let mut observations = filename_relationships(&entries);
+        enrich_relationships(
+            &mut observations,
+            &scan.entries,
+            &entries,
+            |_, _, _| unreachable!(),
+            |sidecar, media, _| {
+                if sidecar.ends_with("c.xmp") {
+                    fs::write(media, b"changed during probe").unwrap();
+                }
+                assert!(
+                    !sidecar.ends_with("d.xmp")
+                        && !sidecar.ends_with("e.xmp")
+                        && !sidecar.ends_with("e.jpg.xmp")
+                );
+                Some(!sidecar.ends_with("b.xmp"))
+            },
+        );
+        let statuses: BTreeMap<_, _> = observations
+            .iter()
+            .map(|item| (item.source_relative_path.as_path(), item.status))
+            .collect();
+        for (name, status) in [
+            ("a", "document_id_text_match"),
+            ("b", "document_id_text_differ"),
+            ("c", "candidate"),
+            ("d", "candidate"),
+            ("e", "ambiguous"),
+            ("e.jpg", "ambiguous"),
+        ] {
+            assert_eq!(statuses[Path::new(&format!("{name}.xmp"))], status);
+        }
+        assert!(observations.iter().all(|item| !item.verified));
+        assert!(verify_scanned_sources(&scan.entries).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn live_photo_preview_limits_probes_and_rejects_stale_evidence() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut scanned = Vec::new();
         let mut entries = Vec::new();
-        for index in 0..=MAX_LIVE_PHOTO_PREVIEW_PAIRS {
+        for index in 0..=MAX_IDENTIFIER_PREVIEW_PAIRS {
             for (extension, route) in [("jpg", ScanRoute::Image), ("mov", ScanRoute::Video)] {
                 let relative = format!("pair{index}.{extension}");
                 let path = temp.path().join(&relative);
@@ -942,24 +1248,47 @@ mod tests {
                 entries.push(planned(relative, route));
             }
         }
-        let mut observations = filename_relationships(&entries);
-        enrich_live_photo_relationships(&mut observations, &scanned, |_, motion, _| {
-            if motion.ends_with("pair0.mov") {
-                fs::write(motion, b"intentionally changed synthetic input").unwrap();
-            }
-            LivePhotoIdentifierEvidence::Match
+        let sidecar = temp.path().join("pair0.jpg.xmp");
+        fs::write(&sidecar, "<x/>")?;
+        scanned.push(ScanEntry {
+            relative_path: "pair0.jpg.xmp".into(),
+            route: ScanRoute::Sidecar,
+            selected: false,
+            source: foundation::batch::DiscoveredSource::from_metadata(
+                &sidecar,
+                &fs::metadata(&sidecar)?,
+            )?,
         });
+        let mut entry = planned("pair0.jpg.xmp", ScanRoute::Sidecar);
+        entry.xmp_xml = Some(XmpXmlObservation::Checked);
+        entries.insert(0, entry);
+        let mut observations = filename_relationships(&entries);
+        enrich_relationships(
+            &mut observations,
+            &scanned,
+            &entries,
+            |_, motion, _| {
+                if motion.ends_with("pair0.mov") {
+                    fs::write(motion, b"intentionally changed synthetic input").unwrap();
+                }
+                LivePhotoIdentifierEvidence::Match
+            },
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(observations[0].kind, "xmp_filename");
+        assert_eq!(observations[0].status, "candidate");
+        let observations = &observations[1..];
         assert_eq!(observations[0].status, "identifier_unavailable");
         assert!(!observations[0].verified);
-        for observation in &observations[1..MAX_LIVE_PHOTO_PREVIEW_PAIRS] {
+        for observation in &observations[1..MAX_IDENTIFIER_PREVIEW_PAIRS] {
             assert_eq!(observation.status, "identifier_match");
             assert!(observation.verified);
         }
         assert_eq!(
-            observations[MAX_LIVE_PHOTO_PREVIEW_PAIRS].status,
+            observations[MAX_IDENTIFIER_PREVIEW_PAIRS].status,
             "candidate"
         );
-        assert!(!observations[MAX_LIVE_PHOTO_PREVIEW_PAIRS].verified);
+        assert!(!observations[MAX_IDENTIFIER_PREVIEW_PAIRS].verified);
         Ok(())
     }
 
@@ -980,7 +1309,8 @@ mod tests {
             planned(sidecar.clone(), ScanRoute::Sidecar),
         ];
         let observations = filename_relationships(&entries);
-        assert_eq!(observations[0].candidate_relative_paths, [media]);
+        assert_eq!(observations[0].status, "unmatched");
+        assert!(observations[0].candidate_relative_paths.is_empty());
         assert_eq!(observations[0].source_relative_path, sidecar);
         assert!(serde_json::to_value(&observations).is_err());
     }
@@ -1016,7 +1346,16 @@ mod tests {
             Ok(temp.path().join("absent-scratch"))
         })?;
         let document = serde_json::to_value(report)?;
-        assert_eq!(document["schema_version"], 8);
+        assert_eq!(document["schema_version"], 12);
+        assert_eq!(
+            document["plans"][0]["entries"][2]["img_fidelity"],
+            serde_json::json!({"source_format": "jpeg", "source_semantics": "jpeg_reconstruction"})
+        );
+        assert!(
+            document["plans"][0]["entries"][0]
+                .get("img_fidelity")
+                .is_none()
+        );
         assert_eq!(document["plans"][0]["disk_admission"]["status"], "unknown");
         assert_eq!(document["plans"][0]["storage_scope"], "output");
         assert_eq!(document["scratch_storage"]["status"], "unknown");
@@ -1268,6 +1607,28 @@ mod tests {
                 RoutingPlan::inspect(temp.path(), None, ProcessingFilter::Both, false).is_err()
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_counts_special_entries_without_blocking_media() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let fifo = temp.path().join("pending.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        let _socket = std::os::unix::net::UnixListener::bind(temp.path().join("pending.socket"))?;
+        symlink(&fifo, temp.path().join("fifo-link"))?;
+        fs::write(temp.path().join("image.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        let plan = RoutingPlan::inspect(temp.path(), None, ProcessingFilter::Both, false)?;
+        assert_eq!((plan.files_discovered, plan.selected_images), (1, 1));
+        assert_eq!(plan.excluded_non_regular_count, 3);
+        assert!(fifo.exists());
         Ok(())
     }
 }

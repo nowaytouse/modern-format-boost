@@ -129,6 +129,14 @@ struct Args {
     #[arg(long, conflicts_with_all = ["dry_run", "watch"])]
     plan_json: bool,
 
+    /// Use the bounded report consumed by the standard native routing inspector.
+    #[arg(long, hide = true, requires = "plan_json")]
+    inspector_view: bool,
+
+    /// Explicitly inspect this saved Photos task's originals from the manual preview.
+    #[arg(long, hide = true, value_name = "SAVED_OUTPUT", requires_all = ["plan_json", "shortest_path"])]
+    inspect_saved_photos: Option<PathBuf>,
+
     /// Update old Fast IMG recovery records without processing media or opening Photos.
     #[arg(long, conflicts_with_all = [
         "plan_json", "dry_run", "watch", "output", "backup", "archive", "shortest_path",
@@ -994,8 +1002,9 @@ fn run_scheduled_workers(
     error_mode: BatchErrorMode,
     (image_error_mode, video_error_mode): (BatchErrorMode, BatchErrorMode),
     summary: &mut PipelineSummary,
-) -> Result<Option<anyhow::Error>> {
+) -> Result<(Option<anyhow::Error>, bool)> {
     let dry_run = args.dry_run;
+    let mut reported_conversion = false;
     let mut first_error = None;
     for command in commands {
         update_terminal_title(started.elapsed());
@@ -1017,6 +1026,8 @@ fn run_scheduled_workers(
                 print_batch_result(media, &stats, dry_run);
                 let child_exit_code = stats.exit_code;
                 let child_failed = stats.failed;
+                let child_reported_conversion =
+                    media.is_some() && stats.counts_complete() && stats.succeeded > 0;
                 let child_counts_complete = stats.counts_complete();
                 let child_pending = stats.unprocessed;
                 // Local GIF counts are emitted only after every file and the input directory
@@ -1036,6 +1047,7 @@ fn run_scheduled_workers(
                     summary.vid = stats;
                 }
                 inventory?;
+                reported_conversion |= child_reported_conversion;
                 if !dry_run
                     && media.is_some()
                     && command.args.first().is_some_and(|action| action == "run")
@@ -1097,12 +1109,29 @@ fn run_scheduled_workers(
                 if err.is::<WorkerAdmissionStopped>() {
                     return Err(err);
                 }
+                if err.is::<dev::app::worker::FileAdmissionRejected>()
+                    && let Some(media) = media
+                {
+                    let stats = ProcessorStats::prelaunch_rejection();
+                    print_batch_result(Some(media), &stats, dry_run);
+                    media.record(summary, &stats);
+                    let input = command.sources[0].path();
+                    let detail = format!("{}: {err:#}", input.display());
+                    eprintln!("[FAIL] {detail}");
+                    summary.failed_file_names.push(detail);
+                    if command_error_mode.is_fail_fast() {
+                        return Err(err);
+                    }
+                    first_error.get_or_insert(err);
+                    continue;
+                }
                 print_batch_launch_error(media, dry_run);
                 if let Some(media) = media {
                     media.record(
                         summary,
                         &ProcessorStats {
-                            exit_code: 2,
+                            // A launch/stream error carries no observed process status.
+                            exit_code: -1,
                             ..ProcessorStats::default()
                         },
                     );
@@ -1120,7 +1149,7 @@ fn run_scheduled_workers(
             }
         }
     }
-    Ok(first_error)
+    Ok((first_error, reported_conversion))
 }
 
 fn child_failure_should_abort(mode: BatchErrorMode, exit_code: i32, failed: usize) -> bool {
@@ -1152,6 +1181,12 @@ fn batch_result_line(media: &str, stats: &ProcessorStats) -> String {
         .as_object_mut()
         .expect("processor history counts object");
     payload.remove("active");
+    if stats.only_prelaunch_rejections {
+        payload.insert(
+            "admission".to_owned(),
+            serde_json::json!("rejected_before_spawn"),
+        );
+    }
     payload.insert("schema_version".to_owned(), serde_json::json!(1));
     payload.insert("media".to_owned(), serde_json::json!(media));
     format!("MFB_BATCH_RESULT={counts}")
@@ -1492,10 +1527,10 @@ fn bind_scanned_sources(
 
     let mut image_sources = std::collections::HashMap::new();
     let mut video_sources = std::collections::HashMap::new();
-    let mut xmp_sources = PlannedXmpIndex::default();
+    let mut xmp_sources = std::collections::HashMap::new();
     for entry in &scan.entries {
         if entry.route == ScanRoute::Sidecar {
-            xmp_sources.insert(&entry.source);
+            xmp_sources.insert(entry.source.path(), &entry.source);
         }
         if !entry.selected {
             continue;
@@ -1519,6 +1554,13 @@ fn bind_scanned_sources(
     if image_sources.is_empty() && video_sources.is_empty() {
         return Ok(Vec::new());
     }
+    let xmp_index = PlannedXmpIndex::new(
+        xmp_sources.keys().copied(),
+        scan.entries
+            .iter()
+            .filter(|entry| matches!(entry.route, ScanRoute::Image | ScanRoute::Video))
+            .map(|entry| entry.source.path()),
+    );
     commands
         .into_iter()
         .map(|mut command| {
@@ -1538,22 +1580,17 @@ fn bind_scanned_sources(
                     input.display()
                 )
             })?;
-            let xmp_claim = if command.pipeline_label() == "IMG" {
-                Some(if scan.source_root.is_some() {
-                    xmp_sources.encode_for(input)?
-                } else {
-                    encode_single_source_xmp(input)?
-                })
+            let xmp_claim = if scan.source_root.is_some() {
+                xmp_index.encode_for(input, &xmp_sources)?
             } else {
-                None
+                encode_single_source_xmp(input)?
             };
             command.args.extend([
                 "--planned-source".to_owned(),
                 PlannedSource::encode(source)?,
+                "--planned-xmp".to_owned(),
+                xmp_claim,
             ]);
-            if let Some(xmp_claim) = xmp_claim {
-                command.args.extend(["--planned-xmp".to_owned(), xmp_claim]);
-            }
             Ok(command.with_sources(vec![source.clone()]))
         })
         .collect()
@@ -1611,6 +1648,13 @@ fn plan_routed_pipeline_commands_unbound(
     Ok(commands)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputWorkerOutcome {
+    Incomplete,
+    NoConversion,
+    ReportedConversion,
+}
+
 enum AdjacentVerification {
     Verified,
     NoOutputRequired,
@@ -1623,12 +1667,25 @@ fn run_post_adjacent_steps(
     session: &AppSession,
     scan: &ContentScan,
     summary: &mut PipelineSummary,
+    reported_conversion: bool,
 ) -> Result<AdjacentVerification> {
     foundation::batch_control::checkpoint()?;
     let target = args.inputs.first().context("input required")?;
     let output = adjacent_output_dir(args);
     let selected = scan.img_count > 0 || scan.vid_count > 0;
     if output_resource_check_dir(&output)? != output {
+        if reported_conversion {
+            if scan.img_count > 0 {
+                summary.img.converted_bytes_invalid = true;
+            }
+            if scan.vid_count > 0 {
+                summary.vid.converted_bytes_invalid = true;
+            }
+            bail!(
+                "worker reported a conversion but the expected output directory is missing: {}",
+                output.display()
+            );
+        }
         return Ok(if selected {
             AdjacentVerification::MissingOutput
         } else {
@@ -1683,7 +1740,7 @@ fn finish_standard_workers(
     session: Option<&AppSession>,
     plans: &[Args],
     scans: &[ContentScan],
-    completed_workers: &[bool],
+    completed_workers: &[InputWorkerOutcome],
     summary: &mut PipelineSummary,
     error_mode: BatchErrorMode,
 ) -> Result<()> {
@@ -1692,11 +1749,11 @@ fn finish_standard_workers(
         plans.len() == scans.len() && plans.len() == completed_workers.len(),
         "standard finalization scope does not match inventory and worker outcomes"
     );
-    let mut incomplete = completed_workers.contains(&false);
+    let mut incomplete = completed_workers.contains(&InputWorkerOutcome::Incomplete);
     let mut first_error = None;
     let outcome = (|| {
         for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
-            if plan.in_place || !completed_workers[index] {
+            if plan.in_place || completed_workers[index] == InputWorkerOutcome::Incomplete {
                 continue;
             }
             let scoped = input_audit_session(session, index, plans.len());
@@ -1706,7 +1763,14 @@ fn finish_standard_workers(
             if !fs::metadata(&plan.inputs[0])?.is_dir() {
                 continue;
             }
-            match run_post_adjacent_steps(plan, project_root, session, scan, summary) {
+            match run_post_adjacent_steps(
+                plan,
+                project_root,
+                session,
+                scan,
+                summary,
+                completed_workers[index] == InputWorkerOutcome::ReportedConversion,
+            ) {
                 Ok(AdjacentVerification::MissingOutput) => incomplete = true,
                 Ok(AdjacentVerification::Verified | AdjacentVerification::NoOutputRequired) => {}
                 Err(error) => {
@@ -3635,14 +3699,16 @@ fn run_drag_drop_inner(
                     (image_error_mode, video_error_mode),
                     &mut summary,
                 );
-                let recoverable = match outcome {
-                    Ok(recoverable) => recoverable,
+                let (recoverable, reported_conversion) = match outcome {
+                    Ok(group) => group,
                     Err(cause) => {
                         if let Some(session) = session {
                             let remaining = pending.chain(groups.flat_map(|(_, group)| group));
-                            if let Err(error) =
-                                dev::app::worker::record_undispatched_file_plans(remaining, session)
-                            {
+                            if let Err(error) = dev::app::worker::record_undispatched_file_plans(
+                                remaining,
+                                session,
+                                cause.downcast_ref(),
+                            ) {
                                 return Err(cause.context(format!(
                                     "could not record the undispatched media queue: {error:#}"
                                 )));
@@ -3651,7 +3717,13 @@ fn run_drag_drop_inner(
                         return Err(cause);
                     }
                 };
-                completed_workers.push(recoverable.is_none());
+                completed_workers.push(if recoverable.is_some() {
+                    InputWorkerOutcome::Incomplete
+                } else if reported_conversion {
+                    InputWorkerOutcome::ReportedConversion
+                } else {
+                    InputWorkerOutcome::NoConversion
+                });
                 first_error = first_error.take().or(recoverable);
             }
             Ok::<_, anyhow::Error>(())
@@ -3680,6 +3752,10 @@ fn run_drag_drop_inner(
         }
     }
 
+    let compare_sizes = !mode_uses_standard_pipeline(&args.mode)
+        || summary
+            .total_count(0)
+            .is_some_and(|succeeded| succeeded > 0);
     let mut size_summary_block: Option<String> = None;
     if !args.dry_run && pipeline_summary_has_reportable_outcome(&summary) {
         if summary.integrity_state == Some("WARNINGS") {
@@ -3714,6 +3790,7 @@ fn run_drag_drop_inner(
         print_summary_report(&summary);
         if let Some(ref scan) = scan
             && first_error.is_none()
+            && compare_sizes
         {
             let size_comparison = if args.uses_checkpoint() {
                 let before = summary
@@ -3777,6 +3854,7 @@ fn run_drag_drop_inner(
     }
 
     if plans.len() == 1
+        && compare_sizes
         && session.is_some()
         && let Some(output_dir) = &args.output
     {
@@ -4273,11 +4351,23 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         bail!("{reason}");
     }
     let previous_delivery_conflict = conflict.is_some();
+    let inspectable_receipts = if let Some(marker) = saved_previous
+        && args.shortest_path
+        && marker.is_terminal()
+        && marker.photos_library_path.is_some()
+        && (!marker.photos_imported_assets.is_empty() || !marker.tier2_imported_assets.is_empty())
+        && !previous_delivery_conflict
+    {
+        Some(marker.photos_imported_assets.len() + marker.tier2_imported_assets.len())
+    } else {
+        None
+    };
     let previous = saved_previous.map(|marker| serde_json::json!({
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
         "terminal": marker.is_terminal(),
         "recorded_failed_count": marker.failed_source_count(),
+        "inspectable_photos_receipts": inspectable_receipts,
         "failed_retry_parent_output": previous_context.as_ref().map(|context| &context.parent().working_copy),
         "delivery_conflict": previous_delivery_conflict,
     }));
@@ -4406,7 +4496,18 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     if args.shortest_path {
         unknown.push("photos_duplicate_count");
     }
-    Ok(serde_json::json!({
+    let saved_photos = args.inspect_saved_photos.as_deref().map(|selected| -> Result<_> {
+        let marker = saved_previous.context("no saved task for the requested Photos inspection")?;
+        anyhow::ensure!(selected.as_os_str() == marker.working_copy.as_os_str(), "saved Photos task changed before inspection");
+        let recorded = inspectable_receipts.context("Photos inspection requires a completed task with matching library and recorded originals")?;
+        let verified = if delivery_conflict(marker, previous_context.as_ref())?.is_none() {
+            foundation::fast_img::inspect_saved_photos_originals(marker).ok()
+        } else {
+            None
+        };
+        Ok(serde_json::json!({"output_path": selected, "recorded": recorded, "verified": verified}))
+    }).transpose()?;
+    let mut report = serde_json::json!({
         "schema_version": 2,
         "kind": "fast_img_retry_plan",
         "input_path": input,
@@ -4425,7 +4526,11 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         "currently_verified_reusable": null,
         "potential_duplicate_photos": null,
         "unknown": unknown,
-    }))
+    });
+    if let Some(inspection) = saved_photos {
+        report["saved_photos_originals"] = inspection;
+    }
+    Ok(report)
 }
 
 fn migrate_fast_img_state(args: &Args) -> Result<serde_json::Value> {
@@ -4503,6 +4608,10 @@ fn main() -> Result<std::process::ExitCode> {
             "local original inspection has no checkpoint plan; use --dry-run to inspect the selected sources"
         );
         if args.uses_checkpoint() {
+            anyhow::ensure!(
+                !args.inspector_view,
+                "the routing inspector requires standard processing"
+            );
             if args.shortest_path {
                 load_local_env()?;
             }
@@ -4511,12 +4620,23 @@ fn main() -> Result<std::process::ExitCode> {
                 serde_json::to_string_pretty(&inspect_fast_img_retry_plan(&args)?)?
             );
         } else {
+            anyhow::ensure!(
+                args.inspect_saved_photos.is_none(),
+                "saved Photos inspection requires a checkpoint preview"
+            );
             load_local_env()?;
             let report = inspect_routing_plan(&args, || {
                 let scratch = foundation::process_lock::inspect_mfb_root_path()?.join("tmp");
                 output_resource_check_dir(&scratch)
             })?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if args.inspector_view {
+                use std::io::Write;
+                std::io::stdout()
+                    .lock()
+                    .write_all(&report.into_inspector_json()?)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
         }
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -5154,6 +5274,11 @@ mod tests {
             report["proposed_output"].as_str(),
             root.join("source_optimized").to_str()
         );
+        assert!(report.get("saved_photos_originals").is_none());
+        let selected = root.join("unrelated-saved-output");
+        args.inspect_saved_photos = Some(selected);
+        assert!(inspect_fast_img_retry_plan(&args).is_err());
+        args.inspect_saved_photos = None;
         assert!(report["previous"].is_null());
         assert!(report["currently_verified_completed"].is_null());
         assert!(report["currently_verified_reusable"].is_null());
@@ -5957,7 +6082,7 @@ mod tests {
         let mut args = Args::try_parse_from(["mfb", "--plan-json", "--mode", "auto"]).unwrap();
         args.inputs = vec![first.clone(), second.clone()];
         let plan = inspect_routing_plan(&args, || Ok(temp.path().to_path_buf())).unwrap();
-        assert_eq!(plan.schema_version, 8);
+        assert_eq!(plan.schema_version, 12);
         #[cfg(not(unix))]
         assert_eq!(plan.plans[0].disk_admission.minimum(), None);
         #[cfg(unix)]
@@ -6249,6 +6374,84 @@ mod tests {
     }
 
     #[test]
+    fn video_plan_binds_xmp_presence_and_absence_from_the_inventory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let video = temp.path().join("synthetic.mp4");
+        let xmp = temp.path().join("synthetic.mp4.xmp");
+        let bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
+        fs::write(&video, bytes)?;
+        for sidecar_present in [false, true] {
+            if sidecar_present {
+                fs::write(&xmp, b"<xmp/>")?;
+            }
+            let scan =
+                dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::VideosOnly)?;
+            let command = LaunchCommand::from_argv(vec![
+                "vid".into(),
+                "run".into(),
+                video.to_str().context("synthetic video path")?.into(),
+            ])?;
+            let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+            let claim = &bound
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--planned-xmp")
+                .context("video worker must receive scanned XMP evidence")?[1];
+            foundation::batch::planned_source::verify_xmp_claim_before_launch(claim, &video)?;
+            if sidecar_present {
+                fs::remove_file(&xmp)?;
+            } else {
+                fs::write(&xmp, b"<late/>")?;
+            }
+            let error = bound
+                .run_collecting(false, None, false)
+                .expect_err("changed XMP selection must stop before launching VID");
+            assert!(format!("{error:#}").contains("XMP selection changed"));
+            assert_eq!(fs::read(&video)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_xmp_with_filtered_video_blocks_only_its_image() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("clip.jpg");
+        let other = temp.path().join("other.jpg");
+        let video = temp.path().join("CLIP.mp4");
+        let xmp = temp.path().join("Clip.xmp");
+        for path in [&image, &other] {
+            fs::write(path, b"\xff\xd8\xff\xe0synthetic")?;
+        }
+        fs::write(&video, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")?;
+        fs::write(&xmp, b"<xmp/>")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        for input in [&image, &other] {
+            let command = LaunchCommand::from_argv(vec![
+                "img".into(),
+                "run".into(),
+                input.to_str().context("synthetic path")?.into(),
+            ])?;
+            let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+            let claim = &bound
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--planned-xmp")
+                .context("missing XMP claim")?[1];
+            let result =
+                foundation::batch::planned_source::verify_xmp_claim_before_launch(claim, input);
+            if input == &image {
+                let error = result.expect_err("filtered media still share this XMP");
+                assert!(format!("{error:#}").contains("XMP selection changed"));
+            } else {
+                result?;
+            }
+        }
+        assert_eq!(fs::read(&xmp)?, b"<xmp/>");
+        Ok(())
+    }
+
+    #[test]
     fn scanned_source_binding_rejects_duplicate_and_reused_path_spellings() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("synthetic.bin");
@@ -6356,10 +6559,13 @@ mod tests {
             b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
         )
         .unwrap();
+        fs::write(input.join("SECOND.bin.XMP"), b"<xmp/>").unwrap();
         let worker = temp.path().join("img");
         let video_worker = temp.path().join("vid");
         std::os::unix::fs::symlink("/usr/bin/false", &video_worker).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/false", &worker).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(&worker, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
         let mut args = Args::try_parse_from(["mfb", "--mode", "auto"]).unwrap();
         args.inputs = vec![input.clone()];
         args.output = Some(output.clone());
@@ -6416,7 +6622,13 @@ mod tests {
             assert_eq!(plan["queue_index"], index);
             assert_eq!(plan["queue_total"], 2);
             assert_eq!(plan["run_id"], session.run_id().unwrap());
-            assert_eq!(plan["schema_version"], 2);
+            assert_eq!(plan["schema_version"], 3);
+            let xmp = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--planned-xmp")
+                .unwrap();
+            assert_eq!(plan["planned_xmp"], xmp[1]);
             assert_eq!(plan["pipeline"], ["img", "vid"][index]);
             assert_eq!(
                 plan["action"],
@@ -6431,12 +6643,22 @@ mod tests {
             assert_eq!(plan["target"]["base_directory"], input.to_str().unwrap());
             assert_eq!(plan["target"]["in_place"], false);
         }
+        assert_eq!(plans[0]["planned_xmp"], r#""absent""#);
+        let planned_xmp: serde_json::Value =
+            serde_json::from_str(plans[1]["planned_xmp"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            planned_xmp["present"]["source"],
+            input.join("SECOND.bin.XMP").to_str().unwrap()
+        );
         assert_ne!(plans[0]["invocation_id"], plans[1]["invocation_id"]);
-        assert!(record_undispatched_file_plans(groups[0][..1].iter().cloned(), &session).is_err());
+        assert!(
+            record_undispatched_file_plans(groups[0][..1].iter().cloned(), &session, None).is_err()
+        );
         assert!(
             record_undispatched_file_plans(
                 groups[0].clone().into_iter(),
-                &session.for_run().unwrap()
+                &session.for_run().unwrap(),
+                None
             )
             .is_err()
         );
@@ -6450,6 +6672,7 @@ mod tests {
         );
         let mode = BatchErrorMode::FailFast;
         let mut pending = groups.pop().unwrap().into_iter();
+        let mut failed_summary = PipelineSummary::default();
         let result = run_scheduled_workers(
             &mut pending,
             &args,
@@ -6457,12 +6680,16 @@ mod tests {
             Instant::now(),
             mode,
             (mode, mode),
-            &mut PipelineSummary::default(),
+            &mut failed_summary,
         );
         assert!(result.is_err());
+        assert_eq!(
+            processor_history_counts(&failed_summary.img, true)["exit_code"],
+            2
+        );
         assert!(history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP").is_empty());
-        record_undispatched_file_plans(pending, &session).unwrap();
-        record_undispatched_file_plans(std::iter::empty(), &session).unwrap();
+        record_undispatched_file_plans(pending, &session, None).unwrap();
+        record_undispatched_file_plans(std::iter::empty(), &session, None).unwrap();
         let stops = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0]["first_index"], 1);
@@ -6470,9 +6697,10 @@ mod tests {
         assert_eq!(stops[0]["scope"], "undispatched_standard_media_tail");
         assert_eq!(stops[0]["run_id"], plans[0]["run_id"]);
         let suffix = format!(
-            "{}\0{}\0",
+            "{}\0{}\0{}\0",
             plans[1]["invocation_id"].as_str().unwrap(),
-            plans[1]["arguments_sha256"].as_str().unwrap()
+            plans[1]["arguments_sha256"].as_str().unwrap(),
+            plans[1]["planned_xmp"].as_str().unwrap()
         );
         use sha2::Digest as _;
         let recorded = stops[0]["tail_sha256"].as_str().unwrap();
@@ -6509,6 +6737,7 @@ mod tests {
                 .iter()
                 .all(|e| e["invocation_id"] == requests[0]["invocation_id"])
         );
+        assert_eq!(observed[1]["exit_code"], 2);
         // A real OS permission error occurs after the request was recorded but before any PID exists.
         let denied = AppSession::start_in(&temp.path().join("denied-logs"))
             .unwrap()
@@ -6527,6 +6756,7 @@ mod tests {
         let mut groups = vec![commands];
         persist_standard_file_plans(&mut groups, &denied).unwrap();
         let mut pending = groups.pop().unwrap().into_iter();
+        let mut denied_summary = PipelineSummary::default();
         let error = run_scheduled_workers(
             &mut pending,
             &args,
@@ -6534,15 +6764,18 @@ mod tests {
             Instant::now(),
             mode,
             (mode, mode),
-            &mut PipelineSummary::default(),
+            &mut denied_summary,
         )
         .unwrap_err();
+        let counts = processor_history_counts(&denied_summary.img, true);
+        assert!(counts["failed"].is_null() && counts["exit_code"].is_null());
+        assert!(history_payloads(&denied, "MFB_HISTORY_FILE_ADMISSION").is_empty());
         assert!(error.chain().any(|cause| {
             cause
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
         }));
-        record_undispatched_file_plans(pending, &denied).unwrap();
+        record_undispatched_file_plans(pending, &denied, None).unwrap();
         assert_eq!(history_payloads(&denied, "MFB_HISTORY_INVOCATION").len(), 1);
         assert!(history_payloads(&denied, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
         assert_eq!(
@@ -6553,6 +6786,200 @@ mod tests {
             source.source.verify_unchanged().unwrap();
         }
         assert!(!output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_before_first_request_confirms_the_entire_mixed_queue_was_not_started()
+    -> Result<()> {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        use std::os::unix::fs::PermissionsExt;
+
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700))?;
+        let input = fixture.path().join("input");
+        fs::create_dir(&input)?;
+        fs::write(input.join("a"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(
+            input.join("b"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "auto"])?;
+        args.inputs = vec![input.clone()];
+        args.output = Some(fixture.path().join("output"));
+        let session = AppSession::start_in(&fixture.path().join("logs"))?.for_run()?;
+        let scan = dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::Both)?;
+        let mut groups = vec![plan_routed_pipeline_commands(
+            &args,
+            fixture.path(),
+            &scan,
+            true,
+        )?];
+        persist_standard_file_plans(&mut groups, &session)?;
+        let control = fixture.path().join("control");
+        fs::write(&control, "cancelled\nsynthetic-stop")?;
+        let _control = foundation::common_utils::EnvGuard::set(
+            "MFB_BATCH_CONTROL_FILE",
+            control.to_str().context("synthetic control path")?,
+        );
+        let mut pending = groups.into_iter().flatten();
+        let mut summary = PipelineSummary::default();
+        let mode = BatchErrorMode::LogAndContinue;
+        let stop = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&session),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut summary,
+        )
+        .unwrap_err();
+        assert!(stop.is::<WorkerAdmissionStopped>());
+        record_undispatched_file_plans(pending, &session, stop.downcast_ref())?;
+        let tail = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["first_index"], 0);
+        assert_eq!(tail[0]["queue_total"], 2);
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        assert!(history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+        assert_eq!((summary.img_events, summary.vid_events), (0, 0));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn precall_file_refusal_preserves_counts_processes_and_undispatched_tail() -> Result<()> {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        use std::os::unix::fs::PermissionsExt;
+        for (mode, rejected, changed, history_writable) in [
+            (BatchErrorMode::LogAndContinue, "a", false, true),
+            (BatchErrorMode::LogAndContinue, "b", true, true),
+            (BatchErrorMode::FailFast, "a", true, true),
+            (BatchErrorMode::LogAndContinue, "a", false, false),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let input = temp.path().join("inputs");
+            fs::create_dir(&input)?;
+            for stem in ["a", "b"] {
+                fs::write(
+                    input.join(format!("{stem}.jpg")),
+                    b"\xff\xd8\xff\xe0synthetic",
+                )?;
+            }
+            let sidecar = input.join(format!("{rejected}.xmp"));
+            if !changed {
+                fs::write(&sidecar, b"<xmp/>")?;
+                fs::write(input.join(format!("{rejected}.jpg.xmp")), b"<xmp/>")?;
+            }
+            let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+            args.inputs = vec![input.clone()];
+            args.output = Some(temp.path().join("out"));
+            let session = AppSession::start_in(&temp.path().join("logs"))?.for_run()?;
+            let scan =
+                dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::ImagesOnly)?;
+            let mut commands =
+                plan_routed_pipeline_commands(&args, temp.path(), &scan, mode.is_fail_fast())?;
+            let worker = temp.path().join("img");
+            fs::write(
+                &worker,
+                "#!/bin/sh\nprintf '%s\\n' 'Succeeded: 1' 'Skipped: 0' 'Ignored: 0' 'Failed: 0' 'Unprocessed: 0'\n",
+            )?;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+            for command in &mut commands {
+                command.program = worker.clone();
+            }
+            commands.sort_by(|a, b| a.sources[0].path().cmp(b.sources[0].path()));
+            let mut grouped = vec![commands];
+            persist_standard_file_plans(&mut grouped, &session)?;
+            if !history_writable {
+                rusqlite::Connection::open(
+                    session
+                        .log_dir()
+                        .join(dev::infra::history_store::HISTORY_DATABASE),
+                )?
+                .execute_batch(
+                    "CREATE TRIGGER refuse_log BEFORE INSERT ON history_events
+                        WHEN NEW.event LIKE 'MFB_HISTORY_FILE_ADMISSION=%'
+                        BEGIN SELECT RAISE(ABORT,'synthetic admission history failure'); END;",
+                )?;
+            }
+            if changed {
+                fs::write(&sidecar, b"<new/>")?;
+            }
+            let mut pending = grouped.pop().unwrap().into_iter();
+            let mut summary = PipelineSummary::default();
+            let result = run_scheduled_workers(
+                &mut pending,
+                &args,
+                Some(&session),
+                Instant::now(),
+                mode,
+                (mode, mode),
+                &mut summary,
+            );
+            if !history_writable {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("synthetic admission history failure"));
+                assert!(!error.is::<dev::app::worker::FileAdmissionRejected>());
+                let counts = processor_history_counts(&summary.img, true);
+                assert!(counts["failed"].is_null() && counts["exit_code"].is_null());
+                assert!(history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+                assert!(history_payloads(&session, "MFB_HISTORY_FILE_ADMISSION").is_empty());
+                record_undispatched_file_plans(pending, &session, None)?;
+                assert_eq!(
+                    history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+                    1
+                );
+                continue;
+            }
+            let error = if mode.is_fail_fast() {
+                result.unwrap_err()
+            } else {
+                result?.0.unwrap()
+            };
+            assert!(
+                error.is::<dev::app::worker::FileAdmissionRejected>(),
+                "{error:#}"
+            );
+            record_undispatched_file_plans(pending, &session, None)?;
+            let refused = history_payloads(&session, "MFB_HISTORY_FILE_ADMISSION");
+            assert_eq!(refused.len(), 1);
+            let plans = history_payloads(&session, "MFB_HISTORY_FILE_PLAN");
+            let plan = plans
+                .iter()
+                .find(|p| {
+                    p["input_argument"] == input.join(format!("{rejected}.jpg")).to_str().unwrap()
+                })
+                .unwrap();
+            assert_eq!(refused[0]["invocation_id"], plan["invocation_id"]);
+            let workers = history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION");
+            assert!(
+                workers
+                    .iter()
+                    .all(|w| w["invocation_id"] != refused[0]["invocation_id"])
+            );
+            let counts = processor_history_counts(&summary.img, true);
+            assert_eq!(counts["failed"], 1);
+            assert_eq!(counts["unprocessed"], 0);
+            if mode.is_fail_fast() {
+                assert!(workers.is_empty() && counts["exit_code"].is_null());
+                assert_eq!(counts["succeeded"], 0);
+                assert_eq!(
+                    history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+                    1
+                );
+            } else {
+                assert_eq!(workers.len(), 2);
+                assert_eq!(counts["succeeded"], 1);
+                assert_eq!(counts["exit_code"], 0);
+                assert!(history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP").is_empty());
+            }
+        }
+        Ok(())
     }
 
     fn synthetic_config_marker(pipeline: &str) -> serde_json::Value {
@@ -9279,7 +9706,11 @@ mod tests {
                 Some(&session),
                 std::slice::from_ref(&args),
                 &scans,
-                &[completed],
+                &[if completed {
+                    InputWorkerOutcome::NoConversion
+                } else {
+                    InputWorkerOutcome::Incomplete
+                }],
                 summary,
                 BatchErrorMode::LogAndContinue,
             )
@@ -9297,16 +9728,49 @@ mod tests {
             ..ContentScan::default()
         };
         assert!(matches!(
-            run_post_adjacent_steps(&args, temp.path(), &session, &selected_scan, &mut summary)?,
+            run_post_adjacent_steps(
+                &args,
+                temp.path(),
+                &session,
+                &selected_scan,
+                &mut summary,
+                false
+            )?,
             AdjacentVerification::MissingOutput
         ));
         assert_eq!(summary.integrity_state, None);
+        summary.add_image_stats(&ProcessorStats {
+            succeeded: 1,
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        let error = finish_standard_workers(
+            temp.path(),
+            Some(&session),
+            std::slice::from_ref(&args),
+            std::slice::from_ref(&selected_scan),
+            &[InputWorkerOutcome::ReportedConversion],
+            &mut summary,
+            BatchErrorMode::LogAndContinue,
+        )
+        .expect_err("a reported conversion requires an output directory");
+        assert!(format!("{error:#}").contains("expected output directory is missing"));
+        assert!(summary.img.converted_bytes_invalid);
+        assert_eq!(summary.total_count(0), Some(1));
+        assert!(history_payloads(&session, "MFB_HISTORY_VERIFICATION").is_empty());
         selected_scan.img_count = 0;
         let output = args.output.as_ref().unwrap();
         fs::write(output, b"unexpected file")?;
         assert!(
-            run_post_adjacent_steps(&args, temp.path(), &session, &selected_scan, &mut summary)
-                .is_err()
+            run_post_adjacent_steps(
+                &args,
+                temp.path(),
+                &session,
+                &selected_scan,
+                &mut summary,
+                false
+            )
+            .is_err()
         );
         assert_eq!(fs::read(output)?, b"unexpected file");
         assert_eq!(summary.integrity_state, None);
@@ -10133,7 +10597,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 Some(&session),
                 &plans,
                 &scans,
-                &[true, true],
+                &[InputWorkerOutcome::ReportedConversion; 2],
                 &mut summary,
                 BatchErrorMode::LogAndContinue,
             );
@@ -10398,6 +10862,8 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             force: false,
             dry_run: true,
             plan_json: false,
+            inspector_view: false,
+            inspect_saved_photos: None,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
@@ -10520,6 +10986,8 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 force: false,
                 dry_run: true,
                 plan_json: false,
+                inspector_view: false,
+                inspect_saved_photos: None,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
@@ -10583,6 +11051,8 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             force: false,
             dry_run: true,
             plan_json: false,
+            inspector_view: false,
+            inspect_saved_photos: None,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
@@ -10668,6 +11138,8 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 force: false,
                 dry_run: true,
                 plan_json: false,
+                inspector_view: false,
+                inspect_saved_photos: None,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,

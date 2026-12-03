@@ -285,7 +285,7 @@ fn quicktime_large_and_malformed_ftyp_match_shared_detection() {
     );
 }
 
-pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Result<FormatKind> {
+pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Result<FormatKind> {
     use std::io::Read;
 
     let mut buf = [0u8; 4096];

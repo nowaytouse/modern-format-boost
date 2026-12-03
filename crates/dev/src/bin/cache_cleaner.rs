@@ -114,6 +114,14 @@ struct Args {
 
     #[arg(
         long,
+        value_name = "EXISTING_ROOT",
+        requires = "check_core_backup",
+        help = "Also require the verified backup to match the generation recorded in this Core state root. Later commits and eligibility to resume remain unverified."
+    )]
+    expected_core_root: Option<PathBuf>,
+
+    #[arg(
+        long,
         value_name = "DIGEST",
         requires = "check_core_backup",
         help = "Expected BLAKE3 from the original Core backup receipt"
@@ -509,6 +517,7 @@ struct DatabaseOverview {
 #[derive(Debug, Serialize)]
 struct BackupReceipt {
     schema_version: u8,
+    origin: foundation::mfb_sqlite_store::CoreBackupOrigin,
     source: String,
     destination: String,
     store_schema_version: i32,
@@ -519,6 +528,8 @@ struct BackupReceipt {
 #[derive(Debug, Serialize)]
 struct CoreBackupCheck {
     schema_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_core_root_record: Option<PathBuf>,
     snapshot: PathBuf,
     store_schema_version: i32,
     bytes: u64,
@@ -837,6 +848,21 @@ fn managed_database_bytes(path: &Path) -> Result<u64> {
 }
 
 fn require_outside_core_storage(cache_dir: &Path, destination: &Path) -> Result<()> {
+    let root = cache_dir
+        .parent()
+        .context("cache directory has no state root")?;
+    let canonical_root = match root.canonicalize() {
+        Ok(root) => Some(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if destination.parent() == canonical_root.as_deref()
+        && destination
+            .file_name()
+            .is_some_and(foundation::mfb_sqlite_store::is_core_root_receipt_name)
+    {
+        anyhow::bail!("SQLite backup destination is reserved for Core state authority");
+    }
     for managed in [cache_dir.to_path_buf(), cache_dir.with_file_name("state")] {
         if managed.try_exists()? {
             anyhow::ensure!(
@@ -899,12 +925,14 @@ fn backup_local_store(cache_dir: &Path, destination: &Path) -> Result<BackupRece
         cache_store_schema_version(&verified)? == store_schema_version,
         "Core database backup schema differs from its source; backup not published"
     );
+    let origin = foundation::mfb_sqlite_store::check_core_backup_origin(root, &verified)?;
     drop(verified);
     let bytes = sqlite_backup::synchronize_private_snapshot(&backup)?;
     sqlite_backup::require_snapshot_without_sidecars(&backup)?;
     let snapshot_blake3 = foundation::common_utils::calculate_blake3_hash(&backup)?;
     let receipt = BackupReceipt {
         schema_version: 1,
+        origin,
         source: canonical_source
             .to_str()
             .context("Core database path is not UTF-8")?
@@ -921,7 +949,11 @@ fn backup_local_store(cache_dir: &Path, destination: &Path) -> Result<BackupRece
     Ok(receipt)
 }
 
-fn check_core_backup(snapshot: &Path, expected_blake3: &str) -> Result<CoreBackupCheck> {
+fn check_core_backup(
+    snapshot: &Path,
+    expected_blake3: &str,
+    expected_core_root: Option<&Path>,
+) -> Result<CoreBackupCheck> {
     use std::io::Read as _;
 
     let expected_hash = blake3::Hash::from_hex(expected_blake3)
@@ -1002,6 +1034,13 @@ fn check_core_backup(snapshot: &Path, expected_blake3: &str) -> Result<CoreBacku
     );
     require_healthy_store(&mut verified, true)?;
     let store_schema_version = cache_store_schema_version(&verified)?;
+    if let Some(root) = expected_core_root {
+        anyhow::ensure!(
+            foundation::mfb_sqlite_store::check_core_backup_origin(root, &verified)?
+                == foundation::mfb_sqlite_store::CoreBackupOrigin::MatchedRootRecord,
+            "The Core root's recorded generation could not be confirmed"
+        );
+    }
 
     sqlite_backup::require_snapshot_without_sidecars(&snapshot)?;
     let current = fs::symlink_metadata(&snapshot)?;
@@ -1023,6 +1062,7 @@ fn check_core_backup(snapshot: &Path, expected_blake3: &str) -> Result<CoreBacku
     }
     Ok(CoreBackupCheck {
         schema_version: 1,
+        matched_core_root_record: expected_core_root.map(Path::to_path_buf),
         snapshot,
         store_schema_version,
         bytes,
@@ -1115,9 +1155,15 @@ fn add_fast_img_state_namespace(
         if version < required_since {
             continue;
         }
+        // Final decode receipts use their payload digest as the receipt key.
+        let digest_column = if table == "fast_img_final_jpeg_decode" {
+            "receipt_key"
+        } else {
+            "payload_blake3"
+        };
         let execution_bytes = conn.query_row(
             &format!(
-                "SELECT COALESCE(SUM(length(payload) + length(payload_blake3)),0) FROM {table}"
+                "SELECT COALESCE(SUM(length(payload) + length({digest_column})),0) FROM {table}"
             ),
             [],
             |row| nonnegative_column(row, 0),
@@ -1887,7 +1933,7 @@ fn run(args: Args) -> Result<()> {
             .expected_backup_blake3
             .as_deref()
             .context("Core backup check requires the original receipt digest")?;
-        let proof = check_core_backup(snapshot, expected)?;
+        let proof = check_core_backup(snapshot, expected, args.expected_core_root.as_deref())?;
         if args.json {
             println!("{}", serde_json::to_string(&proof)?);
         } else {
@@ -1898,6 +1944,12 @@ fn run(args: Args) -> Result<()> {
                 proof.store_schema_version,
                 proof.snapshot_blake3,
             );
+            if let Some(root) = proof.matched_core_root_record {
+                println!(
+                    "Matched Core root generation: {}. Later commits are unverified.",
+                    root.display()
+                );
+            }
         }
         io::stdout().flush()?;
         return Ok(());
@@ -2259,7 +2311,7 @@ mod tests {
         drop(standalone_connection);
         drop(cache_connection);
         let actual = foundation::common_utils::calculate_blake3_hash(&standalone_cache)?;
-        let result = check_core_backup(&standalone_cache, &actual).unwrap_err();
+        let result = check_core_backup(&standalone_cache, &actual, None).unwrap_err();
         assert!(
             result
                 .to_string()
@@ -2379,6 +2431,8 @@ mod tests {
             return Ok(());
         };
         let (cache, source, _) = fast_img_state_fixture(&root);
+        let earlier = root.join("before-relocation.sqlite");
+        let earlier_receipt = backup_local_store(&cache, &earlier)?;
         source.execute(
             "INSERT INTO blob_store VALUES ('path_tree','inactive',1,NULL,?1,?2,0)",
             params![
@@ -2410,7 +2464,18 @@ mod tests {
             receipt.source,
             migration.destination.canonicalize()?.to_str().unwrap()
         );
-        let checked = check_core_backup(&backup, &receipt.snapshot_blake3)?;
+        assert_eq!(
+            receipt.origin,
+            foundation::mfb_sqlite_store::CoreBackupOrigin::MatchedRootRecord
+        );
+        assert!(
+            check_core_backup(&earlier, &earlier_receipt.snapshot_blake3, cache.parent()).is_err()
+        );
+        let held = root.join("held-relocated.sqlite");
+        fs::rename(&migration.destination, &held)?;
+        let checked = check_core_backup(&backup, &receipt.snapshot_blake3, cache.parent())?;
+        assert!(!migration.destination.exists());
+        fs::rename(held, &migration.destination)?;
         assert_eq!(
             checked.store_schema_version,
             foundation::mfb_sqlite_store::STORE_SCHEMA_VERSION
@@ -2633,6 +2698,35 @@ mod tests {
             7
         );
         assert_eq!(read_admission_plan(&marker)?, Some(plan));
+        Ok(())
+    }
+
+    #[test]
+    fn final_decode_namespace_counts_payload_and_receipt_key() -> Result<()> {
+        let Some(root) = fast_img_state_test_root() else {
+            return Ok(());
+        };
+        let (cache, conn, _) = fast_img_state_fixture(&root);
+        let namespace = || -> Result<CacheNamespace> {
+            cache_status(&cache)?
+                .namespaces
+                .into_iter()
+                .find(|v| v.name == "fast_img_state")
+                .context("missing Fast IMG namespace")
+        };
+        let before = namespace()?;
+        let payload = b"synthetic receipt for size accounting";
+        conn.execute(
+            "INSERT INTO fast_img_final_jpeg_decode(task_key,source_rel,receipt_key,payload)
+             SELECT task_key,'one.jpg',?1,?2 FROM fast_img_tasks",
+            params![blake3::hash(payload).as_bytes(), payload],
+        )?;
+        let after = namespace()?;
+        assert_eq!(after.rows, before.rows + 1);
+        assert_eq!(
+            after.payload_bytes,
+            before.payload_bytes + 32 + payload.len() as u64
+        );
         Ok(())
     }
 
@@ -3305,6 +3399,50 @@ mod tests {
     }
 
     #[test]
+    fn core_backup_matches_recorded_origin_after_later_writes_and_loss_of_store() -> Result<()> {
+        use foundation::mfb_sqlite_store::CoreBackupOrigin;
+        let Some(root) = fast_img_state_test_root() else {
+            return Ok(());
+        };
+        let (cache, source, _) = fast_img_state_fixture(&root);
+        let state_root = cache.parent().unwrap();
+        let initial = root.join("initial.sqlite");
+        let initial_receipt = backup_local_store(&cache, &initial)?;
+        assert_eq!(initial_receipt.origin, CoreBackupOrigin::MatchedRootRecord);
+        assert_eq!(
+            source.execute(
+                "INSERT INTO blob_store VALUES ('synthetic','after-backup',1,NULL,?1,?2,0)",
+                params![b"later", blake3::hash(b"later").as_bytes()],
+            )?,
+            1
+        );
+        drop(source);
+        let db = cache.join("mfb_store.sqlite");
+        let held = root.join("displaced.db");
+        fs::rename(&db, &held)?;
+        let checked =
+            check_core_backup(&initial, &initial_receipt.snapshot_blake3, Some(state_root))?;
+        assert_eq!(
+            checked.matched_core_root_record.as_deref(),
+            Some(state_root)
+        );
+        assert!(!db.exists());
+        let other = tempfile::tempdir()?;
+        assert!(
+            check_core_backup(
+                &initial,
+                &initial_receipt.snapshot_blake3,
+                Some(other.path())
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(other.path())?.count(), 0);
+        assert!(!db.exists());
+        fs::rename(held, &db)?;
+        Ok(())
+    }
+
+    #[test]
     fn core_backup_check_binds_moved_snapshot_bytes_and_validates_contents() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cache = healthy_cache_fixture(root.path());
@@ -3317,27 +3455,33 @@ mod tests {
             receipt.snapshot_blake3,
             blake3::hash(&snapshot).to_hex().as_str()
         );
-        let proof = check_core_backup(&moved, &receipt.snapshot_blake3)?;
+        assert_eq!(
+            receipt.origin,
+            foundation::mfb_sqlite_store::CoreBackupOrigin::Unconfirmed
+        );
+        assert!(check_core_backup(&moved, &receipt.snapshot_blake3, Some(root.path())).is_err());
+        let proof = check_core_backup(&moved, &receipt.snapshot_blake3, None)?;
+        assert!(proof.matched_core_root_record.is_none());
         assert_eq!(proof.snapshot, moved);
         assert_eq!(proof.bytes, receipt.bytes);
         assert_eq!(proof.store_schema_version, receipt.store_schema_version);
         assert_eq!(fs::read(&moved)?, snapshot);
-        assert!(check_core_backup(&moved, "not-hex").is_err());
+        assert!(check_core_backup(&moved, "not-hex", None).is_err());
         #[cfg(unix)]
         {
             let alias = root.path().join("backup-alias.sqlite");
             std::os::unix::fs::symlink(&moved, &alias)?;
-            assert!(check_core_backup(&alias, &receipt.snapshot_blake3).is_err());
+            assert!(check_core_backup(&alias, &receipt.snapshot_blake3, None).is_err());
             fs::remove_file(&alias)?;
             fs::hard_link(&moved, &alias)?;
-            assert!(check_core_backup(&moved, &receipt.snapshot_blake3).is_err());
+            assert!(check_core_backup(&moved, &receipt.snapshot_blake3, None).is_err());
             assert_eq!(fs::read(&alias)?, snapshot);
             fs::remove_file(&alias)?;
         }
 
         let sidecar = root.path().join("合成 ? # retained.sqlite-wal");
         fs::write(&sidecar, b"synthetic sidecar")?;
-        let error = check_core_backup(&moved, &receipt.snapshot_blake3).unwrap_err();
+        let error = check_core_backup(&moved, &receipt.snapshot_blake3, None).unwrap_err();
         assert!(error.to_string().contains("has a sidecar"));
         assert_eq!(fs::read(&sidecar)?, b"synthetic sidecar");
         fs::remove_file(sidecar)?;
@@ -3347,10 +3491,10 @@ mod tests {
         drop(writer);
         let corrupted = fs::read(&moved)?;
         assert_eq!(corrupted.len(), snapshot.len());
-        let error = check_core_backup(&moved, &receipt.snapshot_blake3).unwrap_err();
+        let error = check_core_backup(&moved, &receipt.snapshot_blake3, None).unwrap_err();
         assert!(error.to_string().contains("does not match"));
-        let error =
-            check_core_backup(&moved, blake3::hash(&corrupted).to_hex().as_str()).unwrap_err();
+        let error = check_core_backup(&moved, blake3::hash(&corrupted).to_hex().as_str(), None)
+            .unwrap_err();
         assert!(error.to_string().contains("integrity verification failed"));
         assert_eq!(fs::read(&moved)?, corrupted);
         sqlite_backup::require_snapshot_without_sidecars(&moved)?;
@@ -3368,6 +3512,17 @@ mod tests {
             "--json",
         ];
         assert!(Args::try_parse_from(args).is_ok());
+        assert!(
+            Args::try_parse_from(
+                args.into_iter()
+                    .chain(["--expected-core-root", "/synthetic/root"])
+            )
+            .is_ok()
+        );
+        assert!(
+            Args::try_parse_from(["cache_cleaner", "--expected-core-root", "/synthetic/root"])
+                .is_err()
+        );
         assert!(Args::try_parse_from(&args[..3]).is_err());
         assert!(Args::try_parse_from(["cache_cleaner", "--expected-backup-blake3", "0"]).is_err());
         for flags in [
@@ -3634,6 +3789,131 @@ mod tests {
                 .contains("outside managed cache and state directories")
         );
         assert!(!destination.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn core_backup_rejects_root_authority_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = healthy_cache_fixture(root.path());
+        for name in [
+            ".core-state-origin.json",
+            ".core-state-relocation-active.json",
+        ] {
+            let destination = root.path().join(name);
+            let error = backup_local_store(&cache, &destination).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reserved for Core state authority")
+            );
+            assert!(!destination.exists());
+        }
+        #[cfg(unix)]
+        {
+            let alias_parent = tempfile::tempdir()?;
+            let alias = alias_parent.path().join("root-alias");
+            std::os::unix::fs::symlink(root.path(), &alias)?;
+            let destination = alias.join(".core-state-origin.json");
+            assert!(backup_local_store(&cache, &destination).is_err());
+            assert!(!destination.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_backup_rejects_root_authority_names() -> Result<()> {
+        let Some(root) = fast_img_state_test_root() else {
+            return Ok(());
+        };
+        let state_root = root.join("mfb-state");
+        fs::create_dir_all(&state_root)?;
+        let history = root.join("synthetic-history");
+        fs::create_dir(&history)?;
+        for name in [
+            ".core-state-origin.json",
+            ".core-state-relocation-active.json",
+        ] {
+            let destination = state_root.join(name);
+            let args = Args::try_parse_from([
+                "cache_cleaner",
+                "--history-backup",
+                destination.to_str().unwrap(),
+                "--history-directory",
+                history.to_str().unwrap(),
+                "--json",
+            ])?;
+            let error = run(args).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reserved for Core state authority")
+            );
+            assert!(!destination.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn core_backup_allows_authority_names_outside_state_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = healthy_cache_fixture(root.path());
+        let other = root.path().join("ordinary-backups");
+        fs::create_dir(&other)?;
+        for name in [
+            ".core-state-origin.json",
+            ".core-state-relocation-active.json",
+        ] {
+            let destination = other.join(name);
+            backup_local_store(&cache, &destination)?;
+            assert!(destination.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_backup_works_without_state_root_or_cache() -> Result<()> {
+        let Some(root) = fast_img_state_test_root() else {
+            return Ok(());
+        };
+        let state_root = root.join("mfb-state");
+        let history = root.join("history");
+        fs::create_dir(&history)?;
+        let conn = Connection::open(history.join(dev::infra::history_store::HISTORY_DATABASE))?;
+        conn.execute_batch(
+            "CREATE TABLE history_sessions(session_id TEXT PRIMARY KEY NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE history_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES history_sessions(session_id), ts TEXT NOT NULL, event TEXT NOT NULL);
+             CREATE INDEX history_sessions_recent ON history_sessions(updated_at DESC);
+             CREATE INDEX history_events_session ON history_events(session_id, sequence);
+             INSERT INTO history_sessions VALUES ('synthetic', 'timestamp');
+             PRAGMA user_version=1;",
+        )?;
+        drop(conn);
+        for case in ["root-absent", "cache-absent"] {
+            if case == "cache-absent" {
+                fs::create_dir(&state_root)?;
+            }
+            let destination = root.join(format!("{case}.sqlite"));
+            let args = Args::try_parse_from([
+                "cache_cleaner",
+                "--history-backup",
+                destination.to_str().unwrap(),
+                "--history-directory",
+                history.to_str().unwrap(),
+                "--json",
+            ])?;
+            run(args)?;
+            let backup = Connection::open(&destination)?;
+            assert_eq!(
+                backup.query_row("SELECT count(*) FROM history_sessions", [], |row| row
+                    .get::<_, u32>(0))?,
+                1
+            );
+            assert!(!state_root.join("cache").exists());
+            if case == "root-absent" {
+                assert!(!state_root.exists());
+            }
+        }
         Ok(())
     }
 

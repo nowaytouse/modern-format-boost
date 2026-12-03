@@ -568,7 +568,7 @@ dependencies = [
 [[package]]
 name = "crc32fast"
 version = "1.5.6"
-source = "git+https://github.com/srijs/rust-crc32fast#1cc840080a9f59b95018683890a0bf870fb64526"
+source = "git+https://github.com/srijs/rust-crc32fast#cde6bff6692e2e3fbfb97cb62201b46a05a34bc5"
 dependencies = [
  "cfg-if",
 ]
@@ -1217,7 +1217,7 @@ dependencies = [
 [[package]]
 name = "indicatif"
 version = "0.18.6"
-source = "git+https://github.com/console-rs/indicatif#e42a8031e837efa55642c410b20be83738d9f304"
+source = "git+https://github.com/console-rs/indicatif#070fdf9b8a5b598f0a453ee824de1fac4504d750"
 dependencies = [
  "console",
  "portable-atomic",
@@ -2075,9 +2075,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3530,7 +3530,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 [[package]]
 name = "zerocopy"
 version = "0.8.66"
-source = "git+https://github.com/google/zerocopy#819487cd008d6f4e1a0e32510c9bb71c1226c1a5"
+source = "git+https://github.com/google/zerocopy#01c118b6270d436970c42f407700fe5106ae0eaf"
 dependencies = [
  "zerocopy-derive",
 ]
@@ -3538,7 +3538,7 @@ dependencies = [
 [[package]]
 name = "zerocopy-derive"
 version = "0.8.66"
-source = "git+https://github.com/google/zerocopy#819487cd008d6f4e1a0e32510c9bb71c1226c1a5"
+source = "git+https://github.com/google/zerocopy#01c118b6270d436970c42f407700fe5106ae0eaf"
 dependencies = [
  "proc-macro2",
  "quote",

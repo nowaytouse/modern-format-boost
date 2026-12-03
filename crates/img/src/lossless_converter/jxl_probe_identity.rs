@@ -226,23 +226,6 @@ impl JxlProbeIdentity {
         output: &Path,
     ) -> io::Result<String> {
         self.validate(command)?;
-        let environment = effective_environment(&self.environment, command);
-        let cwd = effective_cwd(&self.cwd, command)?;
-        let output_arg = foundation::safe_path_arg(output);
-        let args = command
-            .get_args()
-            .map(OsStr::to_os_string)
-            .collect::<Vec<_>>();
-        if args
-            .iter()
-            .filter(|arg| arg.as_os_str() == OsStr::new(output_arg.as_ref()))
-            .count()
-            != 1
-        {
-            return Err(invalid(
-                "JXL probe output must match exactly one complete command argument",
-            ));
-        }
         let mut key = Vec::new();
         field(&mut key, b"mfb-jxl-probe-v1");
         self.source.append(&mut key);
@@ -259,14 +242,53 @@ impl JxlProbeIdentity {
                 file.append(&mut key);
             }
         }
-        self.encoder.append(&mut key);
-        field(
-            &mut key,
-            self.encoder.state.resolved.as_os_str().as_encoded_bytes(),
-        );
+        self.prepare_command(command, Some(output), &self.encoder, key)
+    }
+
+    /// Bind the effective command to the actual tool. The direct probe key already covers shared inputs.
+    pub(super) fn prepare_pipeline_command(
+        &self,
+        command: &mut Command,
+        output: Option<&Path>,
+    ) -> io::Result<String> {
+        let environment = effective_environment(&self.environment, command);
+        let cwd = effective_cwd(&self.cwd, command)?;
+        let tool = BoundFile::read(&resolve_program(command, &environment, &cwd)?)?;
+        self.prepare_command(command, output, &tool, Vec::new())
+    }
+
+    fn prepare_command(
+        &self,
+        command: &mut Command,
+        output: Option<&Path>,
+        tool: &BoundFile,
+        mut key: Vec<u8>,
+    ) -> io::Result<String> {
+        let environment = effective_environment(&self.environment, command);
+        let cwd = effective_cwd(&self.cwd, command)?;
+        let output_arg = output.map(foundation::safe_path_arg);
+        let args = command
+            .get_args()
+            .map(OsStr::to_os_string)
+            .collect::<Vec<_>>();
+        if let Some(output_arg) = &output_arg
+            && args
+                .iter()
+                .filter(|arg| arg.as_os_str() == OsStr::new(output_arg.as_ref()))
+                .count()
+                != 1
+        {
+            return Err(invalid(
+                "JXL probe output must match exactly one complete command argument",
+            ));
+        }
+        tool.append(&mut key);
+        field(&mut key, tool.state.resolved.as_os_str().as_encoded_bytes());
         field(&mut key, cwd.as_os_str().as_encoded_bytes());
         for arg in &args {
-            let transport_output = arg.as_os_str() == OsStr::new(output_arg.as_ref());
+            let transport_output = output_arg
+                .as_ref()
+                .is_some_and(|output| arg.as_os_str() == OsStr::new(output.as_ref()));
             field(
                 &mut key,
                 if transport_output {

@@ -869,6 +869,10 @@ impl std::error::Error for UnifiedError {
 // From implementations for easy conversion
 impl From<std::io::Error> for UnifiedError {
     fn from(e: std::io::Error) -> Self {
+        // Carry a proven file-level rejection through APIs that return io::Result.
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            return e.downcast::<Self>().unwrap_or_else(Self::IoError);
+        }
         Self::IoError(e)
     }
 }
@@ -1074,6 +1078,18 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
         let err: UnifiedError = io_err.into();
         assert!(matches!(err, UnifiedError::IoError(_)));
+        use std::io::{Error, ErrorKind};
+        let mismatch = Error::new(
+            ErrorKind::InvalidData,
+            UnifiedError::analysis_error("metadata differs"),
+        );
+        assert!(UnifiedError::from(mismatch).is_recoverable());
+        for unknown in [
+            Error::new(ErrorKind::InvalidData, "unclassified response"),
+            Error::new(ErrorKind::PermissionDenied, "shared directory unavailable"),
+        ] {
+            assert_eq!(UnifiedError::from(unknown).category(), ErrorCategory::Fatal);
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ use crate::infra::rich_panel::draw_separator;
 use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
 use crate::media::scope::format_bytes;
 use crate::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner, format_audit_event,
-    format_session_audit_routed,
+    PIPELINE_IMAGE, PIPELINE_VIDEO, format_audit_event, format_session_audit_routed,
+    observe_scanned_media,
 };
 use anyhow::{Context, Result, bail};
 use foundation::io_utils::remove_verified_fast_img_output_from_root;
@@ -62,6 +62,7 @@ pub struct ContentScan {
     pub routed_images: Vec<String>,
     pub routed_videos: Vec<String>,
     pub entries: Vec<ScanEntry>,
+    pub excluded_non_regular_count: usize,
     pub source_root: Option<PathBuf>,
     pub directories: Vec<ScannedDirectory>,
 }
@@ -90,21 +91,46 @@ pub struct ScannedDirectory {
     stamp: foundation::batch::fast_img_scope::DirectoryStamp,
 }
 
-impl ContentScan {
-    /// Recheck children first so edits to an already scanned subtree invalidate the plan.
-    pub fn verify_directories(&self) -> Result<()> {
-        for directory in self.directories.iter().rev() {
+impl ScannedDirectory {
+    /// Bind an output directory to its current path and filesystem identity.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable directory or a leaf link.
+    pub fn observe_output(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            stamp: foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(
+                &fs::symlink_metadata(path)?,
+            )?,
+            resolved: fs::canonicalize(path)?,
+        })
+    }
+
+    #[must_use]
+    pub fn resolved(&self) -> &Path {
+        &self.resolved
+    }
+
+    /// Recheck children first, including the actual target of each logical directory.
+    pub fn verify_all(directories: &[Self]) -> Result<()> {
+        for directory in directories.iter().rev() {
             let resolved = fs::canonicalize(&directory.path)?;
             let current = foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(
                 &fs::symlink_metadata(&resolved)?,
             )?;
             anyhow::ensure!(
                 resolved == directory.resolved && current == directory.stamp,
-                "source directory changed during content scan {}; inventory is incomplete",
+                "directory changed during content scan {}; inventory is incomplete",
                 directory.path.display()
             );
         }
         Ok(())
+    }
+}
+
+impl ContentScan {
+    pub fn verify_directories(&self) -> Result<()> {
+        ScannedDirectory::verify_all(&self.directories)
     }
 
     /// The selected media inventory at discovery time. Sidecars and other files
@@ -349,18 +375,12 @@ pub fn scan_content(
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
 ) -> Result<ContentScan> {
-    scan_content_with_link_check(target, filter, session_audit, |resolved| {
-        safety_check(resolved)?;
-        foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
-    })
+    scan_content_with_link_check(target, filter, session_audit, check_source_link)
 }
 
 /// The same inventory policy without progress output, audit writes, or processing.
 pub fn inspect_content(target: &Path, filter: ProcessingFilter) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, None, false, |resolved| {
-        safety_check(resolved)?;
-        foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
-    })
+    scan_content_with_options(target, filter, None, false, check_source_link)
 }
 
 fn scan_content_with_link_check(
@@ -372,27 +392,30 @@ fn scan_content_with_link_check(
     scan_content_with_options(target, filter, session_audit, true, check_link)
 }
 
-fn scan_content_with_options(
+fn check_source_link(resolved: &Path) -> Result<()> {
+    safety_check(resolved)?;
+    foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
+}
+
+/// Visit logical source names under the same directory-link policy as preflight.
+/// The visitor chooses which regular files to read and how to handle file links.
+pub fn visit_source_entries(
     target: &Path,
-    filter: ProcessingFilter,
-    session_audit: Option<&Path>,
-    display_summary: bool,
+    visit: impl FnMut(&Path, Option<&Path>, &fs::Metadata) -> Result<()>,
+) -> Result<Vec<ScannedDirectory>> {
+    visit_source_entries_with(target, check_source_link, visit)
+}
+
+fn visit_source_entries_with(
+    target: &Path,
     check_link: impl Fn(&Path) -> Result<()>,
-) -> Result<ContentScan> {
-    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    if display_summary {
-        draw_separator("Scanning Content");
-        println!("{dim}   Analyzing directory structure...{reset}");
-    }
-
-    let mut scan = ContentScan::default();
-    let mut routed_images = std::collections::HashSet::new();
-    let mut routed_videos = std::collections::HashSet::new();
-
+    mut visit: impl FnMut(&Path, Option<&Path>, &fs::Metadata) -> Result<()>,
+) -> Result<Vec<ScannedDirectory>> {
+    let mut observed = Vec::new();
     let mut root = Some(target.to_path_buf());
     let mut directories = Vec::<(PathBuf, PathBuf, fs::ReadDir)>::new();
     loop {
+        foundation::batch_control::checkpoint()?;
         let path = if let Some(path) = root.take() {
             path
         } else {
@@ -400,14 +423,16 @@ fn scan_content_with_options(
                 break;
             };
             match entries.next() {
-                Some(entry) => entry
-                    .with_context(|| {
-                        format!(
-                            "Cannot read content scan directory {}; inventory is incomplete",
-                            directory.display()
-                        )
-                    })?
-                    .path(),
+                Some(entry) => directory.join(
+                    entry
+                        .with_context(|| {
+                            format!(
+                                "Cannot read content scan directory {}; inventory is incomplete",
+                                directory.display()
+                            )
+                        })?
+                        .file_name(),
+                ),
                 None => {
                     directories.pop();
                     continue;
@@ -467,17 +492,14 @@ fn scan_content_with_options(
                     path.display()
                 );
             }
-            // Validate links before opening their target directories.
-            let entries = fs::read_dir(&path).with_context(|| {
+            // Open the approved target; report children under the selected directory name.
+            let entries = fs::read_dir(&resolved).with_context(|| {
                 format!(
                     "Cannot open content scan directory {}; inventory is incomplete",
                     path.display()
                 )
             })?;
-            if path == target {
-                scan.source_root = Some(resolved.clone());
-            }
-            scan.directories.push(ScannedDirectory {
+            observed.push(ScannedDirectory {
                 path: path.clone(),
                 resolved: resolved.clone(),
                 stamp: foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(&metadata)?,
@@ -485,7 +507,34 @@ fn scan_content_with_options(
             directories.push((path, resolved, entries));
             continue;
         }
-        let path = path.as_path();
+        let approved_parent = directories
+            .last()
+            .map(|(_, resolved, _)| resolved.as_path());
+        visit(&path, approved_parent, &metadata)?;
+    }
+    ScannedDirectory::verify_all(&observed)?;
+    Ok(observed)
+}
+
+fn scan_content_with_options(
+    target: &Path,
+    filter: ProcessingFilter,
+    session_audit: Option<&Path>,
+    display_summary: bool,
+    check_link: impl Fn(&Path) -> Result<()>,
+) -> Result<ContentScan> {
+    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
+    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
+    if display_summary {
+        draw_separator("Scanning Content");
+        println!("{dim}   Analyzing directory structure...{reset}");
+    }
+
+    let mut scan = ContentScan::default();
+    let mut routed_images = std::collections::HashSet::new();
+    let mut routed_videos = std::collections::HashSet::new();
+
+    scan.directories = visit_source_entries_with(target, check_link, |path, _, metadata| {
         path.file_name().and_then(|n| n.to_str()).with_context(|| {
             format!(
                 "Cannot represent content scan path {}; inventory is incomplete",
@@ -493,7 +542,7 @@ fn scan_content_with_options(
             )
         })?;
         if foundation::is_hidden_file(path) {
-            continue;
+            return Ok(());
         }
         if path.to_str().is_none() {
             bail!(
@@ -502,7 +551,11 @@ fn scan_content_with_options(
             );
         }
         if !metadata.is_file() {
-            continue;
+            scan.excluded_non_regular_count = scan
+                .excluded_non_regular_count
+                .checked_add(1)
+                .context("content scan excluded entry count overflow")?;
+            return Ok(());
         }
         scan.total_files = scan
             .total_files
@@ -513,14 +566,7 @@ fn scan_content_with_options(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let observed = foundation::batch::DiscoveredSource::from_metadata(path, &metadata)
-            .with_context(|| {
-                format!(
-                    "observe content scan source {}; inventory is incomplete",
-                    path.display()
-                )
-            })?;
-        let route = classify_media_owner(path).with_context(|| {
+        let (observed, route) = observe_scanned_media(path, metadata).with_context(|| {
             format!(
                 "Cannot classify content scan path {}; inventory is incomplete",
                 path.display()
@@ -598,9 +644,9 @@ fn scan_content_with_options(
                 .checked_add(metadata.len())
                 .context("content scan media byte total overflow")?;
         }
-    }
-
-    scan.verify_directories()?;
+        Ok(())
+    })?;
+    scan.source_root = scan.directories.first().map(|dir| dir.resolved.clone());
     if !filter.accepts_video() {
         scan.vid_count = 0;
         routed_videos.clear();

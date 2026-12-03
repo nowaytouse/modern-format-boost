@@ -125,10 +125,21 @@ impl PlannedSource {
             input == proof.source,
             "worker input does not match the planned source; source retained"
         );
-        let metadata = std::fs::metadata(&input).context("planned worker source is unavailable")?;
+        let metadata = match std::fs::metadata(&input) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(crate::UnifiedError::analysis_error(format!(
+                    "planned worker source is missing: {}",
+                    input.display()
+                ))
+                .into());
+            }
+            result => result.context("planned worker source is unavailable")?,
+        };
         ensure!(
             super::CachedFileIdentity::from_metadata(&metadata)? == proof.identity,
-            "worker source identity changed after preflight; source retained and processing refused"
+            crate::UnifiedError::analysis_error(
+                "worker source identity changed after preflight; source retained and processing refused"
+            )
         );
         let observed = DiscoveredSource::from_metadata(&input, &metadata)
             .context("planned worker source could not be read consistently")?;
@@ -136,13 +147,15 @@ impl PlannedSource {
             observed.resolved == proof.resolved
                 && observed.identity == proof.identity
                 && observed.content_blake3() == proof.content_blake3,
-            "worker source changed after preflight; source retained and processing refused"
+            crate::UnifiedError::analysis_error(
+                "worker source changed after preflight; source retained and processing refused"
+            )
         );
         Ok(())
     }
 }
 
-/// The XMP lookup precondition for an IMG worker. This records lookup behavior, not ownership.
+/// The standard worker's XMP lookup precondition. Ownership requires separate evidence.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum PlannedXmp {
@@ -222,47 +235,115 @@ fn encode_xmp_claim(observed: Option<&DiscoveredSource>, ambiguous: bool) -> Res
     Ok(encoded)
 }
 
-/// Lookup of previously observed XMP files using the same keys as metadata delivery.
 #[derive(Default)]
+struct XmpGroup<'a> {
+    sidecars: Vec<&'a Path>,
+    media: Vec<&'a Path>,
+    multiple_sidecars: bool,
+}
+
+/// Filename candidates from one inventory, indexed in both directions for preview and admission.
 pub struct PlannedXmpIndex<'a> {
-    by_directory: HashMap<&'a Path, HashMap<String, Vec<&'a DiscoveredSource>>>,
+    groups: HashMap<(Option<&'a Path>, String), XmpGroup<'a>>,
 }
 
 impl<'a> PlannedXmpIndex<'a> {
-    pub fn insert(&mut self, source: &'a DiscoveredSource) {
-        if let Some(key) = crate::metadata::xmp_candidate_key(source.path()) {
-            self.by_directory
-                .entry(crate::media_conversion_gate::path_parent_or_dot(
-                    source.path(),
-                ))
-                .or_default()
-                .entry(key)
-                .or_default()
-                .push(source);
+    pub fn new(
+        sidecars: impl Iterator<Item = &'a Path>,
+        media: impl Iterator<Item = &'a Path>,
+    ) -> Self {
+        let mut groups = HashMap::<_, XmpGroup>::new();
+        for path in sidecars {
+            if let Some(key) = crate::metadata::xmp_candidate_key(path) {
+                groups
+                    .entry((path.parent(), key))
+                    .or_default()
+                    .sidecars
+                    .push(path);
+            }
         }
+        if !groups.is_empty() {
+            for path in media {
+                let Ok((stem, filename)) = crate::metadata::xmp_source_names(path) else {
+                    continue;
+                };
+                let stem = (path.parent(), stem);
+                let name = (path.parent(), filename);
+                let keys = std::iter::once(&stem).chain((stem != name).then_some(&name));
+                let sidecar_count: usize = keys
+                    .clone()
+                    .filter_map(|key| groups.get(key))
+                    .map(|group| group.sidecars.len())
+                    .sum();
+                for key in keys {
+                    if let Some(group) = groups.get_mut(key) {
+                        group.media.push(path);
+                        group.multiple_sidecars |= sidecar_count > 1;
+                    }
+                }
+            }
+        }
+        Self { groups }
     }
 
-    /// Encode the XMP lookup using the original directory inventory.
+    /// Return possible media in scan order and whether their sidecar selection is ambiguous.
+    #[must_use]
+    pub fn media_candidates(&self, sidecar: &'a Path) -> (&[&'a Path], bool) {
+        let group = crate::metadata::xmp_candidate_key(sidecar)
+            .and_then(|key| self.groups.get(&(sidecar.parent(), key)));
+        group.map_or((&[], false), |g| {
+            (&g.media, g.multiple_sidecars || g.media.len() > 1)
+        })
+    }
+
+    /// Encode a unique bidirectional lookup using the original scan, including filtered media.
     ///
     /// # Errors
-    /// Rejects unsupported source names or failed encoding.
-    pub fn encode_for(&self, input: &Path) -> Result<String> {
+    /// Rejects unsupported names, a missing file observation, or failed encoding.
+    pub fn encode_for(
+        &self,
+        input: &Path,
+        observations: &HashMap<&Path, &DiscoveredSource>,
+    ) -> Result<String> {
         let (stem, filename) = crate::metadata::xmp_source_names(input)?;
-        let Some(directory) = self
-            .by_directory
-            .get(crate::media_conversion_gate::path_parent_or_dot(input))
-        else {
-            return encode_xmp_claim(None, false);
-        };
-        let mut candidates = std::iter::once(&stem)
-            .chain((filename != stem).then_some(&filename))
-            .filter_map(|key| directory.get(key))
-            .flatten()
-            .copied()
-            .filter(|candidate| candidate.path().file_name() != input.file_name());
-        let first = candidates.next();
-        encode_xmp_claim(first, candidates.next().is_some())
+        let compound = (stem != filename).then_some(filename);
+        for name in std::iter::once(stem).chain(compound) {
+            if let Some(group) = self.groups.get(&(input.parent(), name)) {
+                if group.multiple_sidecars || group.media.as_slice() != [input] {
+                    return encode_xmp_claim(None, true);
+                }
+                let [path] = group.sidecars.as_slice() else {
+                    return encode_xmp_claim(None, true);
+                };
+                let observed = observations
+                    .get(path)
+                    .context("scanned XMP candidate observation is missing")?;
+                return encode_xmp_claim(Some(observed), false);
+            }
+        }
+        encode_xmp_claim(None, false)
     }
+}
+
+/// Check that a persisted worker argument is an XMP observation for this media path.
+/// Does not consult the current contents of the directory.
+///
+/// # Errors
+/// Rejects invalid observations and unrelated sidecar paths.
+pub fn validate_xmp_plan_argument(encoded: &str, input: &Path) -> Result<()> {
+    if let PlannedXmp::Present(observation) = PlannedXmp::parse(encoded)? {
+        let input = std::path::absolute(input)?;
+        let (stem, name) = crate::metadata::xmp_source_names(&input)?;
+        let sidecar = &observation.source;
+        ensure!(
+            input.parent() == sidecar.parent()
+                && input.file_name() != sidecar.file_name()
+                && crate::metadata::xmp_candidate_key(sidecar)
+                    .is_some_and(|key| key == stem || key == name),
+            "planned XMP path is not an adjacent candidate for the media"
+        );
+    }
+    Ok(())
 }
 
 /// Bind the actual dependency adjacent to a single-file selection.
@@ -331,6 +412,29 @@ impl PlannedSourceArgs {
     /// Rejects claims on unsupported commands or inputs that no longer match.
     pub fn verify_for_input(&self, input: Option<&Path>) -> Result<()> {
         self.verified_hash_for_input(input).map(|_| ())
+    }
+
+    /// Report a proven file rejection once at the standard worker entry point.
+    ///
+    /// # Errors
+    /// Invalid or stale evidence prevents worker initialization.
+    pub fn admit_worker_input(
+        &self,
+        pipeline: &'static str,
+        input: Option<&Path>,
+    ) -> Result<Option<String>> {
+        self.verified_hash_for_input(input).inspect_err(|error| {
+            if let Some(path) = input {
+                crate::report::report_recoverable_single_file_error(
+                    error,
+                    pipeline,
+                    path,
+                    crate::infra::static_logs::FileFailurePhase::Admission,
+                    Some("source_admission_changed"),
+                    None,
+                );
+            }
+        })
     }
 
     /// Return the admitted content identity for later file-level observations.
@@ -438,9 +542,12 @@ mod tests {
         assert!(args.verify_for_input(Some(&input)).is_err());
 
         let observed = DiscoveredSource::from_metadata(&sidecar, &std::fs::metadata(&sidecar)?)?;
-        let mut index = PlannedXmpIndex::default();
-        index.insert(&observed);
-        args.planned_xmp = Some(index.encode_for(&input)?);
+        let index = PlannedXmpIndex::new(
+            std::iter::once(observed.path()),
+            std::iter::once(input.as_path()),
+        );
+        let observations = HashMap::from([(observed.path(), &observed)]);
+        args.planned_xmp = Some(index.encode_for(&input, &observations)?);
         let claim = args.planned_xmp.as_deref().expect("XMP claim");
         verify_xmp_claim_before_launch(claim, &input)?;
         args.verify_for_input(Some(&input))?;
@@ -450,7 +557,11 @@ mod tests {
         std::fs::remove_file(&ambiguous)?;
 
         std::fs::write(&sidecar, b"<xmp>other</xmp>")?;
-        assert!(args.verify_for_input(Some(&input)).is_err());
+        let changed = args
+            .admit_worker_input("vid", Some(&input))
+            .expect_err("stale XMP");
+        assert!(!crate::BatchErrorMode::LogAndContinue.should_abort_error(&changed));
+        assert!(crate::BatchErrorMode::FailFast.should_abort_error(&changed));
         std::fs::remove_file(&sidecar)?;
         assert!(verify_xmp_claim_before_launch(claim, &input).is_err());
         assert!(args.verify_for_input(Some(&input)).is_err());

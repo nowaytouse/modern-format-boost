@@ -12890,9 +12890,9 @@ fn media_conversion_delivery_batch_mutex_m165() {
     .expect("builder_base.rs must be readable"); // audited: contract test assertion path; panic/expect is test-only failure signal
     let prod_builders = production_scope(&builders);
     assert!(
-        prod_builders.contains("rwlock_read_guard_or_recover")
-            && prod_builders.contains("rwlock_write_guard_or_recover"),
-        "builder_base must use rwlock recovery helpers (M165)"
+        prod_builders.contains("selected_tool_is_available(self.get_command_name())")
+            && !prod_builders.contains("TOOL_CACHE"),
+        "builders must use the selected runtime's availability and final-gate checks (M165)"
     );
 }
 
@@ -15801,8 +15801,8 @@ fn media_conversion_delivery_path_layout_m87() {
     }
     let resolve = gate_fn_body(&gate, "resolve_output_dir_for_delivery");
     assert!(
-        resolve.contains("strip_prefix_or_self") && resolve.contains("path_parent_or_dot"),
-        "resolve_output_dir_for_delivery must use the audited path helpers (M87)"
+        resolve.contains("strip_prefix(base)") && !resolve.contains("strip_prefix_or_self"),
+        "explicit output must reject paths outside the input base (M87)"
     );
     let hits = offending_lines(
         &root,

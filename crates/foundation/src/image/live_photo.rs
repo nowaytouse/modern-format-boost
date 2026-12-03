@@ -10,8 +10,8 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Instant;
 
 // JXL is also protected as an archived still, not a claim of native Live playback.
 const LIVE_STILL_EXTENSIONS: &[&str] =
@@ -187,33 +187,12 @@ pub fn inspect_identifier_pair(
         return LivePhotoIdentifierEvidence::Unavailable;
     }
 
-    // A health smoke test would launch an unbounded ExifTool process before
-    // the deadline. The actual read below checks execution within the budget.
-    let Some(exiftool) =
-        crate::common_utils::resolve_tool_path_with_health(crate::constants::TOOL_EXIFTOOL, |_| {
-            true
-        })
-    else {
-        return LivePhotoIdentifierEvidence::Unavailable;
-    };
     let probe = |path: &Path| {
-        let timeout = deadline
-            .checked_duration_since(Instant::now())?
-            .min(Duration::from_millis(500));
-        let mut command = Command::new(&exiftool);
-        // Disable executable Perl from ExifTool configuration. This must be
-        // the first option, before either the read arguments or input path.
-        command
-            .args(["-config", ""])
-            .args(CONTENT_IDENTIFIER_ARGS)
-            .arg(crate::safe_path_arg(path).as_ref());
-        let output = crate::process_runner::run_command_with_liveness_timeout(
-            &mut command,
-            timeout,
-            timeout,
-            "preflight Live Photo identifier",
-        )
-        .ok()?;
+        let output = crate::metadata::preflight_metadata_output(
+            &CONTENT_IDENTIFIER_ARGS,
+            &[path],
+            deadline,
+        )?;
         read_content_identifier(path, &output).ok().flatten()
     };
     match probe(image) {

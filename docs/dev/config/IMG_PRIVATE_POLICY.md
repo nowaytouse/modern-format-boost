@@ -67,11 +67,11 @@ Pixel-encoded JXL uses exact samples in the source display domain, preserving
 integer precision, alpha and floating-point bit patterns through orientation
 transforms. Pearson correlation, flat-field exemptions and choosing whichever
 raw/oriented reference looks closer cannot authorize JXL delivery or recovery.
-The existing D/E search algorithms are not changed, but a changed-sample D>0
-candidate currently lacks a separately validated strict lossy acceptance
-contract. Such candidates are retained as failures rather than delivered by the
-old statistical check. This is an explicit remaining limitation, not completion
-of the private IMG algorithm/acceptance loop. The format-only default for AVIF,
+When independent decoding confirms a JXL sample mismatch, the worker records
+one failed file and retains the source. Record-and-continue proceeds to the
+next file. Fail-fast leaves pending files unprocessed. Changed-sample D>0
+candidates still require a separately validated lossy acceptance contract.
+The format-only default for AVIF,
 HEIC/HEIF and WebP is also exact: choosing a codec does not opt into a statistical
 acceptance gate. Existing changed-sample lossy outputs can therefore be rejected
 until their separate strict acceptance contract is established; selecting a
@@ -370,6 +370,11 @@ shortlist. It distinguishes the caller-supplied baseline measurement from floor,
 ladder, discovery and binary probe requests, and records the measurement budget
 and actual stop condition. A probe request is not an encoder-process count: a
 request may include compatibility work or fail before launching an encoder.
+Each measured coordinate records the D sent to the encoder, both payload sizes
+in bytes and the active size policy's decision. Ladder records also give the
+signed byte change from the preceding measurement. If discovery still has
+budget when a step crosses its limit, it tests the last permitted coordinate
+once. The configured maximum applies within the perceptual hard ceiling.
 Empty payload measurements and invalid baseline coordinates are rejected rather
 than treated as evidence of a fitting or oversized candidate. Invalid final
 distance/telemetry evidence is not clamped into a valid delivery result.
@@ -395,12 +400,29 @@ probe; a recorded size alone cannot supply a candidate. Reuse checks complete
 file content before and after transport, then repeats health and payload checks.
 Transport refuses an occupied destination. Cancellation rejects a retained hit,
 and finishing the search explicitly cleans remaining owned candidates. The log
-separates probe requests, verified reuse, invalidation, eviction and direct launch
-attempts; fallback requests are not a count of their internal processes.
+separates probe requests, verified reuse, invalidation, eviction, direct launch
+attempts and actual direct encoder starts. Debug events record spawn errors and
+link each started child's wait time and exit status to its process ID, D, E and
+search stage. Each distance search has a separate diagnostic ID. Finalist and refinement rows give the actual
+D, E, verified payload bytes, source payload bytes and result of the active size
+test. These rows precede the final delivery checks. A fallback request may
+invoke several processes.
 
-ImageMagick fallback candidates are not retained because this path does not yet
-provide the complete fallback-pipeline identity. This pool is neither a persistent
-resume cache nor proof of dynamic-library or external configuration identity.
+After direct cjxl fails and the tool policy permits fallback, each ImageMagick
+attempt prepares its actual PNG again. Small prepared streams can reuse a
+candidate from the same search when the PNG digest, direct candidate identity,
+both executables, command arguments, working directories and environments match.
+This includes the actual bit depth, ICC and metadata treatments used by retries.
+The saved JXL must pass the same file and payload checks as a direct candidate.
+The probe uses that fresh measurement once. Final delivery verifies the output independently.
+Once a prepared PNG exceeds 1 MiB, its buffered prefix and remaining bytes
+stream into cjxl and subsequent attempts in that search use the ordinary pipeline.
+Both routes record each successful ImageMagick and cjxl start and its observed
+exit by PID. The measured intervals can overlap during streaming. Switching to
+streaming records the buffered prefix size; completion is recorded after the
+transfer and both successful exits. The pool lasts for
+one search. Executable identity does not independently attest all dynamic
+libraries or external configuration.
 Its fresh command builder captures the inherited environment once and executes
 that prepared command. It does not support arbitrary previously env-cleared
 commands. Final metadata enrichment, pixel/geometry, size and publication Gates

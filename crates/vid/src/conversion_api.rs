@@ -1034,6 +1034,12 @@ pub fn auto_convert_with_cache(
     if let Err(e) = foundation::conversion::validate_input_file(input) {
         return Err(VidQualityError::ConversionError(e));
     }
+    if config.output_dir.is_none() || config.should_delete_original() {
+        foundation::media_conversion_gate::verify_source_write_scope(
+            input,
+            config.base_dir.as_deref(),
+        )?;
+    }
 
     let label = foundation::media_conversion_gate::path_file_name_for_log(input);
     foundation::progress_mode::set_log_context(&label);
@@ -1405,7 +1411,7 @@ ignored: false,
         input,
         config.base_dir.as_deref(),
         config.output_dir.as_deref(),
-    );
+    )?;
 
     std::fs::create_dir_all(&output_dir)?;
 

@@ -1091,6 +1091,24 @@ mod tests {
 
     #[test]
     fn committed_batch_checkpoints_verified_peers_and_resumes_by_uuid() -> anyhow::Result<()> {
+        const CHILD: &str = "MFB_TEST_NATIVE_COMMITTED_BATCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "image::fast_img::native_checkpoint::tests::committed_batch_checkpoints_verified_peers_and_resumes_by_uuid", "--nocapture"])
+                .env(CHILD, "1")
+                .env(crate::constants::ENV_MFB_HOME_ROOT, home.path())
+                .env_remove("MFB_PROGRESS_DIR")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated synthetic checkpoint test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
         let root = tempfile::tempdir()?;
         let mut entries = Vec::new();
         let mut probes = BTreeMap::new();
@@ -1232,7 +1250,10 @@ mod tests {
             &mut progress,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("synthetic observation drift"));
+        assert!(
+            error.to_string().contains("synthetic observation drift"),
+            "{error:#}"
+        );
         assert!(error.to_string().contains("saved 34 of 35 receipts"));
         assert!(
             error

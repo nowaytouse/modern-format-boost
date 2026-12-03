@@ -44,6 +44,13 @@ cancelling discards them and Apply validates through the worker before persisten
 No override means inheritance, not a saved copy of a discovered or inherited value.
 No raw JSON editor or configuration-file rewrite is involved.
 
+Settings compares media overrides with their values when the window opened.
+Apply checks again after the worker validates them. An intervening change to
+the saved media overrides, the media draft or the resource draft stops the
+pending save and leaves the draft open. General and resource settings write
+only the fields the user edited. Changing the window zoom, for example,
+preserves another window's new delivery profile and low-memory setting.
+
 Image settings adjust the current private policy, not a second processing policy.
 The algorithm reference and route-specific limits are recorded in
 [IMG Private Policy](IMG_PRIVATE_POLICY.md).
@@ -453,10 +460,28 @@ hashes observed during the exact roundtrip.
 For standard IMG, VID and mixed runs, History counts OS-confirmed starts
 against the ordered per-file plans for both workers. Version 1 plans cover
 only IMG, even when the run also invoked VID. If dispatch stops, a receipt binds the untouched suffix by
-run, position, invocation IDs and argument digests. A request without a
+run, position, invocation IDs and argument digests. A cancellation observed before
+the current worker's launch request includes that file in the unstarted suffix,
+even if the scheduler already took it from the queue. Version 3 also records the
+exact XMP argument for every planned file, including the undispatched suffix.
+History checks its source relationship and compares it with the requested
+worker arguments or the recorded suffix digest. The selected run's local
+diagnostic export includes these historical sidecar observations. Version 1
+and 2 plans did not record the sidecar. A request without a
 process observation stays unknown. Each valid per-file request consumes
 its own plan once. The reader separately limits unplanned requests to 1,000
 per run and retains its per-session byte and event limits.
+
+For standard IMG, the detailed routing preview (schema 12) and new version 3
+History plans can include a source format and its JXL fidelity constraint.
+Discovery reads the header and hashes the full file using the same open file.
+For JPEG the JXL route requires byte-exact JPEG reconstruction. For PNG it
+requires lossless pixel encoding. Other recognized headers leave compression
+and fidelity to the worker's media inspection. History binds this observation
+to the original queue entry, source digest and invocation. Its local diagnostic
+export can show it even for a worker that never started. Earlier plans have
+no such observation. The field records no chosen encoder, actual distance,
+effort, successful verification or permission to delete a source.
 
 A signal-terminated worker has a PID and signal number in its process receipt.
 Its live and stored processing counts carry a null exit code. Older summaries
@@ -482,6 +507,10 @@ source cleanup stops record the exact media path and reason
 without adding a conversion failure or claiming the source or its companion
 was retained. Older receipts leave the phase unknown. The observations do not
 identify the individual encoder or prove the current safety of the source.
+The File Issues tab shows each recorded phase, including cleanup issues in
+runs with zero conversion failures. Selecting a missing recorded absolute
+path displays a location warning. Show in Finder rechecks the recorded path
+at the time of the action.
 For a failure with an admitted source hash, the worker can also record the
 content format. It reads the signature and hashes the same open regular file,
 then checks the path still names that observation. A changed, missing,
@@ -940,6 +969,12 @@ relays only the verification phase and bounded custody events that match the
 spawned verifier's process ID. The final integrity result is handled separately
 after exit. Cleanup's own follow-up recheck adds no second progress sequence.
 
+When finishing an existing failed-only Photos attempt whose source root is
+already absent, the same activity counts the combined output and original
+receipts after their UUIDs resolve. A resource advances the count after both
+its full hash and quarantine check pass. The separate finalization transaction
+must still succeed before the task is reported as complete.
+
 ### Local Gate 1 File-check Activity
 
 The existing `MFB_GATE_ACTIVITY` schema 1 reports file-check attempts within the
@@ -988,11 +1023,12 @@ the authoritative final gate outcome, later input rechecks, and source cleanup
 authorization with their existing receipts. It adds no media scan, hash or
 library query.
 
-During the quarantine step, a file count appears when the nonempty receipt
+During the custody and quarantine steps, a file count appears when the nonempty receipt
 inventory agrees with the working and recorded output counts and each receipt
-path matches an explicit, unique output path. It counts import receipts
-checked for a quarantine flag. A flagged receipt counts as checked and can
-still block delivery. Its final diagnostic retains that count. Earlier records
+path matches an explicit, unique output path. Each step counts the receipts it
+has examined. An unconfirmed custody status or a quarantine flag still blocks
+delivery even after every receipt has been checked. The final diagnostic retains
+the count from the blocking step. Earlier records
 without file counts continue to show the stage alone.
 
 The uncached final sidecar check reports source and companion preparation
@@ -1033,10 +1069,22 @@ Photos delivery, or permission to clean up a source.
 
 ## Launcher Preflight Content Identity
 
-The read-only routing report uses schema 8. Every visible inventory entry
+The read-only routing report uses schema 9. Every visible inventory entry
 carries `content_blake3`, the lowercase BLAKE3 digest of the complete bytes
 observed during that scan. The native inspector validates and displays it.
-Schema 3 through 7 reports remain readable with their original evidence.
+The inspector reads schemas 3 through 8 under their original matching rules.
+Schema 9 uses the worker's lowercase filename and stem lookup in the same
+directory for XMP. It reports ambiguity both when several media match a
+sidecar and when a medium has several matching sidecars. The original paths
+remain byte-distinct. A filename match identifies a candidate only.
+Standard IMG and VID workers recheck the selected sidecar and its full content
+before processing. A newly appeared, missing, replaced or ambiguous sidecar
+blocks that file under the configured batch error policy. In a directory scan,
+media excluded by the current processing filter still count as possible owners.
+A confirmed metadata mismatch on one staged output records a file failure in
+History before the worker exits. In `log-and-continue` mode the launcher can
+then submit the next file. `fail-fast` stops the remaining queue. Missing or
+contradictory worker counts and unclassified I/O errors still stop the batch.
 For selected media, schema 7 samples available and total physical memory once
 for the batch. An unavailable or inconsistent probe leaves the observation
 unknown. This snapshot neither reserves RAM nor predicts encoder peak usage.
@@ -1463,6 +1511,15 @@ parent's outcomes, gates or receipts. Successful parent media are outside the
 child's work set, including when their sources and local outputs have already
 been safely removed.
 
+In the manual preview, **Check previously imported originals** is available for
+completed Photos tasks with recorded originals. It looks up only their recorded
+UUIDs and rereads the original bytes in the bound, currently open library. The
+result reports the count when every original matches or shows that the group
+could not be confirmed. The ordinary preview skips this extra read. A successful
+check describes those saved receipts only. Current source completion, reusable
+encodings and possible duplicate imports elsewhere in the library remain separate
+quantities.
+
 The immutable Core relation binds the exact parent snapshot, processing
 contract, requested local/Photos delivery and admitted failed sources. Each
 admission retains the parent's source hash separately from the newly observed
@@ -1806,6 +1863,33 @@ timestamps.
 
 ## Standard Worker Preflight Admission
 
+The native routing inspector shows per-file details when a complete snapshot
+fits within 2,000 rows and 1 MiB. Larger reports show totals from the full
+scan, including media excluded by the current selection. Select a single file
+or a smaller directory to see individual routing decisions. The standard
+`--plan-json` output still contains the full inventory.
+On systems with special filesystem entries such as sockets and named pipes,
+the inspector reports their excluded count separately from ordinary files.
+The scan reads their file type and leaves them out of processing.
+
+Standard IMG and VID retain a selected symbolic-link media file and record
+its rejection before starting its worker. A file reached through a directory
+alias still undergoes ordinary source identity and content checks. Workers use
+the original relative directory to place deliveries under the selected output.
+They reject paths outside the input root and links within the output layout.
+Before adjacent writes or source removal, the resolved source must be within
+the input root. A worker that reports a conversion for a directory task must produce the expected
+output directory. If it is missing, the launcher records a failed batch and
+withholds its size comparison. A directory with only retained items can
+complete without an output or size comparison.
+
+Standard directory verification requires separate input and output trees. It
+checks the selected output and its traversed directories again before reporting
+a result. A link in place of the output root or a source alias into that tree
+makes verification unavailable. The verifier creates its report after checking
+the media. An explicit report path must be unused. Separately generated reports
+in the same second have independent filenames.
+
 Standard read-only preflight reports whether XMP sidecars passed its bounded
 XML syntax check, were rejected, or could not be checked. The preview checks
 attribute syntax, predefined entity references, comments and text placement
@@ -1813,6 +1897,13 @@ in addition to the shared structure check. Archive admission keeps its
 existing structure checks. The added XML reads are limited to 128 attempts and
 8 MiB per selected input. Filename matches remain candidates for association.
 The XML result does not attest to RDF semantics or ownership by a media file.
+For unique candidates with checked XML, preflight compares any single current
+`xmpMM:DocumentID` reported by ExifTool in both files. Schema 13 reports whether
+the tag text agrees. Missing or duplicate IDs, named RDF subjects, diagnostics
+and changed inputs leave the filename candidate unverified. The preview omits
+the actual IDs and shares a single budget of eight pairs and two seconds with
+Live Photo, which is inspected first. This evidence grants no merge, import or
+cleanup authority.
 
 Standard launcher runs submit one selected media file per IMG/VID invocation in
 both record-and-continue and fail-fast modes. They do not send the source
@@ -2037,6 +2128,12 @@ for further source changes. On macOS it also compares the built and signed
 Rust tools' Mach-O UUIDs. A Rust-only update reuses the native host and
 refreshes the signed App resources.
 
+The native host's completion record binds the Swift sources, bundle
+resources, localizations and application version used for its build. An
+older completion record triggers one native rebuild. Smart Build checks the
+inputs after the background self-test and compares the staged record again
+before publishing the GUI.
+
 ## IMG Tool Runtime Lifetime
 
 External tool pinning is off by default. Standard IMG, Fast IMG and Restore
@@ -2088,6 +2185,20 @@ private snapshot survives upgrades or removal of the original installation.
 Historical completed-file proofs without recorded tool authority require fresh
 verification. Non-macOS has no persisted snapshot authority for pinned resume.
 
+Standard IMG and VID directory workers check each saved delivery when they reach
+its source. They compare the effective processing settings, source and adjacent
+XMP/AAE observations, the complete bytes of the actual output, and any required
+AAE copy. A verified match counts as a skip with zero new converted bytes.
+A missing output is eligible for processing again. If an existing recorded file
+has changed, the worker reports a conflict and preserves it. Source-only records
+from older versions cannot establish a delivery match.
+
+An interrupted directory run keeps its progress through output verification,
+passthrough copying and directory metadata finalization. To resume with saved
+deliveries, use their original processing settings. These local records apply
+to standard directory workers. Photos import and source deletion have their
+own verification requirements.
+
 With pinning enabled, IMG checks private snapshot hashes before each encoding
 wave and critical delivery or deletion boundary. Executable filesystem identity is an additional
 early change detector, not content proof. After a failed operation, full private
@@ -2136,6 +2247,20 @@ a failed read. `--history-stats --check-integrity` still scans the records and
 returns exact output totals alongside its read-only structural checks. Those
 checks do not establish media, event-JSON or Photos correctness.
 
+The independent verifier reads selected diagnostic logs line by line. When a
+source has been removed, its nearest surviving directory must still resolve
+inside the selected input for the record to appear. Selecting a missing log
+returns an error. A conversion row uses its terminal status marker, and distinct
+outcomes from the same file or different logs remain visible in the report.
+These historical observations do not grant delivery or cleanup permission.
+
+Standard directory verification requires readable selected routing evidence.
+Malformed JSON session records or conflicting routes for the same relative path
+make verification unavailable. Identical repeated routes and legacy plain route records are supported.
+A case-folded or whitespace-trimmed filename alone cannot establish the output
+mapping. Count matching requires the same relative stem. Linked media candidates
+and files that disappear before size measurement cannot supply a clean inventory.
+
 ## Large-batch Local Verification and Recovery
 
 Fast IMG saves successful per-file Gate 1 checks in the dedicated rebuildable
@@ -2183,8 +2308,13 @@ with the backup. To check it later, run `cache_cleaner --check-core-backup
 PATH --expected-backup-blake3 DIGEST --json`. The command checks the exact
 bytes against the receipt and verifies the versioned Core tables on a private
 copy. It refuses cache databases, links and adjacent SQLite sidecars. The
-original snapshot stays untouched. This check neither activates the snapshot
-nor establishes its provenance without an independently retained receipt.
+original snapshot stays untouched. The backup receipt also reports `origin` as
+`matched_root_record` or `unconfirmed`. Add `--expected-core-root ABSOLUTE_ROOT`
+to require a match with that root's recorded Core generation, even if the active
+database is missing. If the root or its initialization or relocation records
+change during inspection, the check fails and must be repeated.
+A matching generation can have newer commits. This check
+does not activate the snapshot or authorize resuming a task.
 
 The first successful ordinary Core write binds the selected database to
 `.core-state-origin.json` in the application state root. The database stores
@@ -2208,6 +2338,16 @@ SQLite snapshot, including SQLite row identifiers and unknown tables. Keep the
 retained database and backup in place. Older binaries should use an isolated
 root if needed after the location change. Cache inspection, pruning previews,
 and routine launches never run migration.
+
+Migration also saves a receipt at the top of the application state root,
+outside both managed directories. An existing migrated installation gains
+this receipt on its next verified Core write or explicit migration check.
+If both directories go missing after that, normal inspection and processing
+report the lost state. The integrity check returns `core_database_missing`;
+Settings asks the user to return the verified original database and check again.
+The root receipt can identify a matching portable
+backup by its Core generation, including when a storage directory has been
+recreated empty. It cannot establish the time of the latest commit.
 
 If the activated database is missing, `cache_cleaner --preview-core-recovery
 --json` verifies the historical rollback snapshot and reports its BLAKE3. After

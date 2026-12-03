@@ -57,8 +57,18 @@ fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn detect_true_format(path: &Path) -> Result<String> {
-    let kind = rust_detect_true_format(path)?;
-    Ok(match kind {
+    Ok(media_format_name(rust_detect_true_format(path)?))
+}
+
+/// Detect a verification input without following a file symlink.
+pub fn detect_regular_media_format(path: &Path) -> Result<String> {
+    Ok(media_format_name(
+        foundation::image::format_detect::detect_regular_file_format(path)?,
+    ))
+}
+
+fn media_format_name(kind: FormatKind) -> String {
+    match kind {
         FormatKind::Jpeg => "jpeg".to_string(),
         FormatKind::Png => "png".to_string(),
         FormatKind::Heic => "heic".to_string(),
@@ -82,7 +92,7 @@ pub fn detect_true_format(path: &Path) -> Result<String> {
         FormatKind::Mkv => "mkv".to_string(),
         FormatKind::Webm => "webm".to_string(),
         FormatKind::Unknown => "unknown".to_string(),
-    })
+    }
 }
 
 pub fn is_animated_webp(path: &Path) -> Result<bool> {
@@ -284,21 +294,43 @@ pub fn true_format_owner(path: &Path, true_format: &str) -> Result<Option<String
     Ok(Some(PIPELINE_IMAGE.to_string()))
 }
 
-pub fn classify_media_owner(path: &Path) -> Result<Option<String>> {
+fn classifiable_path(path: &Path) -> bool {
     let filename = match path.file_name().and_then(|f| f.to_str()) {
         Some(f) => f,
-        None => return Ok(None),
+        None => return false,
     };
     if filename.starts_with('.') {
-        return Ok(None);
+        return false;
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && SKIP_EXTS.contains(&ext.to_lowercase().as_str())
     {
+        return false;
+    }
+    true
+}
+
+pub fn classify_media_owner(path: &Path) -> Result<Option<String>> {
+    if !classifiable_path(path) {
         return Ok(None);
     }
-    let true_format = detect_true_format(path)?;
-    true_format_owner(path, &true_format)
+    true_format_owner(path, &detect_true_format(path)?)
+}
+
+pub(crate) fn observe_scanned_media(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(foundation::batch::DiscoveredSource, Option<String>)> {
+    use foundation::batch::DiscoveredSource;
+    if !classifiable_path(path) {
+        return Ok((DiscoveredSource::from_metadata(path, metadata)?, None));
+    }
+    let source = DiscoveredSource::from_media_metadata(path, metadata)?;
+    let kind = source
+        .observed_format()
+        .context("missing scanned media format")?;
+    let owner = true_format_owner(path, &media_format_name(kind))?;
+    Ok((source, owner))
 }
 
 pub fn true_format_matches_processing_mode(
@@ -969,28 +1001,29 @@ pub fn is_video_like(path: &Path) -> Result<bool> {
 pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, String>> {
     let mut routing = HashMap::new();
     for path in audit_paths {
-        if !path.is_file() {
-            continue;
-        }
-        let reader = BufReader::new(File::open(path)?);
+        let resolved = path
+            .canonicalize()
+            .with_context(|| format!("resolve session audit {}", path.display()))?;
+        let file = foundation::io_utils::open_regular_nofollow(&resolved)
+            .with_context(|| format!("open session audit {}", path.display()))?;
+        let reader = BufReader::new(file);
         for (index, line) in reader.lines().enumerate() {
             if index % 256 == 0 {
                 foundation::batch_control::checkpoint()?;
             }
             let line = line?;
-            if !line.contains("ROUTED pipeline=") {
-                continue;
-            }
-            let json = if line.starts_with('{') {
-                serde_json::from_str::<serde_json::Value>(&line).ok()
+            let json;
+            let event = if line.trim_start().starts_with('{') {
+                json = serde_json::from_str::<serde_json::Value>(&line).with_context(|| {
+                    format!("invalid session audit record on line {}", index + 1)
+                })?;
+                let Some(event) = json.get("event").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                event
             } else {
-                None
+                line.as_str()
             };
-            let event = json
-                .as_ref()
-                .and_then(|row| row.get("event"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&line);
             let Some((pipeline, relative)) = event
                 .strip_prefix("ROUTED pipeline=")
                 .and_then(|record| record.split_once(" path="))
@@ -1009,7 +1042,14 @@ pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, S
             {
                 continue;
             }
-            routing.insert(relative.to_owned(), pipeline.to_owned());
+            if let Some(previous) = routing.insert(relative.to_owned(), pipeline.to_owned())
+                && previous != pipeline
+            {
+                anyhow::bail!(
+                    "conflicting session routes for the same source on line {}",
+                    index + 1
+                );
+            }
         }
     }
     Ok(routing)
@@ -1115,10 +1155,9 @@ pub fn load_rust_outcomes_from_logs(
     };
 
     for log_path in log_paths {
-        if !log_path.is_file() {
-            continue;
-        }
-        let reader = BufReader::new(File::open(log_path)?);
+        let file = foundation::io_utils::open_regular_nofollow(log_path)
+            .with_context(|| format!("open processor log {}", log_path.display()))?;
+        let reader = BufReader::new(file);
         for (index, line) in reader.lines().enumerate() {
             if index % 256 == 0 {
                 foundation::batch_control::checkpoint()?;

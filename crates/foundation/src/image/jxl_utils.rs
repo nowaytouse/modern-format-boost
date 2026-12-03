@@ -9,7 +9,9 @@
 use crate::VmafBuilder;
 use crate::builder_base::ToolBuilder;
 use anyhow::Context;
+use std::io;
 use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Whether an otherwise healthy JXL can reproduce its original JPEG bytes.
@@ -956,58 +958,63 @@ fn try_confirmed_png_8bit_retry(
     input: &Path,
     base_request: ImagemagickCjxlPipelineRequest<'_>,
     attempt_label: &str,
-) -> bool {
-    match classify_png_eight_bit_retry(get_png_bit_depth(input)) {
-        PngEightBitRetryDisposition::ConfirmedEightBit => {
-            crate::progress_mode::emit_stderr(&format!(
-                "   {} {attempt_label}: 8-bit depth (-depth 8 -strip, 8-bit source confirmed)",
-                crate::modern_ui::symbols::styled_retry_icon()
-            ));
-            if run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
-                metadata_policy: JxlMetadataPolicy::Strip,
-                output_depth: 8,
-                ..base_request
-            })
-            .is_ok()
-            {
+    pipeline: &mut impl FnMut(
+        ImagemagickCjxlPipelineRequest<'_>,
+    ) -> std::io::Result<ImagemagickPipelineResult>,
+) -> std::io::Result<bool> {
+    Ok(
+        match classify_png_eight_bit_retry(get_png_bit_depth(input)) {
+            PngEightBitRetryDisposition::ConfirmedEightBit => {
                 crate::progress_mode::emit_stderr(&format!(
-                    "   {} {attempt_label} succeeded",
-                    crate::modern_ui::symbols::styled_ok_fail_label(true)
+                    "   {} {attempt_label}: 8-bit depth (-depth 8 -strip, 8-bit source confirmed)",
+                    crate::modern_ui::symbols::styled_retry_icon()
                 ));
-                crate::progress_mode::fallback_success();
-                true
-            } else {
+                if pipeline(ImagemagickCjxlPipelineRequest {
+                    metadata_policy: JxlMetadataPolicy::Strip,
+                    output_depth: 8,
+                    ..base_request
+                })?
+                .is_ok()
+                {
+                    crate::progress_mode::emit_stderr(&format!(
+                        "   {} {attempt_label} succeeded",
+                        crate::modern_ui::symbols::styled_ok_fail_label(true)
+                    ));
+                    crate::progress_mode::fallback_success();
+                    true
+                } else {
+                    crate::progress_mode::emit_stderr(&format!(
+                        "   {} {attempt_label} failed",
+                        crate::modern_ui::symbols::styled_ok_fail_label(false)
+                    ));
+                    false
+                }
+            }
+            PngEightBitRetryDisposition::HigherBitDepth => {
                 crate::progress_mode::emit_stderr(&format!(
-                    "   {} {attempt_label} failed",
-                    crate::modern_ui::symbols::styled_ok_fail_label(false)
+                    "   {}  Higher-bit-depth PNG source confirmed; refusing to downgrade to 8-bit",
+                    crate::modern_ui::symbols::styled_warning_icon()
                 ));
                 false
             }
-        }
-        PngEightBitRetryDisposition::HigherBitDepth => {
-            crate::progress_mode::emit_stderr(&format!(
-                "   {}  Higher-bit-depth PNG source confirmed; refusing to downgrade to 8-bit",
-                crate::modern_ui::symbols::styled_warning_icon()
-            ));
-            false
-        }
-        PngEightBitRetryDisposition::Unknown => {
-            crate::media_conversion_gate::delivery_jxl_path_audit(
-                "delivery_jxl",
-                input,
-                format!(
-                    "JXL CONVERSION AUDIT: Failed to detect PNG bit depth for '{}' | Preserving \
+            PngEightBitRetryDisposition::Unknown => {
+                crate::media_conversion_gate::delivery_jxl_path_audit(
+                    "delivery_jxl",
+                    input,
+                    format!(
+                        "JXL CONVERSION AUDIT: Failed to detect PNG bit depth for '{}' | Preserving \
                      unknown precision; refusing speculative 8-bit retry",
-                    input.display()
-                ),
-            );
-            crate::progress_mode::emit_stderr(&format!(
-                "   {}  PNG bit depth unavailable; refusing speculative 8-bit downgrade",
-                crate::modern_ui::symbols::styled_warning_icon()
-            ));
-            false
-        }
-    }
+                        input.display()
+                    ),
+                );
+                crate::progress_mode::emit_stderr(&format!(
+                    "   {}  PNG bit depth unavailable; refusing speculative 8-bit downgrade",
+                    crate::modern_ui::symbols::styled_warning_icon()
+                ));
+                false
+            }
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1059,6 +1066,109 @@ pub struct ImagemagickCjxlPipelineRequest<'a> {
     pub flags: crate::ConvertFlags,
 }
 
+/// One running fallback process with its start time and actual candidate parameters.
+pub struct JxlFallbackChild<'a> {
+    /// Process handle for connecting pipes, collecting stderr, or requesting termination.
+    pub process: Child,
+    tool: &'static str,
+    stage: &'a str,
+    distance: f32,
+    effort: u8,
+    started: Instant,
+}
+
+impl JxlFallbackChild<'_> {
+    /// Wait for this process and record its exit status and elapsed wall time.
+    /// Concurrent pipeline stages can have overlapping intervals.
+    ///
+    /// # Errors
+    /// Returns the operating system's wait error if the exit status is unavailable.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let result = self.process.wait();
+        let status = result.as_ref().ok();
+        tracing::debug!(target: "mfb.algorithm", tool = self.tool, pid = self.process.id(),
+            stage = self.stage, distance = %self.distance, effort = self.effort,
+            wait_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            wait_failed = result.is_err(), status = status.map(tracing::field::display),
+            exit_code = status.and_then(ExitStatus::code), success = status.map(ExitStatus::success),
+            error_kind = result.as_ref().err().map(|error| tracing::field::debug(error.kind())),
+            "JXL fallback child wait returned");
+        result
+    }
+}
+
+impl ImagemagickCjxlPipelineRequest<'_> {
+    /// Start one configured pipeline command and record its PID and candidate parameters.
+    ///
+    /// # Errors
+    /// Returns the operating system's spawn error when the command fails to start.
+    pub fn spawn_child<'stage>(
+        self,
+        command: &mut Command,
+        tool: &'static str,
+        stage: &'stage str,
+    ) -> io::Result<JxlFallbackChild<'stage>> {
+        let process = command.spawn().inspect_err(|error| {
+            tracing::debug!(target: "mfb.algorithm", tool, stage, distance = %self.distance,
+                effort = self.effort, error_kind = ?error.kind(), "JXL fallback child failed to start");
+        })?;
+        let started = Instant::now();
+        tracing::debug!(target: "mfb.algorithm", tool, pid = process.id(), stage,
+            distance = %self.distance, effort = self.effort, "JXL fallback child started");
+        Ok(JxlFallbackChild {
+            process,
+            tool,
+            stage,
+            distance: self.distance,
+            effort: self.effort,
+            started,
+        })
+    }
+
+    /// Complete commands for this concrete attempt, including the exact PNG transport and encoding policy.
+    #[must_use]
+    pub fn commands(self) -> (std::process::Command, std::process::Command) {
+        let ImagemagickCjxlPipelineRequest {
+            input,
+            output,
+            distance,
+            effort,
+            max_threads,
+            metadata_policy,
+            output_depth,
+            icc_policy,
+            flags,
+        } = self;
+        debug_assert!(crate::constants::is_supported_jxl_effort(effort));
+
+        let mut magick_builder = crate::image_builders::MagickBuilder::new();
+        magick_builder
+            .input(input)
+            .strip(metadata_policy.should_strip())
+            .use_stdout(true);
+
+        magick_builder.depth(output_depth);
+
+        if icc_policy.should_normalize() {
+            magick_builder
+                .define("png:preserve-colormap", "false")
+                .set("colorspace", "sRGB");
+        }
+
+        let mut cjxl_builder = crate::jxl_builder::CjxlBuilder::new();
+        cjxl_builder
+            .use_stdin(true)
+            .output(output)
+            .distance(distance)
+            .effort(effort)
+            .threads(max_threads)
+            .apple_compat(flags.contains(crate::ConvertFlags::APPLE_COMPAT))
+            .fixed_features(flags.contains(crate::ConvertFlags::JXL_FIXED_FEATURES));
+
+        (magick_builder.build(), cjxl_builder.build())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ModeLockedImagemagickCjxlPipelineRequest<'a> {
     pub input: &'a Path,
@@ -1090,149 +1200,80 @@ pub struct ModeLockedImagemagickCjxlPipelineRequest<'a> {
 fn run_imagemagick_cjxl_pipeline_with_effort(
     request: ImagemagickCjxlPipelineRequest<'_>,
 ) -> std::result::Result<(), (bool, bool, String)> {
+    use crate::infra::logging::ChildStderrReader;
+    use std::fmt::Write as _;
     use std::process::Stdio;
-    let ImagemagickCjxlPipelineRequest {
-        input,
-        output,
-        distance,
-        effort,
-        max_threads,
-        metadata_policy,
-        output_depth,
-        icc_policy,
-        flags,
-    } = request;
-    debug_assert!(crate::constants::is_supported_jxl_effort(effort));
+    let (mut magick_command, mut cjxl_command) = request.commands();
+    let stage = "streaming pipeline";
+    let mut magick_proc = request
+        .spawn_child(magick_command.stderr(Stdio::piped()), "magick", stage)
+        .map_err(|e| {
+            let line = format!(
+                "   {} ImageMagick not available or failed to start: {e}",
+                crate::modern_ui::symbols::styled_ok_fail_label(false)
+            );
+            crate::progress_mode::emit_stderr(&line);
+            (false, false, line)
+        })?;
 
-    let mut magick_builder = crate::image_builders::MagickBuilder::new();
-    magick_builder
-        .input(input)
-        .strip(metadata_policy.should_strip())
-        .use_stdout(true);
-
-    magick_builder.depth(output_depth);
-
-    if icc_policy.should_normalize() {
-        magick_builder
-            .define("png:preserve-colormap", "false")
-            .set("colorspace", "sRGB");
-    }
-
-    let mut magick_proc = magick_builder.build().spawn().map_err(|e| {
-        let line = format!(
-            "   {} ImageMagick not available or failed to start: {e}",
-            crate::modern_ui::symbols::styled_ok_fail_label(false)
-        );
-        crate::progress_mode::emit_stderr(&line);
-        (false, false, String::new())
-    })?;
-
-    let magick_stdout = magick_proc.stdout.take().ok_or_else(|| {
-        if let Err(err) = magick_proc.kill() {
+    let magick_stdout = magick_proc.process.stdout.take().ok_or_else(|| {
+        if let Err(err) = magick_proc.process.kill() {
             crate::progress_mode::emit_stderr(&format!(
                 "   {} Failed to stop ImageMagick after stdout capture failure: {err}",
                 crate::modern_ui::symbols::styled_warning_icon()
             ));
         }
-        (false, false, String::new())
+        let _ = magick_proc.wait();
+        (
+            false,
+            false,
+            "ImageMagick stdout pipe unavailable".to_owned(),
+        )
     })?;
 
-    // Drain ImageMagick stderr in background to avoid blocking when pipe buffer
-    // fills. Limit to 1MB to prevent memory issues in low-memory scenarios.
-    let magick_stderr_thread = magick_proc.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut s = String::new();
-            if let Err(err) = stderr
-                .take(crate::numeric_cast::usize_to_u64(
-                    crate::constants::STDERR_DRAIN_LIMIT,
-                ))
-                .read_to_string(&mut s)
-            {
-                crate::log_rare_error!("Stderr Pipe", "Failed to read ImageMagick stderr: {err}");
-            }
-            s
-        })
-    });
-
-    let mut cjxl_builder = crate::jxl_builder::CjxlBuilder::new();
-    cjxl_builder
-        .use_stdin(true)
-        .output(output)
-        .distance(distance)
-        .effort(effort)
-        .threads(max_threads)
-        .apple_compat(flags.contains(crate::ConvertFlags::APPLE_COMPAT))
-        .fixed_features(flags.contains(crate::ConvertFlags::JXL_FIXED_FEATURES));
-
-    let mut cjxl_proc = cjxl_builder
-        .build()
-        .stdin(magick_stdout)
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut cjxl_proc = request
+        .spawn_child(
+            cjxl_command.stdin(magick_stdout).stderr(Stdio::piped()),
+            "cjxl",
+            stage,
+        )
         .map_err(|e| {
             let line = format!(
                 "   {} Failed to start cjxl process: {e}",
                 crate::modern_ui::symbols::styled_ok_fail_label(false)
             );
             crate::progress_mode::emit_stderr(&line);
-            if let Err(err) = magick_proc.kill() {
+            if let Err(err) = magick_proc.process.kill() {
                 crate::progress_mode::emit_stderr(&format!(
                     "   {} Failed to stop ImageMagick after cjxl startup failure: {err}",
                     crate::modern_ui::symbols::styled_warning_icon()
                 ));
             }
-            (false, false, String::new())
+            let _ = magick_proc.wait();
+            (false, false, format!("Failed to start cjxl: {e}"))
         })?;
+    // Command retains its stdin handle for reuse; only cjxl should keep the pipe readable.
+    drop(cjxl_command);
 
-    // Drain cjxl stderr in background so cjxl does not block when pipe buffer
-    // fills. Limit to 1MB to prevent memory issues in low-memory scenarios.
-    let cjxl_stderr_thread = cjxl_proc.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut s = String::new();
-            if let Err(err) = stderr
-                .take(crate::numeric_cast::usize_to_u64(
-                    crate::constants::STDERR_DRAIN_LIMIT,
-                ))
-                .read_to_string(&mut s)
-            {
-                crate::log_rare_error!("Stderr Pipe", "Failed to read cjxl stderr: {err}");
-            }
-            s.trim().to_string()
-        })
-    });
+    let magick_reader = ChildStderrReader::start(magick_proc.process.stderr.take());
+    let cjxl_reader = ChildStderrReader::start(cjxl_proc.process.stderr.take());
 
     let magick_status = magick_proc.wait();
     let cjxl_status = cjxl_proc.wait();
 
-    let magick_stderr = match magick_stderr_thread {
-        Some(handle) => handle.join().map_err(|_| {
-            crate::log_rare_error!(
-                "Background Thread",
-                "ImageMagick stderr capture thread panicked"
-            );
+    let diagnostic = |reader: ChildStderrReader, tool| {
+        reader.finish().map_err(|err| {
             (
                 false,
                 false,
-                "ImageMagick stderr capture thread panicked".to_string(),
+                format!("Failed to capture {tool} stderr: {err}"),
             )
-        })?,
-        None => String::new(),
+        })
     };
-    let cjxl_stderr = match cjxl_stderr_thread {
-        Some(handle) => handle.join().map_err(|_| {
-            crate::log_rare_error!("Background Thread", "cjxl stderr capture thread panicked");
-            (
-                false,
-                false,
-                "cjxl stderr capture thread panicked".to_string(),
-            )
-        })?,
-        None => String::new(),
-    };
+    let magick_stderr = diagnostic(magick_reader, "ImageMagick")?;
+    let cjxl_stderr = diagnostic(cjxl_reader, "cjxl")?;
 
-    let magick_ok = match magick_status {
+    let magick_ok = match &magick_status {
         Ok(status) if status.success() => true,
         Ok(status) => {
             let line = format!(
@@ -1268,7 +1309,7 @@ fn run_imagemagick_cjxl_pipeline_with_effort(
         }
     };
 
-    let cjxl_ok = match cjxl_status {
+    let cjxl_ok = match &cjxl_status {
         Ok(status) if status.success() => true,
         Ok(status) => {
             let exit_code = status.code();
@@ -1317,7 +1358,29 @@ fn run_imagemagick_cjxl_pipeline_with_effort(
     if magick_ok && cjxl_ok {
         Ok(())
     } else {
-        Err((magick_ok, cjxl_ok, cjxl_stderr))
+        let status_text = |status: &std::io::Result<std::process::ExitStatus>| match status {
+            Ok(exit) => exit.to_string(),
+            Err(error) => error.to_string(),
+        };
+        let reason = if magick_ok {
+            format!("cjxl {}: {}", status_text(&cjxl_status), cjxl_stderr.trim())
+        } else {
+            let mut message = format!(
+                "ImageMagick {}: {}",
+                status_text(&magick_status),
+                crate::io_utils::tail_error_lines(&magick_stderr, 2)
+            );
+            if !cjxl_ok {
+                let _ = write!(
+                    message,
+                    "\ncjxl {}: {}",
+                    status_text(&cjxl_status),
+                    crate::io_utils::tail_error_lines(&cjxl_stderr, 2)
+                );
+            }
+            message
+        };
+        Err((magick_ok, cjxl_ok, reason))
     }
 }
 
@@ -1380,6 +1443,29 @@ pub fn try_imagemagick_fallback_with_effort(
     max_threads: usize,
     flags: crate::ConvertFlags,
 ) -> std::result::Result<(), std::io::Error> {
+    try_imagemagick_fallback_observed(input, output, distance, effort, max_threads, flags, |_| {
+        Ok(None)
+    })
+}
+
+/// Whether the producer and encoder succeeded, with the diagnostic used by classified retries.
+pub type ImagemagickPipelineResult = Result<(), (bool, bool, String)>;
+
+/// An observed attempt must use the exact commands in the request.
+/// Returning None preserves the normal streaming pipeline and all classified retries.
+/// # Errors
+/// Returns an I/O error on conversion or when the observer cannot validate its inputs.
+pub fn try_imagemagick_fallback_observed(
+    input: &Path,
+    output: &Path,
+    distance: f32,
+    effort: u8,
+    max_threads: usize,
+    flags: crate::ConvertFlags,
+    mut observe: impl FnMut(
+        ImagemagickCjxlPipelineRequest<'_>,
+    ) -> std::io::Result<Option<ImagemagickPipelineResult>>,
+) -> std::io::Result<()> {
     debug_assert!(crate::constants::is_supported_jxl_effort(effort));
     let base_request = ImagemagickCjxlPipelineRequest {
         input,
@@ -1399,7 +1485,10 @@ pub fn try_imagemagick_fallback_with_effort(
         crate::modern_ui::symbols::styled_retry_icon(),
         input.display()
     ));
-    match run_imagemagick_cjxl_pipeline_with_effort(base_request) {
+    let mut pipeline = |request: ImagemagickCjxlPipelineRequest<'_>| -> std::io::Result<ImagemagickPipelineResult> {
+        Ok(observe(request)?.unwrap_or_else(|| run_imagemagick_cjxl_pipeline_with_effort(request)))
+    };
+    let initial_error = match pipeline(base_request)? {
         Ok(()) => {
             crate::progress_mode::emit_stderr(&format!(
                 "   {} Attempt 1 succeeded",
@@ -1422,10 +1511,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     "   {} Attempt 2: Grayscale ICC fix (-strip, 16-bit)",
                     crate::modern_ui::symbols::styled_retry_icon(),
                 ));
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Attempt 2 succeeded",
@@ -1443,7 +1532,12 @@ pub fn try_imagemagick_fallback_with_effort(
                         ));
 
                         if m && !c && is_decode_or_pixel_cjxl_error(&stderr2) {
-                            if try_confirmed_png_8bit_retry(input, base_request, "Attempt 3") {
+                            if try_confirmed_png_8bit_retry(
+                                input,
+                                base_request,
+                                "Attempt 3",
+                                &mut pipeline,
+                            )? {
                                 return Ok(());
                             }
 
@@ -1454,12 +1548,11 @@ pub fn try_imagemagick_fallback_with_effort(
                                  depth)",
                                 crate::modern_ui::symbols::styled_retry_icon(),
                             ));
-                            if run_imagemagick_cjxl_pipeline_with_effort(
-                                ImagemagickCjxlPipelineRequest {
-                                    icc_policy: JxlIccPolicy::NormalizeToSrgb,
-                                    ..base_request
-                                },
-                            ) == Ok(())
+                            if pipeline(ImagemagickCjxlPipelineRequest {
+                                icc_policy: JxlIccPolicy::NormalizeToSrgb,
+                                ..base_request
+                            })?
+                            .is_ok()
                             {
                                 crate::progress_mode::emit_stderr(&format!(
                                     "   {} Attempt 3 succeeded",
@@ -1481,7 +1574,7 @@ pub fn try_imagemagick_fallback_with_effort(
                     }
                 }
             } else if magick_ok && !cjxl_ok && is_decode_or_pixel_cjxl_error(&stderr) {
-                if try_confirmed_png_8bit_retry(input, base_request, "Attempt 2") {
+                if try_confirmed_png_8bit_retry(input, base_request, "Attempt 2", &mut pipeline)? {
                     return Ok(());
                 }
 
@@ -1491,10 +1584,11 @@ pub fn try_imagemagick_fallback_with_effort(
                     "   {} Attempt 2: ICC normalization (sRGB, higher/unknown bit depth)",
                     crate::modern_ui::symbols::styled_retry_icon(),
                 ));
-                if run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                if pipeline(ImagemagickCjxlPipelineRequest {
                     icc_policy: JxlIccPolicy::NormalizeToSrgb,
                     ..base_request
-                }) == Ok(())
+                })?
+                .is_ok()
                 {
                     crate::progress_mode::emit_stderr(&format!(
                         "   {} Attempt 2 succeeded",
@@ -1521,10 +1615,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     crate::modern_ui::symbols::plain::RECYCLE,
                     "   Attempt (final): Last resort -strip",
                 );
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Final attempt succeeded",
@@ -1552,10 +1646,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     crate::modern_ui::symbols::styled_retry_icon(),
                     effort
                 ));
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Signal-kill retry succeeded (effort {})",
@@ -1575,8 +1669,9 @@ pub fn try_imagemagick_fallback_with_effort(
                     }
                 }
             }
+            crate::io_utils::tail_error_lines(&stderr, 4)
         }
-    }
+    };
 
     crate::progress_mode::emit_stderr(&format!(
         "   {} All ImageMagick fallback attempts exhausted",
@@ -1588,9 +1683,9 @@ pub fn try_imagemagick_fallback_with_effort(
          image data, unsupported format variant, or cjxl crash/OOM",
         input.display()
     );
-    Err(std::io::Error::other(
-        "ImageMagick fallback pipeline failed",
-    ))
+    Err(std::io::Error::other(format!(
+        "ImageMagick fallback pipeline failed; initial attempt: {initial_error}"
+    )))
 }
 
 /// Fallback to `ImageMagick` for conversion if native tools fail, using the
@@ -1679,6 +1774,70 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_fallback_reaps_producer_when_encoder_exits_early() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const FIXTURE: &str = "PEMIA_TEST_JXL_PIPE_DIR";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let root = Path::new(&root);
+            let input = root.join("pixels");
+            let output = root.join("output.jxl");
+            let error = run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                input: &input,
+                output: &output,
+                distance: 0.01,
+                effort: 1,
+                max_threads: 1,
+                metadata_policy: JxlMetadataPolicy::Preserve,
+                output_depth: 16,
+                icc_policy: JxlIccPolicy::Preserve,
+                flags: crate::ConvertFlags::empty(),
+            })
+            .expect_err("synthetic encoder exits before reading stdin");
+            assert!(!error.0 && !error.1, "{error:?}");
+            assert!(error.2.contains("synthetic encoder exit"), "{error:?}");
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        // The sparse input exceeds pipe capacity without allocating an image.
+        std::fs::File::create(root.path().join("pixels"))?.set_len(8 * 1024 * 1024)?;
+        for (name, script) in [
+            (
+                "magick",
+                r#"exec /bin/cat "$PEMIA_TEST_JXL_PIPE_DIR/pixels""#,
+            ),
+            ("cjxl", "echo 'synthetic encoder exit' >&2; exit 23"),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\ncase \"$1\" in -version|--version) exit 0 ;; esac\n{script}\n"),
+            )?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut test = Command::new(std::env::current_exe()?);
+        test.args([
+            "--exact",
+            "image::jxl_utils::tests::streaming_fallback_reaps_producer_when_encoder_exits_early",
+        ])
+        .env(FIXTURE, root.path())
+        .env("MFB_TOOL_MAGICK", root.path().join("magick"))
+        .env("MFB_TOOL_CJXL", root.path().join("cjxl"))
+        .env("MFB_HOME_ROOT", root.path());
+        let result = crate::process_runner::ManagedProcess::spawn_captured_isolated(&mut test)?
+            .wait_timeout(Duration::from_secs(5), "early JXL encoder exit")?;
+        assert!(
+            result.status.success() && result.stdout.contains("1 passed"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+        Ok(())
+    }
 
     #[test]
     fn exact_jpeg_reconstruction_requires_positive_evidence_and_rejects_fallback() {

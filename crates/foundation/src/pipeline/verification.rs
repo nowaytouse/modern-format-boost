@@ -896,23 +896,6 @@ impl Gate3Deep {
             && jxl_files.len() == ctx.expected_count
             && library.imported_assets.len() == ctx.expected_count
             && ctx.blake3_log.len() == ctx.expected_count;
-        on_check("sync", None);
-        let sync_failures = library
-            .imported_assets
-            .iter()
-            .filter(|asset| !photos_library_sync_status_is_accepted(&asset.sync_status))
-            .map(|asset| ctx.working_copy.join(&asset.rel_path))
-            .collect::<Vec<_>>();
-        let local_custody_count = library
-            .imported_assets
-            .iter()
-            .filter(|asset| asset.sync_status == "photos_local")
-            .count();
-        let uploaded_count = library
-            .imported_assets
-            .iter()
-            .filter(|asset| asset.sync_status == "uploaded")
-            .count();
         let total = logged_outputs.len();
         let count_chains = count_x3
             && total == ctx.expected_count
@@ -936,6 +919,18 @@ impl Gate3Deep {
                 last_report = std::time::Instant::now();
             }
         };
+        report("sync", count_receipts, 0);
+        let mut local_custody_count = 0_usize;
+        let mut uploaded_count = 0_usize;
+        let mut sync_failures = Vec::new();
+        for (index, asset) in library.imported_assets.iter().enumerate() {
+            match asset.sync_status.as_str() {
+                "photos_local" => local_custody_count += 1,
+                "uploaded" => uploaded_count += 1,
+                _ => sync_failures.push(ctx.working_copy.join(&asset.rel_path)),
+            }
+            report("sync", count_receipts, index + 1);
+        }
         report("quarantine", count_receipts, 0);
         let mut quarantine_failures = Vec::new();
         for (index, asset) in library.imported_assets.iter().enumerate() {
@@ -1576,10 +1571,6 @@ fn duplicate_library_rel_paths(assets: &[LibraryAssetRecord]) -> Vec<String> {
         }
     }
     duplicates.into_iter().collect()
-}
-
-fn photos_library_sync_status_is_accepted(sync_status: &str) -> bool {
-    matches!(sync_status, "uploaded" | "photos_local")
 }
 
 fn check_nonzero_size(expected: usize, files: &[PathBuf]) -> CheckDetail {
@@ -4030,6 +4021,8 @@ mod tests {
             ("import_receipts", 0, Running, None),
             ("count_x3", 1, Running, None),
             ("sync", 2, Running, None),
+            ("sync", 2, Running, attempt(0)),
+            ("sync", 2, Running, attempt(1)),
             ("quarantine", 3, Running, None),
             ("quarantine", 3, Running, attempt(0)),
             ("quarantine", 3, Running, attempt(1)),
@@ -4037,8 +4030,8 @@ mod tests {
             ("chain", 4, Running, attempt(0)),
             ("chain", 4, Running, attempt(1)),
         ];
-        assert_eq!(&events[..9], &running);
-        assert_eq!(events[9..], [("chain", 5, Passed, attempt(1))]);
+        assert_eq!(&events[..running.len()], &running);
+        assert_eq!(events[running.len()..], [("chain", 5, Passed, attempt(1))]);
         assert!(super::Gate2Final.run(&ctx).passed);
         assert!(passed.passed);
         assert!(root.path().join("unowned.JXL").is_file());
@@ -4061,9 +4054,9 @@ mod tests {
             } else {
                 "import_receipts"
             };
-            assert_eq!(&events[..9], &running);
+            assert_eq!(&events[..running.len()], &running);
             let files = if deep_failure { attempt(1) } else { None };
-            assert_eq!(events[9..], [(blocker, 5, Failed, files)]);
+            assert_eq!(events[running.len()..], [(blocker, 5, Failed, files)]);
             assert!(!failed.passed);
             assert_eq!(failed.checks.len(), 7);
             marker.apply_final_gate2(&failed);
@@ -4078,7 +4071,15 @@ mod tests {
             .library_asset = None;
         let (failed, events) = trace(&broken_chain);
         assert!(!failed.passed);
-        assert_eq!(events[9..], [("chain", 5, Failed, attempt(1))]);
+        assert_eq!(events[running.len()..], [("chain", 5, Failed, attempt(1))]);
+
+        let mut no_custody = ctx.clone();
+        no_custody.library_handle.as_mut().unwrap().imported_assets[0].sync_status =
+            "pending".into();
+        let (failed, events) = trace(&no_custody);
+        assert!(!failed.passed);
+        assert_eq!(&events[..running.len()], &running);
+        assert_eq!(events[running.len()..], [("sync", 5, Failed, attempt(1))]);
 
         let mut wrong_path = ctx.clone();
         wrong_path.library_handle.as_mut().unwrap().imported_assets[0].rel_path =
@@ -4086,9 +4087,9 @@ mod tests {
         let (failed, events) = trace(&wrong_path);
         assert!(!failed.passed);
         assert!(
-            events
-                .iter()
-                .all(|(check, _, _, files)| *check != "quarantine" || files.is_none()),
+            events.iter().all(
+                |(check, _, _, files)| !matches!(*check, "sync" | "quarantine") || files.is_none()
+            ),
             "equal counts cannot bind a different receipt path"
         );
         let mut duplicate = ctx.clone();

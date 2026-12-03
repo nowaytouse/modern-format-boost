@@ -4,16 +4,11 @@
 //! - Standard input/output handling
 //! - Argument collection
 //! - Deadlock-safe execution via `ManagedProcess`
-//! - Availability checking with caching
+//! - Availability checks against the selected tool runtime
 
 use crate::process_runner::{ManagedProcess, ProcessOutput};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::RwLock;
-
-static TOOL_CACHE: std::sync::LazyLock<RwLock<HashMap<String, bool>>> =
-    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
 pub trait ToolBuilder {
     fn get_command_name(&self) -> &str;
@@ -32,68 +27,9 @@ pub trait ToolBuilder {
         &["--version"]
     }
 
-    /// Checks if the tool is available in the system.
+    /// Checks the current selection using the same runtime as the actual command.
     fn check_available(&self) -> bool {
-        let name = self.get_command_name();
-
-        {
-            let cache = crate::media_conversion_gate::rwlock_read_guard_or_recover(
-                "tool_builder_cache",
-                TOOL_CACHE.read(),
-            );
-            if let Some(&available) = cache.get(name)
-                && available
-                && !crate::common_utils::media_tool_binding_applies(name)
-            {
-                return true;
-            }
-        }
-
-        // Fast path: if resolve_tool_path finds the binary on disk, it's available.
-        if crate::common_utils::resolve_tool_path(name).is_some() {
-            {
-                let mut cache = crate::media_conversion_gate::rwlock_write_guard_or_recover(
-                    "tool_builder_cache",
-                    TOOL_CACHE.write(),
-                );
-                cache.insert(name.to_string(), true);
-            }
-            return true;
-        }
-
-        // A capability query is not an attempt to process media. A bound but
-        // absent optional codec is unavailable; do not poison the run or search PATH.
-        if crate::common_utils::media_tool_binding_applies(name) {
-            return false;
-        }
-
-        // Slow path: try running the tool.
-        let path = crate::common_utils::resolve_tool_path_or_audit(name);
-        let mut cmd = Command::new(&path);
-        cmd.args(self.get_check_args());
-
-        let available = match cmd
-            .output()
-            .or_else(|_| Command::new(&path).arg("-version").output())
-        {
-            Ok(output) => output.status.success(),
-            Err(e) => {
-                crate::media_conversion_gate::delivery_runtime_batch_audit(
-                    "tool_probe",
-                    format!("tool builder availability probe failed for {name}: {e}"),
-                );
-                false
-            }
-        };
-
-        if available {
-            let mut cache = crate::media_conversion_gate::rwlock_write_guard_or_recover(
-                "tool_builder_cache",
-                TOOL_CACHE.write(),
-            );
-            cache.insert(name.to_string(), true);
-        }
-        available
+        crate::common_utils::selected_tool_is_available(self.get_command_name())
     }
 
     /// Spawns the command and returns a managed process.
@@ -240,6 +176,65 @@ macro_rules! impl_base_builder_accessors_full {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_availability_follows_selection_and_fresh_final_observations() -> anyhow::Result<()> {
+        use crate::common_utils::{EnvGuard, UncachedVerificationScope, isolated_test_process};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        if isolated_test_process() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let selected = path.join("selected-decoder");
+        let decoy = path.join("djxl");
+        let count = path.join("selected-decoder.calls");
+        let unavailable = path.join("selected-decoder.fail");
+        let fixture = "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.calls\"\n[ ! -f \"$0.fail\" ]\n";
+        for program in [&selected, &decoy] {
+            fs::write(program, fixture)?;
+            fs::set_permissions(program, fs::Permissions::from_mode(0o700))?;
+        }
+        let _state = EnvGuard::set("MFB_HOME_ROOT", &path.join("state").to_string_lossy());
+        let _path = EnvGuard::set("PATH", &path.to_string_lossy());
+        let _selected = EnvGuard::set("MFB_TOOL_DJXL", &selected.to_string_lossy());
+        assert!(crate::DjxlBuilder::check_available());
+
+        fs::remove_file(&selected)?;
+        assert!(!crate::DjxlBuilder::check_available(), "removed selection");
+        assert!(!path.join("djxl.calls").exists(), "unselected PATH decoder");
+        fs::write(&selected, fixture)?;
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700))?;
+        assert!(crate::DjxlBuilder::check_available(), "restored selection");
+
+        for bound in [false, true] {
+            if bound {
+                crate::common_utils::bind_tool_runtime(
+                    None,
+                    std::collections::BTreeMap::from([("djxl".to_owned(), selected.clone())]),
+                    &["djxl"],
+                )?;
+            }
+            let _final = UncachedVerificationScope::new()?;
+            let final_probes = || -> std::io::Result<usize> {
+                Ok(fs::read_to_string(&count)?
+                    .lines()
+                    .filter(|line| *line == "--version")
+                    .count())
+            };
+            let before = final_probes()?;
+            fs::write(&unavailable, b"dependency offline")?;
+            assert!(!crate::DjxlBuilder::check_available(), "bound={bound}");
+            fs::remove_file(&unavailable)?;
+            assert!(crate::DjxlBuilder::check_available(), "bound={bound}");
+            assert_eq!(final_probes()?, before + 2, "bound={bound}");
+        }
+        assert!(!path.join("djxl.calls").exists());
+        Ok(())
+    }
 
     #[test]
     fn test_base_builder_args() {

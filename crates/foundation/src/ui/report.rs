@@ -30,8 +30,23 @@ pub fn print_single_file_outcome(outcome: crate::conversion::Outcome) {
 }
 
 /// Unknown and fatal errors deliberately have no recoverable-file summary.
-pub fn print_recoverable_single_file_error(error: &anyhow::Error) {
+pub fn report_recoverable_single_file_error(
+    error: &anyhow::Error,
+    pipeline: &'static str,
+    input: &std::path::Path,
+    phase: crate::infra::static_logs::FileFailurePhase,
+    reason_code: Option<&str>,
+    source_blake3: Option<&str>,
+) {
     if is_recoverable_single_file_error(error) {
+        crate::infra::static_logs::log_file_failure_with_source_hash(
+            pipeline,
+            input,
+            &format!("{error:#}"),
+            reason_code,
+            phase,
+            source_blake3,
+        );
         print_single_file_outcome(crate::conversion::Outcome::Failed);
     }
 }

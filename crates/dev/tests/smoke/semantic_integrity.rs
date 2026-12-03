@@ -64,7 +64,9 @@ fn smoke_semantic_integrity_skips_vs_errors() -> Result<()> {
         label: "integrity-test".to_string(),
         base_dir: Some(input_dir_path),
         resume: false,
-        protect_destructive_dirs: false,
+        source_may_be_removed: false,
+        delivery_settings_id: "synthetic-vid".into(),
+        force: false,
         prune_empty_source_dirs: false,
         error_mode: foundation::BatchErrorMode::LogAndContinue,
     };

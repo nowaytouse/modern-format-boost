@@ -425,9 +425,10 @@ fn add_processor_stats(total: &mut ProcessorStats, next: &ProcessorStats, first:
                 .merge(right.unwrap_or_else(super::process_stream::ProcessorByteTotals::unknown)),
         ),
     };
-    if next.exit_code != 0 {
+    if !next.only_prelaunch_rejections && (total.only_prelaunch_rejections || next.exit_code != 0) {
         total.exit_code = next.exit_code;
     }
+    total.only_prelaunch_rejections &= next.only_prelaunch_rejections;
 }
 
 fn set_stat_value(stats: &mut ProcessorStats, index: usize, value: usize) {

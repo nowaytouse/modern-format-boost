@@ -1286,7 +1286,6 @@ fn verify_tool_runtime_after_failure_with_budget(
 
 /// Probe one selected executable with the existing external-probe budget.
 /// A slow or incomplete observation never proves that the tool is damaged.
-#[cfg(target_os = "macos")]
 pub(crate) fn probe_tool_runtime(program: &Path, name: &str) -> Result<()> {
     probe_tool_runtime_with_budget(
         program,
@@ -1507,6 +1506,28 @@ pub fn resolve_tool_path(name: &str) -> Option<std::path::PathBuf> {
             .map(|tool| tool.path.clone());
     }
     resolve_tool_path_with_health(name, multimedia_tool_is_healthy)
+}
+
+/// Check only the executable selected by processing. An absent bound or explicit
+/// selection must not fall through to a different tool on PATH.
+pub(crate) fn selected_tool_is_available(name: &str) -> bool {
+    let Some(path) = resolve_tool_path(name) else {
+        return false;
+    };
+    if verification_cache_disabled() && crate::runtime_config::IMG_MEDIA_TOOL_NAMES.contains(&name)
+    {
+        // The selected executable can still exist while one of its dependencies fails.
+        if let Err(error) = probe_tool_runtime(&path, name) {
+            crate::media_conversion_gate::delivery_runtime_path_audit(
+                "fresh_tool_availability",
+                &path,
+                format!("{error:#}"),
+            );
+            return false;
+        }
+        return true;
+    }
+    std::path::absolute(path).is_ok_and(|path| which::which(path).is_ok())
 }
 
 pub(crate) fn resolve_tool_path_with_health(

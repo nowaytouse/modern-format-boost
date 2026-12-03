@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_finds_exact_highest_quality_boundary() {
+    fn search_finds_boundary_for_monotonic_sizes() {
         let mut probes = Vec::new();
         let (quality, probe_count) = search_highest_fitting_avif_quality_with(
             1_000,
@@ -151,6 +151,25 @@ mod tests {
         assert_eq!(quality, Some(89));
         assert_eq!(probe_count, 6);
         assert_eq!(probes, vec![75, 88, 94, 91, 89, 90]);
+    }
+
+    #[test]
+    fn non_monotonic_sizes_can_hide_a_higher_fitting_quality() {
+        let mut probes = Vec::new();
+        let (quality, _) = search_highest_fitting_avif_quality_with(
+            1_000,
+            Some(SizePolicy::StrictlySmaller),
+            |quality| {
+                probes.push(quality);
+                Ok(if quality <= 89 || quality == 95 {
+                    900
+                } else {
+                    1_100
+                })
+            },
+        );
+        assert_eq!(quality, Some(89));
+        assert!(!probes.contains(&95));
     }
 
     #[test]

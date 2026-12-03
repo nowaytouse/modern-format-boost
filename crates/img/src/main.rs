@@ -175,9 +175,24 @@ fn validate_command_strategy(command: &Commands) -> anyhow::Result<()> {
 }
 
 fn canonicalize_img_run_roots(input: &Path, base_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
-    let input = foundation::media_conversion_gate::canonicalize_for_tool_input(input);
-    let base_dir = base_dir.map(foundation::media_conversion_gate::canonicalize_for_tool_input);
-    (input, base_dir)
+    let resolved_base =
+        base_dir.map(foundation::media_conversion_gate::canonicalize_for_tool_input);
+    if input.is_symlink() && !input.is_dir() {
+        return (input.to_owned(), resolved_base);
+    }
+    if let (Some(base), Some(resolved)) = (base_dir, resolved_base.as_ref())
+        && let Ok(relative) = input.strip_prefix(base)
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        // The relative name is the delivery location, including when an input directory is an alias.
+        return (resolved.join(relative), resolved_base);
+    }
+    (
+        foundation::media_conversion_gate::canonicalize_for_tool_input(input),
+        resolved_base,
+    )
 }
 
 fn main() -> anyhow::Result<()> {
@@ -501,17 +516,14 @@ fn run_img_command(
             runtime_cli::check_tool_runtime()?;
         }
         let result = conversion.inspect_err(|error| {
-            if let Some(failure) = error.downcast_ref::<ImageTaskFailure>() {
-                log_file_failure_with_source_hash(
-                    "img",
-                    &input,
-                    &failure.message,
-                    failure.reason_code.as_deref(),
-                    FileFailurePhase::EncodeOrPublish,
-                    planned_source_hash,
-                );
-            }
-            foundation::report::print_recoverable_single_file_error(error);
+            foundation::report::report_recoverable_single_file_error(
+                error,
+                "img",
+                &input,
+                FileFailurePhase::EncodeOrPublish,
+                image_failure_reason_code(error),
+                planned_source_hash,
+            );
         })?;
         let outcome = if result.ignored {
             foundation::conversion::Outcome::Ignored
@@ -717,12 +729,13 @@ fn main_inner() -> anyhow::Result<()> {
     foundation::entry_guard::assert_product_cli_entry("img").context("img entry guard")?;
     let mut cli = Cli::parse();
     validate_command_strategy(&cli.command)?;
-    let planned_source_hash = cli
-        .planned_source
-        .verified_hash_for_input(match &cli.command {
+    let planned_source_hash = cli.planned_source.admit_worker_input(
+        "img",
+        match &cli.command {
             Commands::Run { input, .. } => Some(input.as_path()),
             _ => None,
-        })?;
+        },
+    )?;
     if let Some(scope) = &cli.planned_fast_img_scope {
         anyhow::ensure!(
             matches!(
@@ -1360,6 +1373,51 @@ struct AutoConvertConfig {
 }
 
 impl AutoConvertConfig {
+    fn delivery_settings_id(
+        &self,
+        recursive: bool,
+        runtime: Option<&foundation::runtime_config::RuntimeConfig>,
+    ) -> anyhow::Result<String> {
+        let settings = serde_json::to_vec(&(
+            "standard-img-delivery-v1",
+            self.output_dir
+                .as_deref()
+                .map(|p| p.as_os_str().as_encoded_bytes()),
+            self.base_dir
+                .as_deref()
+                .map(|p| p.as_os_str().as_encoded_bytes()),
+            recursive,
+            self.flags
+                .difference(ConfigFlags::VERBOSE | ConfigFlags::FORCE)
+                .bits(),
+            self.size_tolerance_bytes,
+            runtime.map(|config| {
+                let policy = &config.img;
+                (
+                    policy.allow_database,
+                    policy.quality_heuristic,
+                    policy.allow_size_tolerance,
+                    policy.size_tolerance_bytes,
+                    policy.jpeg_effort,
+                    policy.jxl_distance,
+                    policy.jxl_effort,
+                    &policy.jxl_effort_search,
+                    &policy.jpeg_effort_search,
+                    &policy.quality_search,
+                    &policy.fallback_policy,
+                    &config.tools.policy,
+                    config
+                        .tools
+                        .paths
+                        .iter()
+                        .map(|(name, path)| (name, path.as_os_str().as_encoded_bytes()))
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        ))?;
+        Ok(foundation::common_utils::blake3_hex(&settings))
+    }
+
     const fn force(&self) -> bool {
         self.flags.contains(ConfigFlags::FORCE)
     }
@@ -2016,6 +2074,42 @@ mod conversion_result_adapter_tests {
         let options = super::auto_convert_build_options(&config, "JPEG".into(), "lossless".into());
         assert_eq!(options.size_tolerance_bytes, 17);
         assert!(options.allow_size_tolerance());
+    }
+
+    #[test]
+    fn standard_delivery_settings_bind_policy_and_ignore_presentation() -> anyhow::Result<()> {
+        let mut config = AutoConvertConfig {
+            output_dir: None,
+            base_dir: None,
+            flags: ConfigFlags::empty(),
+            size_tolerance_bytes: 17,
+            child_threads: 1,
+            cache: None,
+            tool_preflight: Arc::default(),
+            error_mode: foundation::BatchErrorMode::LogAndContinue,
+        };
+        let mut runtime = foundation::runtime_config::RuntimeConfig::default();
+        let original = config.delivery_settings_id(false, Some(&runtime))?;
+        config
+            .flags
+            .insert(ConfigFlags::VERBOSE | ConfigFlags::FORCE);
+        config.child_threads = 8;
+        assert_eq!(
+            original,
+            config.delivery_settings_id(false, Some(&runtime))?
+        );
+        config.size_tolerance_bytes += 1;
+        assert_ne!(
+            original,
+            config.delivery_settings_id(false, Some(&runtime))?
+        );
+        config.size_tolerance_bytes -= 1;
+        runtime.img.jpeg_effort -= 1;
+        assert_ne!(
+            original,
+            config.delivery_settings_id(false, Some(&runtime))?
+        );
+        Ok(())
     }
 
     #[test]
@@ -2926,6 +3020,15 @@ fn auto_convert_single_file(
     config: &AutoConvertConfig,
 ) -> anyhow::Result<ConversionOutput> {
     foundation::infra::static_logs::log_task_start(&input.to_string_lossy());
+    if input.is_symlink() {
+        foundation::conversion::validate_input_file(input).map_err(anyhow::Error::msg)?;
+    }
+    if config.output_dir.is_none() || config.delete_original() || config.in_place() {
+        foundation::media_conversion_gate::verify_source_write_scope(
+            input,
+            config.base_dir.as_deref(),
+        )?;
+    }
 
     // Pause if the user is being prompted to exit via Ctrl+C
     foundation::ctrlc_guard::wait_if_prompt_active();
@@ -3263,6 +3366,17 @@ struct ImageBatchWorker<'a> {
 }
 
 impl ImageBatchWorker<'_> {
+    fn checkpoint_failure(&self, path: &Path, error: &std::io::Error) {
+        let reason = format!("resume checkpoint: {error}");
+        foundation::infra::static_logs::log_file_outcome_audit("img", "failed", path, &reason);
+        let abort = self.config.error_mode == foundation::BatchErrorMode::FailFast
+            || !matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            );
+        self.record_failure(path, &reason, abort);
+    }
+
     fn advance(&self, path: &Path) {
         let current = self.counters.processed.fetch_add(1, Ordering::Relaxed) + 1;
         foundation::progress_mode::write_progress_line_to_run_log(
@@ -3339,17 +3453,31 @@ impl ImageBatchWorker<'_> {
             return;
         }
 
-        if let Some(checkpoint) = self.checkpoint
-            && checkpoint.is_completed(path)
-        {
-            foundation::progress_mode::image_skipped(
-                path,
-                "resume checkpoint: already completed in progress file",
-            );
-            self.counters.skipped.fetch_add(1, Ordering::Relaxed);
-            self.advance(path);
-            return;
-        }
+        let pending = if let Some(checkpoint) = self.checkpoint {
+            let decision = checkpoint.delivery_inputs(path).and_then(|inputs| {
+                let reuse = checkpoint.can_reuse_delivery(path, &inputs)?;
+                Ok((reuse, inputs))
+            });
+            match decision {
+                Ok((true, _)) => {
+                    foundation::progress_mode::image_skipped(
+                        path,
+                        "resume checkpoint: delivery verified",
+                    );
+                    self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    self.advance(path);
+                    return;
+                }
+                Ok((false, inputs)) => Some((checkpoint, inputs)),
+                Err(error) => {
+                    self.checkpoint_failure(path, &error);
+                    self.advance(path);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let mut live_config = self.config.clone();
         live_config.child_threads = child_threads;
@@ -3378,20 +3506,18 @@ impl ImageBatchWorker<'_> {
                 } else if result.skipped {
                     self.counters.skipped.fetch_add(1, Ordering::Relaxed);
                     foundation::progress_mode::image_skipped(path, &result.message);
-                } else if let Some(e) = self
-                    .checkpoint
-                    .and_then(|checkpoint| checkpoint.mark_completed(path).err())
-                {
-                    foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-                        "checkpoint_mark_completed",
-                        path,
-                        format!("failed to mark completed: {e}"),
-                    );
-                    self.record_failure(
-                        path,
-                        &format!("failed to mark checkpoint complete: {e}"),
-                        true,
-                    );
+                } else if let Some(error) = pending.and_then(|(cp, inputs)| {
+                    if self.config.delete_original() || self.config.in_place() {
+                        match path.try_exists() {
+                            Ok(false) => return None,
+                            Err(error) => return Some(error),
+                            Ok(true) => {}
+                        }
+                    }
+                    cp.mark_delivered(path, Path::new(&result.output_path), inputs)
+                        .err()
+                }) {
+                    self.checkpoint_failure(path, &error);
                 } else {
                     foundation::infra::static_logs::log_success_at_with_pipeline(
                         &format!(
@@ -3698,30 +3824,6 @@ impl ImageBatchFinalization<'_> {
             "Image Conversion",
         );
 
-        if let Some(checkpoint) = self.checkpoint {
-            let cleanup = !result.paused && failed_count == 0 && self.abort_reason.is_none();
-            let checkpoint_result = if cleanup {
-                checkpoint.cleanup()
-            } else {
-                checkpoint.release_lock()
-            };
-            if let Err(e) = checkpoint_result {
-                if cleanup {
-                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                        "checkpoint_cleanup_failed",
-                        format!("cleanup failed: {e}"),
-                    );
-                    post_run_errors.push(format!("Checkpoint cleanup failed: {e}"));
-                } else {
-                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                        "checkpoint_lock_release_failed",
-                        format!("release lock failed: {e}"),
-                    );
-                    post_run_errors.push(format!("Checkpoint lock release failed: {e}"));
-                }
-            }
-        }
-
         if self.config.delete_original()
             && !result.paused
             && self.abort_reason.is_none()
@@ -3754,6 +3856,34 @@ impl ImageBatchFinalization<'_> {
             post_run_errors.push(format!(
                 "Failed to preserve source directory timestamps: {error}"
             ));
+        }
+
+        if let Some(checkpoint) = self.checkpoint {
+            let cleanup = !result.paused
+                && result.unprocessed == 0
+                && failed_count == 0
+                && self.abort_reason.is_none()
+                && post_run_errors.is_empty();
+            let checkpoint_result = if cleanup {
+                checkpoint.cleanup()
+            } else {
+                checkpoint.release_lock()
+            };
+            if let Err(e) = checkpoint_result {
+                if cleanup {
+                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
+                        "checkpoint_cleanup_failed",
+                        format!("cleanup failed: {e}"),
+                    );
+                    post_run_errors.push(format!("Checkpoint cleanup failed: {e}"));
+                } else {
+                    foundation::media_conversion_gate::delivery_jxl_batch_fallback_audit(
+                        "checkpoint_lock_release_failed",
+                        format!("release lock failed: {e}"),
+                    );
+                    post_run_errors.push(format!("Checkpoint lock release failed: {e}"));
+                }
+            }
         }
 
         if !post_run_errors.is_empty() {
@@ -3901,8 +4031,9 @@ fn auto_convert_directory(
     }
 
     // Initialize checkpoint manager for resume/progress tracking
+    foundation::clear_processed_list();
     let checkpoint = if resume {
-        let cp = foundation::checkpoint::Manager::new_resuming_img_with_context(
+        let mut cp = foundation::checkpoint::Manager::new_resuming_img_with_context(
             input,
             config.output_dir.as_deref(),
         )
@@ -3912,23 +4043,22 @@ fn auto_convert_directory(
                 input.display()
             )
         })?;
-        if cp.is_resume_mode() {
-            if config.verbose() {
-                log_stat!(
-                    foundation::infra::static_logs::messages::LABEL_METADATA,
-                    format!(
-                        "Batch Audit: Resume detected - skipping {} already completed images",
-                        files.iter().filter(|path| cp.is_completed(path)).count()
-                    )
-                );
-            }
-            cp.sync_to_processed_list();
-        } else {
-            foundation::clear_processed_list();
+        cp.prepare_delivery_sources(
+            &files,
+            config.delivery_settings_id(recursive, foundation::runtime_config::active())?,
+            config.force(),
+        )?;
+        if cp.is_resume_mode() && config.verbose() {
+            log_stat!(
+                foundation::infra::static_logs::messages::LABEL_METADATA,
+                format!(
+                    "Batch Audit: {} saved image records await delivery verification",
+                    cp.completed_count()
+                )
+            );
         }
         Some(cp)
     } else {
-        foundation::clear_processed_list();
         None
     };
 
@@ -15833,6 +15963,17 @@ mod fast_img_hardening_tests {
 
         assert_eq!(input, real.canonicalize()?);
         assert_eq!(base, Some(real.canonicalize()?));
+
+        let external = temp.path().join("external");
+        std::fs::create_dir(&external)?;
+        std::fs::write(external.join("frame.jpg"), b"synthetic")?;
+        std::os::unix::fs::symlink(&external, real.join("album"))?;
+        let (input, _) = canonicalize_img_run_roots(&alias.join("album/frame.jpg"), Some(&alias));
+        assert_eq!(input, real.canonicalize()?.join("album/frame.jpg"));
+        let leaf = real.join("linked.jpg");
+        std::os::unix::fs::symlink(external.join("frame.jpg"), &leaf)?;
+        let (input, _) = canonicalize_img_run_roots(&leaf, Some(&leaf));
+        assert_eq!(input, leaf);
         Ok(())
     }
 

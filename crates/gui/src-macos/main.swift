@@ -32,7 +32,7 @@ private enum MediaTimeLimit: String, CaseIterable {
     }
 }
 
-private struct ResourcePreferences {
+private struct ResourcePreferences: Equatable {
     static let lowMemoryKey = "PemiaLowMemory"
     var lowMemory = false
     var timeouts: [MediaTimeLimit: Int] = [:]
@@ -424,6 +424,23 @@ func localized(_ key: String, _ arguments: CVarArg...) -> String {
     return String(format: format, locale: Locale.current, arguments: arguments)
 }
 
+func withHistorySelfTestLanguages(_ body: (String, String) throws -> Void) rethrows {
+    let catalog = LocalizationCatalog.shared
+    let previousLanguage = catalog.language
+    let previousPreference = guiPreferences.object(forKey: languagePreferenceKey)
+    defer {
+        catalog.select(previousLanguage)
+        if let previousPreference { guiPreferences.set(previousPreference, forKey: languagePreferenceKey) }
+        else { guiPreferences.removeObject(forKey: languagePreferenceKey) }
+    }
+    for (language, issues, failures) in [(AppLanguage.english, "File Issues", "Failed Files"),
+                                         (.simplifiedChinese, "文件问题", "失败文件"),
+                                         (.japanese, "ファイルの問題", "失敗したファイル")] {
+        catalog.select(language)
+        try body(issues, failures)
+    }
+}
+
 struct HostError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -657,6 +674,7 @@ private struct FastImgConflictPreview: Decodable {
         let stage: String
         let terminal: Bool
         let recorded_failed_count: Int
+        let inspectable_photos_receipts: Int?
         let failed_retry_parent_output: String?
         let delivery_conflict: Bool?
     }
@@ -703,6 +721,12 @@ private struct FastImgConflictPreview: Decodable {
     let photos: Bool
     let decision: Decision
     let proposed_output: String
+    struct SavedPhotosOriginals: Decodable {
+        let output_path: String
+        let recorded: Int
+        let verified: Int?
+    }
+    let saved_photos_originals: SavedPhotosOriginals?
     let storage: OutputStorage?
     let fresh_output: String?
     let fresh_unavailable_reason: FreshUnavailableReason?
@@ -717,12 +741,18 @@ private struct FastImgConflictPreview: Decodable {
         return request.resume || request.retry ? .continue : .automatic
     }
 
-    static func arguments(for request: ProcessorRequest) throws -> [String] {
+    static func arguments(for request: ProcessorRequest, inspectSavedPhotos: String? = nil) throws -> [String] {
         guard request.usesCheckpoint, let mode = request.operationMode.backendMode else {
             throw HostError(message: localized("preflight.fast.invalid"))
         }
         var arguments = ["--plan-json", "--mode", mode] + request.operationMode.explicitStrategyArguments
         if request.shortestPath { arguments.append("--shortest-path") }
+        if let inspectSavedPhotos {
+            guard request.shortestPath, FastImgFailedRetryAvailable.path(inspectSavedPhotos) else {
+                throw HostError(message: localized("preflight.fast.invalid"))
+            }
+            arguments += ["--inspect-saved-photos", inspectSavedPhotos]
+        }
         switch decision(for: request) {
         case .automatic: break
         case .continue: arguments.append("--retry")
@@ -735,7 +765,7 @@ private struct FastImgConflictPreview: Decodable {
         return arguments + ["--", request.targetPath]
     }
 
-    static func decode(_ data: Data, for request: ProcessorRequest) throws -> Self {
+    static func decode(_ data: Data, for request: ProcessorRequest, inspectSavedPhotos: String? = nil) throws -> Self {
         let error = HostError(message: localized("preflight.fast.invalid"))
         guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               ["currently_verified_completed", "currently_verified_reusable", "potential_duplicate_photos"]
@@ -745,9 +775,19 @@ private struct FastImgConflictPreview: Decodable {
             "decision", "proposed_output", "fresh_output", "previous", "failed_only", "occupied_outputs",
             "currently_verified_completed", "currently_verified_reusable", "potential_duplicate_photos", "unknown"]
         switch plan.schema_version {
-        case 1: break
+        case 1: guard inspectSavedPhotos == nil else { throw error }
         case 2:
             expectedFields.insert("fresh_unavailable_reason")
+            if let requested = inspectSavedPhotos {
+                expectedFields.insert("saved_photos_originals")
+                guard let raw = fields["saved_photos_originals"] as? [String: Any],
+                      Set(raw.keys) == ["output_path", "recorded", "verified"], let observed = plan.saved_photos_originals,
+                      plan.photos, plan.previous?.terminal == true, plan.previous?.delivery_conflict != true,
+                      FastImgDeliveryReceipt.samePath(observed.output_path, requested),
+                      FastImgDeliveryReceipt.samePath(observed.output_path, plan.previous?.output_path),
+                      observed.recorded > 0, observed.recorded == plan.previous?.inspectable_photos_receipts,
+                      observed.verified.map({ $0 == observed.recorded }) ?? true else { throw error }
+            }
             if fields["storage"] != nil {
                 expectedFields.insert("storage")
                 guard let storage = fields["storage"] as? [String: Any],
@@ -771,6 +811,8 @@ private struct FastImgConflictPreview: Decodable {
               plan.occupied_outputs.allSatisfy({ path($0.path) && !samePath($0.path, plan.fresh_output) }),
               plan.previous.map({ previous in
                   path(previous.output_path) && previous.recorded_failed_count >= 0
+                    && (previous.inspectable_photos_receipts.map { $0 > 0 && plan.photos && plan.schema_version == 2
+                        && previous.terminal && previous.delivery_conflict != true } ?? true)
                     && ["scan_complete", "output_prepared", "encode_complete", "gate1_passed", "importing",
                         "import_complete", "gate2_passed", "deep_scan_complete", "gate3_passed", "cleanup_complete",
                         "gate1_failed", "gate2_failed", "gate3_failed", "aborted"].contains(previous.stage)
@@ -831,6 +873,13 @@ private struct FastImgConflictPreview: Decodable {
         }
         if let previous {
             lines.append(localized("preflight.fast.previous", path(previous.output_path), String(previous.recorded_failed_count)))
+            if let observed = saved_photos_originals {
+                if let count = observed.verified {
+                    lines.append(localized("preflight.fast.saved_photos_verified", String(count)))
+                } else {
+                    lines.append(localized("preflight.fast.saved_photos_unknown", String(observed.recorded)))
+                }
+            }
             if let parent = previous.failed_retry_parent_output { lines.append(localized("preflight.fast.parent", path(parent))) }
         }
         if decision != .fresh, let fresh = fresh_output, !FastImgDeliveryReceipt.samePath(proposed_output, fresh) {
@@ -1234,10 +1283,10 @@ private struct MediaSettings {
         invalidToolPipelines.remove(pipeline)
     }
 
-    func validateToolPaths() throws {
-        guard invalidToolPipelines.isEmpty else { throw HostError(message: localized("settings.tools.invalid_saved")) }
-        for paths in toolPaths.values {
-            for (name, path) in paths {
+    func validateToolPaths(_ pipelines: [ToolPipeline] = ToolPipeline.allCases) throws {
+        guard invalidToolPipelines.isDisjoint(with: pipelines) else { throw HostError(message: localized("settings.tools.invalid_saved")) }
+        for pipeline in pipelines {
+            for (name, path) in toolPaths[pipeline] ?? [:] {
                 let validName = !name.isEmpty && name.utf8.allSatisfy {
                     (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
                 }
@@ -1252,8 +1301,8 @@ private struct MediaSettings {
         (toolPaths[pipeline] ?? [:]).sorted { $0.key < $1.key }.flatMap { [flag, "\($0.key)=\($0.value)"] }
     }
 
-    func validate(_ fields: [MediaSetting] = MediaSetting.allCases) throws {
-        try validateToolPaths()
+    func validate(_ fields: [MediaSetting] = MediaSetting.allCases, tools: [ToolPipeline] = ToolPipeline.allCases) throws {
+        try validateToolPaths(tools)
         for field in fields {
             guard let value = values[field] else { continue }
             let valid: Bool
@@ -1314,13 +1363,17 @@ private struct MediaSettings {
             if $0.isPhotos { return operation.usesCheckpoint(importToPhotos: importToPhotos) }
             return $0.isImage ? images : ($0.isFastImage ? fastImages : videos)
         }
-        try validate(fields)
+        var pipelines: [ToolPipeline] = []
+        if images || fastImages { pipelines.append(fastImages ? .fastImage : .image) }
+        if videos { pipelines.append(.video) }
+        try validate(fields, tools: pipelines)
         var arguments = fields.flatMap { field -> [String] in
             guard let value = argumentValue(for: field) else { return [] }
             return field.arguments(value)
         }
-        if images || fastImages { arguments += toolArguments(fastImages ? .fastImage : .image, flag: "--img-tool") }
-        if videos { arguments += toolArguments(.video, flag: "--vid-tool") }
+        for pipeline in pipelines {
+            arguments += toolArguments(pipeline, flag: pipeline == .video ? "--vid-tool" : "--img-tool")
+        }
         return arguments
     }
 
@@ -2430,6 +2483,9 @@ private final class ToolPathsPanel: NSObject, NSTextFieldDelegate, NSWindowDeleg
 
 @MainActor
 private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private enum InterfaceValue: Equatable {
+        case text(String), flag(Bool), number(Int), optionalNumber(Int?)
+    }
     private enum SearchDestination: Equatable {
         case setting(MediaSetting)
         case general(String)
@@ -2464,6 +2520,8 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     private var sourceGeneration = UUID()
     private let sourcePopover = NSPopover()
     private var restored = MediaSettings()
+    private let openedMediaSettings: MediaSettings
+    private let openedInterfaceSettings: [String: InterfaceValue]
     private var inherited: [MediaSetting: String] = [:]
     private var inheritedSources: [MediaSetting: String] = [:]
     private var inheritedMixed: Set<MediaSetting> = []
@@ -2528,6 +2586,8 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
     init(preferences: UserDefaults, developer: Bool = false, fast: Bool = false, avif: Bool = false,
          videos: Bool = false, fastVidOriginals: Bool = false, interfaceOnly: Bool = false, applied: @escaping () -> Void) {
         self.preferences = preferences
+        self.openedMediaSettings = MediaSettings(preferences: preferences)
+        self.openedInterfaceSettings = Self.savedInterfaceSettings(preferences)
         self.applied = applied
         self.interfaceOnly = interfaceOnly
         self.fastVidOriginals = fastVidOriginals
@@ -2774,7 +2834,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         actions.distribution = .fill
         root.addArrangedSubview(actions)
         actions.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-        restore(MediaSettings(preferences: preferences))
+        restore(openedMediaSettings)
     }
 
     private func installTab(_ section: String, grid: NSGridView) {
@@ -2983,19 +3043,60 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         zoomSlider.setAccessibilityValueDescription(zoomValue.stringValue)
     }
 
-    private func applyInterfacePreferences(_ resources: ResourcePreferences) {
-        resources.save(to: preferences)
+    private static func savedInterfaceSettings(_ preferences: UserDefaults) -> [String: InterfaceValue] {
+        let resources = ResourcePreferences(preferences: preferences)
+        var values: [String: InterfaceValue] = [
+            languagePreferenceKey: .text((preferences.string(forKey: languagePreferenceKey).flatMap(AppLanguage.init(rawValue:)) ?? .system).rawValue),
+            appearancePreferenceKey: .text((preferences.string(forKey: appearancePreferenceKey).flatMap(AppAppearance.init(rawValue:)) ?? .system).rawValue),
+            developerPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey)),
+            previewPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey) && preferences.bool(forKey: previewPreferenceKey)),
+            DeliveryProfile.key: .text(DeliveryProfile.saved(preferences).rawValue),
+            DiagnosticLevel.guiKey: .text(DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences).rawValue),
+            DiagnosticLevel.fileKey: .text(DiagnosticLevel.saved(DiagnosticLevel.fileKey, preferences).rawValue),
+            zoomPreferenceKey: .number(savedInterfaceZoom(preferences)),
+            ResourcePreferences.lowMemoryKey: .flag(resources.lowMemory),
+        ]
+        for limit in MediaTimeLimit.allCases { values[limit.preferenceKey] = .optionalNumber(resources.timeouts[limit]) }
+        return values
+    }
+
+    private func interfaceDraft(_ resources: ResourcePreferences) -> [String: InterfaceValue] {
         let language = AppLanguage.allCases[safe: languagePopup.indexOfSelectedItem] ?? .system
         let appearance = AppAppearance.allCases[safe: appearancePopup.indexOfSelectedItem] ?? .system
-        preferences.set(DeliveryProfile.allCases[profilePopup.indexOfSelectedItem].rawValue, forKey: DeliveryProfile.key)
-        preferences.set(developerCheck.state == .on && previewToggle.state == .on, forKey: previewPreferenceKey)
+        var values: [String: InterfaceValue] = [
+            languagePreferenceKey: .text(language.rawValue), appearancePreferenceKey: .text(appearance.rawValue),
+            developerPreferenceKey: .flag(developerCheck.state == .on),
+            previewPreferenceKey: .flag(developerCheck.state == .on && previewToggle.state == .on),
+            DeliveryProfile.key: .text(DeliveryProfile.allCases[profilePopup.indexOfSelectedItem].rawValue),
+            zoomPreferenceKey: .number(zoomSlider.integerValue), ResourcePreferences.lowMemoryKey: .flag(resources.lowMemory),
+        ]
         for (popup, key) in [(guiLevelPopup, DiagnosticLevel.guiKey), (fileLevelPopup, DiagnosticLevel.fileKey)] {
-            preferences.set(DiagnosticLevel.allCases[popup.indexOfSelectedItem].rawValue, forKey: key)
+            values[key] = .text(DiagnosticLevel.allCases[popup.indexOfSelectedItem].rawValue)
         }
-        preferences.set(language.rawValue, forKey: languagePreferenceKey)
-        preferences.set(appearance.rawValue, forKey: appearancePreferenceKey)
-        preferences.set(developerCheck.state == .on, forKey: developerPreferenceKey)
-        preferences.set(zoomSlider.integerValue, forKey: zoomPreferenceKey)
+        for limit in MediaTimeLimit.allCases { values[limit.preferenceKey] = .optionalNumber(resources.timeouts[limit]) }
+        return values
+    }
+
+    private func validateInterfaceSave(_ draft: [String: InterfaceValue]) throws {
+        let current = Self.savedInterfaceSettings(preferences)
+        var changed = Set(draft.keys.filter { draft[$0] != openedInterfaceSettings[$0] })
+        if changed.contains(developerPreferenceKey) || changed.contains(previewPreferenceKey) {
+            changed.formUnion([developerPreferenceKey, previewPreferenceKey])
+        }
+        guard changed.allSatisfy({ current[$0] == openedInterfaceSettings[$0] }) else {
+            throw HostError(message: localized("settings.changed_externally"))
+        }
+    }
+
+    private func applyInterfacePreferences(_ values: [String: InterfaceValue]) {
+        for (key, value) in values where value != openedInterfaceSettings[key] {
+            switch value {
+            case .text(let text): preferences.set(text, forKey: key)
+            case .flag(let flag): preferences.set(flag, forKey: key)
+            case .number(let number): preferences.set(number, forKey: key)
+            case .optionalNumber(let number): preferences.set(number, forKey: key)
+            }
+        }
         cancel()
         applied()
     }
@@ -3579,7 +3680,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 if action == .preview || (action == .prune && policyArguments == nil) {
                     let fields: [MediaSetting] = [.cacheMaxBytes, .cacheTtlSeconds]
                         + (fast ? [.fastConfig] : (videos ? [.vidConfig] : [.imgConfig, .vidConfig]))
-                    try settings.validate(fields)
+                    try settings.validate(fields, tools: [])
                     var policies: [EffectiveRuntimeSettings] = []
                     if !videos {
                         policies.append(try queryRuntimeSettings(arguments: settings.runtimeArguments(fast: fast, inheritedOnly: true)
@@ -3650,7 +3751,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                 label.toolTip = nil
             }
         }
-        cacheMessage.stringValue = localized("settings.cache.integrity.\(report.status.rawValue)")
+        let missingCore = report.status == .error && report.issues.contains { $0.code == "core_database_missing" }
+        cacheMessage.stringValue = localized(missingCore ? "settings.cache.integrity.missing_core"
+            : "settings.cache.integrity.\(report.status.rawValue)")
         if report.status != .absent {
             cacheMessage.stringValue += "\n" + localized("settings.cache.checked",
                 String(report.checkedCacheRows), String(report.checkedProtectedRows),
@@ -4077,6 +4180,20 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         panel.sheetParent?.endSheet(panel)
     }
 
+    private static func validateMediaSave(_ pending: MediaSettings, baseline: MediaSettings,
+                                          currentDraft: MediaSettings, preferences: UserDefaults) throws {
+        guard MediaSettings(preferences: preferences).hasSameOverrides(as: baseline) else {
+            throw HostError(message: localized("settings.changed_externally"))
+        }
+        guard currentDraft.hasSameOverrides(as: pending) else {
+            throw HostError(message: localized("settings.draft_changed"))
+        }
+    }
+
+    private static func mediaSaveRequired(_ draft: MediaSettings, baseline: MediaSettings) -> Bool {
+        !draft.hasSameOverrides(as: baseline)
+    }
+
     @objc private func apply() {
         guard !applying, !cacheBusy else { return }
         sourcePopover.close()
@@ -4084,11 +4201,14 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         do {
             let settings = draft()
             let resources = try resourceDraft()
-            if settings.hasSameOverrides(as: MediaSettings(preferences: preferences)) {
-                applyInterfacePreferences(resources)
+            let interface = interfaceDraft(resources)
+            try validateInterfaceSave(interface)
+            if !Self.mediaSaveRequired(settings, baseline: openedMediaSettings) {
+                applyInterfacePreferences(interface)
                 return
             }
             try settings.validate()
+            try Self.validateMediaSave(settings, baseline: openedMediaSettings, currentDraft: draft(), preferences: preferences)
             applying = true
             applyGeneration = UUID()
             let generation = applyGeneration
@@ -4109,8 +4229,14 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                     self.applying = false
                     do {
                         try result.get()
+                        try Self.validateMediaSave(settings, baseline: self.openedMediaSettings,
+                                                   currentDraft: self.draft(), preferences: self.preferences)
+                        guard self.interfaceDraft(try self.resourceDraft()) == interface else {
+                            throw HostError(message: localized("settings.draft_changed"))
+                        }
+                        try self.validateInterfaceSave(interface)
                         try settings.save(to: self.preferences)
-                        self.applyInterfacePreferences(resources)
+                        self.applyInterfacePreferences(interface)
                     } catch { NSAlert(error: error).beginSheetModal(for: self.panel) }
                 }
             }
@@ -4136,12 +4262,6 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
               !restored.videoRuntimeArguments(inheritedOnly: true).contains("--tool") else {
             throw HostError(message: "Tool paths lost inheritance, exact spelling, or pipeline isolation")
         }
-        let mixed = try restored.arguments(operation: .adjacent, processing: .both)
-        guard mixed.contains("--img-tool"), mixed.contains("--vid-tool"),
-              !(try restored.arguments(operation: .adjacent, processing: .imagesOnly)).contains("--vid-tool"),
-              !(try restored.arguments(operation: .adjacent, processing: .videosOnly)).contains("--img-tool") else {
-            throw HostError(message: "Tool path launcher scopes differ from processing scope")
-        }
         for (name, path) in [("Bad", "/absolute"), ("cjxl", "relative"), ("cjxl", "/bad\0path")] {
             var invalid = MediaSettings()
             invalid.toolPaths[.image] = [name: path]
@@ -4152,6 +4272,33 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         var invalid = MediaSettings(preferences: preferences)
         do { try invalid.validateToolPaths(); throw HostError(message: "Invalid saved tool paths ignored") }
         catch { guard error.localizedDescription != "Invalid saved tool paths ignored" else { throw error } }
+        let scopes: [(OperationMode, ProcessingMode, Set<ToolPipeline>)] = [
+            (.adjacent, .imagesOnly, [.image]), (.adjacent, .videosOnly, [.video]),
+            (.adjacent, .both, [.image, .video]), (.fastImgJxl, .imagesOnly, [.fastImage]),
+            (.fastVid, .videosOnly, [])
+        ]
+        let overrides: [(ToolPipeline, String, String)] = [
+            (.image, "--img-tool", "cjxl=\(imagePath)"), (.fastImage, "--img-tool", "cjxl=/synthetic/fast/cjxl"),
+            (.video, "--vid-tool", "ffmpeg=/synthetic/video/ffmpeg")
+        ]
+        for (operation, processing, active) in scopes {
+            let args = try restored.arguments(operation: operation, processing: processing)
+            for (pipeline, flag, value) in overrides {
+                let selected = active.contains(pipeline)
+                let forwarded = zip(args, args.dropFirst()).contains { $0.0 == flag && $0.1 == value }
+                guard forwarded == selected else { throw HostError(message: "Tool override sent to the wrong processing scope") }
+                var malformed = restored
+                malformed.toolPaths[pipeline] = ["invalid": "relative"]
+                let refused = (try? malformed.arguments(operation: operation, processing: processing)) == nil
+                guard refused == selected else { throw HostError(message: "Tool path validation differs from processing scope") }
+            }
+        }
+        guard (try? invalid.arguments(operation: .adjacent, processing: .videosOnly)) != nil,
+              (try? invalid.arguments(operation: .adjacent, processing: .imagesOnly)) == nil,
+              (try? invalid.save(to: preferences)) == nil,
+              preferences.object(forKey: ToolPipeline.image.preferenceKey) as? [String: Int] == ["cjxl": 4] else {
+            throw HostError(message: "A corrupt stored override lost scope or was overwritten")
+        }
         invalid.resetToolPaths(.image)
         try invalid.validateToolPaths()
         try invalid.save(to: preferences)
@@ -4491,7 +4638,97 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         restore(MediaSettings())
     }
 
+    private func validateMediaSaveConflictForSelfTest() throws {
+        let suite = "MFBSettingsConflictSelfTest_\(UUID().uuidString)"
+        guard let isolated = UserDefaults(suiteName: suite) else { throw HostError(message: "Synthetic settings unavailable") }
+        defer { isolated.removePersistentDomain(forName: suite) }
+        var baseline = MediaSettings()
+        baseline.values = [.imgJxlEffort: "7", .fastDatabase: "false"]
+        try baseline.save(to: isolated)
+        let opened = MediaSettings(preferences: isolated)
+        var interfaceApplied = false
+        let interfacePanel = MediaSettingsPanel(preferences: isolated, developer: true) { interfaceApplied = true }
+        var draft = opened
+        draft.values[.imgJxlEffort] = "8"
+        guard Self.mediaSaveRequired(draft, baseline: opened), !Self.mediaSaveRequired(opened, baseline: opened) else {
+            throw HostError(message: "Interface-only settings invented a media change")
+        }
+        try Self.validateMediaSave(draft, baseline: opened, currentDraft: draft, preferences: isolated)
+        var external = opened
+        external.values[.fastDatabase] = "true"
+        try external.save(to: isolated)
+        isolated.set(true, forKey: ResourcePreferences.lowMemoryKey)
+        isolated.set(DeliveryProfile.distribution.rawValue, forKey: DeliveryProfile.key)
+        interfacePanel.zoomSlider.integerValue = defaultInterfaceZoom + 10
+        interfacePanel.apply()
+        guard interfaceApplied, isolated.integer(forKey: zoomPreferenceKey) == defaultInterfaceZoom + 10,
+              isolated.bool(forKey: ResourcePreferences.lowMemoryKey), DeliveryProfile.saved(isolated) == .distribution,
+              MediaSettings(preferences: isolated).hasSameOverrides(as: external) else {
+            throw HostError(message: "Applying an interface change rewrote the externally updated media preferences")
+        }
+        let conflictPanel = MediaSettingsPanel(preferences: isolated, developer: true) {}
+        conflictPanel.zoomSlider.integerValue = defaultInterfaceZoom + 20
+        isolated.set(defaultInterfaceZoom + 30, forKey: zoomPreferenceKey)
+        do {
+            try conflictPanel.validateInterfaceSave(conflictPanel.interfaceDraft(try conflictPanel.resourceDraft()))
+            throw HostError(message: "External change to the same interface setting was accepted")
+        } catch {
+            guard error.localizedDescription == localized("settings.changed_externally"),
+                  isolated.integer(forKey: zoomPreferenceKey) == defaultInterfaceZoom + 30,
+                  conflictPanel.zoomSlider.integerValue == defaultInterfaceZoom + 20 else { throw error }
+        }
+        let resourcePanel = MediaSettingsPanel(preferences: isolated, developer: true) {}
+        resourcePanel.lowMemoryToggle.state = .off
+        isolated.set(false, forKey: ResourcePreferences.lowMemoryKey)
+        do {
+            try resourcePanel.validateInterfaceSave(resourcePanel.interfaceDraft(try resourcePanel.resourceDraft()))
+            throw HostError(message: "External change to the same resource setting was accepted")
+        } catch {
+            guard error.localizedDescription == localized("settings.changed_externally"),
+                  !isolated.bool(forKey: ResourcePreferences.lowMemoryKey), resourcePanel.lowMemoryToggle.state == .off else { throw error }
+        }
+        do {
+            try Self.validateMediaSave(draft, baseline: opened, currentDraft: draft, preferences: isolated)
+            throw HostError(message: "External media change was silently overwritten")
+        } catch {
+            guard error.localizedDescription == localized("settings.changed_externally"),
+                  MediaSettings(preferences: isolated).hasSameOverrides(as: external), draft.values[.imgJxlEffort] == "8" else { throw error }
+        }
+        try opened.save(to: isolated)
+        var editedDuringValidation = draft
+        editedDuringValidation.values[.imgJxlEffort] = "9"
+        do {
+            try Self.validateMediaSave(draft, baseline: opened, currentDraft: editedDuringValidation, preferences: isolated)
+            throw HostError(message: "Changed draft was silently overwritten after validation")
+        } catch {
+            guard error.localizedDescription == localized("settings.draft_changed"),
+                  MediaSettings(preferences: isolated).hasSameOverrides(as: opened),
+                  editedDuringValidation.values[.imgJxlEffort] == "9" else { throw error }
+        }
+        try Self.validateMediaSave(draft, baseline: opened, currentDraft: draft, preferences: isolated)
+        try draft.save(to: isolated)
+        guard MediaSettings(preferences: isolated).hasSameOverrides(as: draft) else {
+            throw HostError(message: "Unchanged settings baseline did not save")
+        }
+        guard let popup = interfacePanel.popups[.imgJxlEffort],
+              let option = popup.itemArray.first(where: { ($0.representedObject as? String) == "8" }) else {
+            throw HostError(message: "Synthetic IMG settings panel has no effort control")
+        }
+        interfacePanel.restore(MediaSettings())
+        let pending = interfacePanel.draft()
+        try pending.save(to: isolated)
+        popup.select(option)
+        do {
+            try Self.validateMediaSave(pending, baseline: pending, currentDraft: interfacePanel.draft(), preferences: isolated)
+            throw HostError(message: "Changed settings control was silently overwritten")
+        } catch {
+            guard error.localizedDescription == localized("settings.draft_changed"),
+                  interfacePanel.draft().values[.imgJxlEffort] == "8" else { throw error }
+        }
+    }
+
     func validateInterfaceSettingsForSelfTest() throws {
+        try validateMediaSaveConflictForSelfTest()
         try validateExternalToolSnapshotForSelfTest()
         let keys = [zoomPreferenceKey, languagePreferenceKey, appearancePreferenceKey, developerPreferenceKey, ResourcePreferences.lowMemoryKey]
             + MediaTimeLimit.allCases.map(\.preferenceKey)
@@ -5408,6 +5645,20 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         guard try LocalCacheStatus.decode(JSONSerialization.data(withJSONObject: checked)).integrity?.status == .absent else {
             throw HostError(message: "Missing database was not distinguished from healthy")
         }
+        var missing = absent
+        missing["status"] = "error"
+        missing["issue_count"] = 1
+        missing["issues"] = [["code": "core_database_missing", "message": "Previously initialized Core database is missing."]]
+        checked["integrity"] = missing
+        guard let integrity = try LocalCacheStatus.decode(JSONSerialization.data(withJSONObject: checked)).integrity else {
+            throw HostError(message: "Missing Core database receipt was lost")
+        }
+        displayCacheIntegrity(integrity)
+        guard cacheMessage.stringValue.hasPrefix(localized("settings.cache.integrity.missing_core")),
+              cacheMessage.toolTip?.contains("core_database_missing") == true,
+              !cacheBackup.isEnabled && !cacheClear.isEnabled && !cachePrune.isEnabled else {
+            throw HostError(message: "Missing Core database needs visible recovery guidance and disabled maintenance")
+        }
         cacheMessageRow?.isHidden = true
         try displayCache(snapshot)
         for version in [0, 2] {
@@ -6135,7 +6386,7 @@ struct GateCheckActivity {
                 guard total == UInt64(checks.count),
                       let index = checks.firstIndex(of: check) else { return false }
                 if let files = file_progress {
-                    guard ["chain", "quarantine"].contains(check), files.total > 0, files.total <= UInt64(Int64.max),
+                    guard ["sync", "quarantine", "chain"].contains(check), files.total > 0, files.total <= UInt64(Int64.max),
                           files.processed <= files.total,
                           state != "passed" || files.processed == files.total else { return false }
                 }
@@ -6198,7 +6449,7 @@ struct GateCheckActivity {
     private(set) var event: Event?
     private(set) var invalid = false
     private var updatedAt: TimeInterval?
-    private var quarantineProgress: Event.Files?
+    private var relationshipProgress: [String: Event.Files] = [:]
 
     mutating func ingest(_ line: String, now: TimeInterval) -> Bool {
         let raw = line.hasPrefix("ERR: ") ? line.dropFirst(5) : line[...]
@@ -6219,10 +6470,14 @@ struct GateCheckActivity {
                     invalidate()
                     return true
                 }
-                if next.check == "quarantine" || next.check == "chain" {
-                    // A blocker may return to the earlier quarantine step after the chain checks.
-                    let observed = next.check == "quarantine" ? quarantineProgress
-                        : (previous.check == next.check ? previous.file_progress : nil)
+                if ["sync", "quarantine", "chain"].contains(next.check) {
+                    // The final blocker can refer back to a check that finished earlier.
+                    let observed = relationshipProgress[next.check]
+                    if let files = next.file_progress, let first = relationshipProgress.values.first,
+                       files.total != first.total {
+                        invalidate()
+                        return true
+                    }
                     if next.state != "running", next.file_progress != observed {
                         invalidate()
                         return true
@@ -6233,8 +6488,7 @@ struct GateCheckActivity {
                         return true
                     }
                 }
-                if previous.check == "quarantine", next.check == "chain",
-                   let files = quarantineProgress, files.processed != files.total {
+                if previous.check != next.check, let files = previous.file_progress, files.processed != files.total {
                     invalidate()
                     return true
                 }
@@ -6243,7 +6497,7 @@ struct GateCheckActivity {
                     invalidate()
                     return true
                 }
-                quarantineProgress = nil
+                relationshipProgress.removeAll()
             }
         }
         if next.gate == "source_cleanup", event?.stage_id != next.stage_id,
@@ -6283,8 +6537,8 @@ struct GateCheckActivity {
                 return true
             }
         }
-        if next.isPhotosRelationshipCheck, next.check == "quarantine", next.state == "running" {
-            quarantineProgress = next.file_progress
+        if next.isPhotosRelationshipCheck, next.state == "running", let files = next.file_progress {
+            relationshipProgress[next.check] = files
         }
         event = next
         updatedAt = now
@@ -6293,7 +6547,7 @@ struct GateCheckActivity {
     }
 
     private mutating func invalidate() {
-        quarantineProgress = nil
+        relationshipProgress.removeAll()
         event = nil
         updatedAt = nil
         invalid = true
@@ -6309,7 +6563,11 @@ struct GateCheckActivity {
                 text = localized("gate.relationships.\(event.state)", localized("gate.check.\(event.check)"))
             }
             if let files = event.file_progress {
-                let key = event.check == "quarantine" ? "gate.quarantine.receipts" : "gate.relationships.files"
+                let key = switch event.check {
+                case "sync": "gate.custody.receipts"
+                case "quarantine": "gate.quarantine.receipts"
+                default: "gate.relationships.files"
+                }
                 text += " · " + localized(key, String(files.processed), String(files.total))
             }
         } else if event.gate == "source_cleanup", let files = event.file_progress {
@@ -6457,8 +6715,13 @@ private struct BatchResults {
         let unprocessed: Int?
         let exitCode: Int?
 
+        let admission: String?
         var counts: [Int?] { [succeeded, skipped, failed, ignored] }
+        var rejectedBeforeSpawn: Bool {
+            admission == "rejected_before_spawn" && exitCode == nil && counts == [0, 0, 1, 0] && unprocessed == 0
+        }
         var countsAreValid: Bool {
+            if admission != nil && !rejectedBeforeSpawn { return false }
             var total = 0
             for value in counts + [unprocessed] {
                 guard let value else { continue }
@@ -6869,9 +7132,10 @@ private struct BatchResults {
         guard raw.hasPrefix(prefix) else { return nil }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let event = try? decoder.decode(Event.self, from: Data(raw.dropFirst(prefix.count).utf8)),
-              event.schemaVersion == 1, ["img", "vid"].contains(event.media),
-              event.countsAreValid else {
+        let data = Data(raw.dropFirst(prefix.count).utf8)
+        guard let event = try? decoder.decode(Event.self, from: data),
+              event.schemaVersion == 1, ["img", "vid"].contains(event.media), event.countsAreValid,
+              event.admission == nil || ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["exit_code"] is NSNull else {
             invalid = true
             for media in Array(pendingTotals.keys) {
                 pendingTotals.updateValue(nil, forKey: media)
@@ -6886,7 +7150,7 @@ private struct BatchResults {
         hasFailure = hasFailure || (event.exitCode.map { $0 != 0 } ?? false) || (event.failed ?? 0) > 0
         hasFileFailures = hasFileFailures || (event.failed ?? 0) > 0
         if let code = event.exitCode { workerExitCodes.append(code) }
-        if event.exitCode == nil { invalid = true }
+        if event.exitCode == nil && !event.rejectedBeforeSpawn { invalid = true }
         let previous = totals[event.media] ?? [0, 0, 0, 0]
         totals[event.media] = zip(previous, event.counts).map { left, right in
             guard let left, let right else { return nil }
@@ -6916,6 +7180,7 @@ private struct BatchResults {
         let tag = (event.failed ?? 0) > 0 ? "FAIL"
             : (event.exitCode != 0 || event.counts.contains { $0 == nil } || (event.unprocessed ?? 0) > 0 ? "WARN" : "SUMMARY")
         let mediaLabel = forFastVideo && !invalid ? "VID" : event.media.uppercased()
+        if event.rejectedBeforeSpawn { return "[\(tag)] \(mediaLabel): \(summary)" }
         return "[\(tag)] \(mediaLabel): \(summary) (exit=\(count(event.exitCode)))"
     }
 }
@@ -8774,7 +9039,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let stack = mainLayout
         for view in [
             header, targetRow, grid, backupRow, photosScopeRow, metadataSafetyLabel, options, commandField, actionRow, compactActions,
-            historyRemovalNotice, countStatusLabel, fileProgressRow, toolSnapshotLabel, batchOverview, logToolbar, logScroll, latestDiagnosticsRow, statusRow,
+            historyRemovalNotice, fileProgressRow, toolSnapshotLabel, batchOverview, countStatusLabel, logToolbar, logScroll, latestDiagnosticsRow, statusRow,
         ] { stack.addArrangedSubview(view) }
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -8783,7 +9048,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         for view in [
             header, targetRow, grid, backupRow, photosScopeRow, metadataSafetyLabel, options, commandField, actionRow, compactActions,
-            historyRemovalNotice, countStatusLabel, fileProgressRow, toolSnapshotLabel, batchOverview, logToolbar, logScroll, latestDiagnosticsRow, statusRow,
+            historyRemovalNotice, fileProgressRow, toolSnapshotLabel, batchOverview, countStatusLabel, logToolbar, logScroll, latestDiagnosticsRow, statusRow,
         ] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
@@ -9307,7 +9572,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             case .imagesOnly: mode = "images"
             case .videosOnly: mode = "videos"
             }
-            let arguments = ["--plan-json", "--mode", mode]
+            let arguments = ["--plan-json", "--inspector-view", "--mode", mode]
                 + (request.inPlace ? ["--in-place"] : []) + ["--", request.targetPath]
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let result = Result { try query.run(binary, arguments: arguments, environment: request.outputEnvironment) }
@@ -9333,7 +9598,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func previewFastImg(_ request: ProcessorRequest, context: String? = nil,
-                                afterMigration: Bool = false,
+                                afterMigration: Bool = false, inspectSavedPhotos: String? = nil,
                                 launch: ((ProcessorRequest) -> Void)? = nil) {
         guard !host.isRunning, !historyRemovalInProgress, configurationControlsEnabled else { return }
         do {
@@ -9341,14 +9606,15 @@ private final class AppController: NSObject, NSWindowDelegate {
             guard let binary = ProcessorLocator.resolve() else {
                 throw HostError(message: localized("status.processor_unavailable"))
             }
-            let arguments = try FastImgConflictPreview.arguments(for: request)
+            let arguments = try FastImgConflictPreview.arguments(for: request, inspectSavedPhotos: inspectSavedPhotos)
+            let timeout: TimeInterval = inspectSavedPhotos == nil ? 30 : 600
             invalidatePreflight()
             let generation = preflightGeneration
             let query = PreflightQuery()
             preflightQuery = query
             setLocalizedStatus("preflight.fast.loading")
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = Result { try query.run(binary, arguments: arguments, environment: request.outputEnvironment) }
+                let result = Result { try query.run(binary, arguments: arguments, environment: request.outputEnvironment, timeout: timeout) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.preflightGeneration == generation, !self.host.isRunning,
                           !self.historyRemovalInProgress else { return }
@@ -9361,9 +9627,17 @@ private final class AppController: NSObject, NSWindowDelegate {
                                                        generation: generation, launch: launch)
                             return
                         }
-                        let preview = try FastImgConflictPreview.decode(data, for: request)
+                        let preview = try FastImgConflictPreview.decode(data, for: request, inspectSavedPhotos: inspectSavedPhotos)
                         guard let launch else {
-                            self.fastImgPreviewAlert(preview, inspection: true).runModal()
+                            let alert = self.fastImgPreviewAlert(preview, inspection: true)
+                            if let previous = preview.previous, previous.inspectable_photos_receipts != nil,
+                               inspectSavedPhotos == nil {
+                                alert.addButton(withTitle: localized("preflight.fast.inspect_saved_photos"))
+                                if alert.runModal() == .alertSecondButtonReturn {
+                                    self.previewFastImg(request, inspectSavedPhotos: previous.output_path)
+                                    return
+                                }
+                            } else { alert.runModal() }
                             self.setLocalizedStatus("status.ready")
                             return
                         }
@@ -9502,10 +9776,10 @@ private final class AppController: NSObject, NSWindowDelegate {
            previous.delivery_conflict != true,
            !previous.terminal || previous.recorded_failed_count == 0 || previous.failed_retry_parent_output != nil {
             let verifyingChild = previous.terminal && previous.failed_retry_parent_output != nil
-            choices.append((verifyingChild ? "preflight.fast.verify_saved" : "alert.resume.resume", .continue, previous.output_path))
+            choices.append((verifyingChild ? "preflight.fast.show_saved" : "alert.resume.resume", .continue, previous.output_path))
         }
         if [.automatic, .failedOnly].contains(preview.decision), let child = preview.failed_only, child.state != .conflict {
-            choices.append((child.state == .completed ? "preflight.fast.verify_saved" : "retry.only_failed", .failedOnly, child.output_path))
+            choices.append((child.state == .completed ? "preflight.fast.show_saved" : "retry.only_failed", .failedOnly, child.output_path))
         }
         if let fresh = preview.fresh_output,
            preview.decision == .fresh || (preview.decision == .automatic && preview.previous != nil)
@@ -10255,7 +10529,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         countStatusLabel.stringValue = localized("status.count", countStatus)
         countStatusLabel.textColor = countStatus.uppercased() == "MATCH" ? .systemTeal
             : countStatus.uppercased() == "EXPLAINED" ? .systemOrange : .systemRed
-        countStatusLabel.isHidden = false
+        countStatusLabel.isHidden = !batchOverview.isHidden && !logDetailsExpanded
     }
 
     private func refreshLatestDiagnostics() {
@@ -10294,6 +10568,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func updateLogPresentation() {
+        refreshCountStatus()
         logScroll.isHidden = !logDetailsExpanded
         statusLabel.isHidden = !batchOverview.isHidden
             && (!logDetailsExpanded || statusLabel.stringValue == batchOverviewTitle.stringValue)
@@ -10467,6 +10742,28 @@ private final class AppController: NSObject, NSWindowDelegate {
               report.informativeText.contains(localized("preflight.fast.photos")), report.accessoryView is NSScrollView,
               !report.window.isVisible else {
             throw HostError(message: "Fast IMG conflict preview lost its output, decisions, unknown counts or display privacy")
+        }
+        var inspectedFields = fields
+        inspectedFields["schema_version"] = 2
+        inspectedFields["fresh_unavailable_reason"] = NSNull()
+        guard var inspectedPrevious = fields["previous"] as? [String: Any] else { throw HostError(message: "Missing saved task fixture") }
+        inspectedPrevious["inspectable_photos_receipts"] = 2
+        inspectedFields["previous"] = inspectedPrevious
+        func inspect(_ observed: [String: Any], expected: String?) throws -> FastImgConflictPreview {
+            var response = inspectedFields
+            response["saved_photos_originals"] = observed
+            return try FastImgConflictPreview.decode(JSONSerialization.data(withJSONObject: response), for: request,
+                                                     inspectSavedPhotos: expected)
+        }
+        let verified: [String: Any] = ["output_path": saved, "recorded": 2, "verified": 2]
+        let unavailable: [String: Any] = ["output_path": saved, "recorded": 2, "verified": NSNull()]
+        guard try inspect(verified, expected: saved).details(privacy: true).contains(localized("preflight.fast.saved_photos_verified", "2")),
+              try inspect(unavailable, expected: saved).details(privacy: true).contains(localized("preflight.fast.saved_photos_unknown", "2")),
+              (try? inspect(verified, expected: nil)) == nil,
+              (try? inspect(verified, expected: child)) == nil,
+              (try? inspect(["output_path": saved, "recorded": 2, "verified": 1], expected: saved)) == nil,
+              (try? inspect(["output_path": saved, "recorded": 1, "verified": 1], expected: saved)) == nil else {
+            throw HostError(message: "Optional saved Photos inspection lost its scope, count, or unknown result")
         }
         let legacyFields = fields
         fields["input_path"] = "/synthetic/unrelated"
@@ -11230,23 +11527,23 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
             let deliveryConfirmed = batchResults.fastDeliveryIsConfirmed(photos: lastRequest?.shortestPath ?? false,
                 processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal)
-            let mixedFacts = host.controlState != "cancelled" && batchResults.mixedDeliveryFacts(
+            let mixedFacts = batchResults.mixedDeliveryFacts(
                 photos: lastRequest?.shortestPath ?? false, source: lastRequest?.targetPath,
                 processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal)
-            let deferred = host.controlState != "cancelled" && batchResults.deliveryIsDeferred(
+            let deferred = batchResults.deliveryIsDeferred(
                 photos: lastRequest?.shortestPath ?? false, source: lastRequest?.targetPath,
                 processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal)
-            let quarantineBlocked = host.controlState != "cancelled" && lastRequest?.shortestPath == true
+            let quarantineBlocked = lastRequest?.shortestPath == true
                 && batchResults.confirmedPhotosQuarantine(source: lastRequest?.targetPath,
                     processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal) != nil
-            let localGIFFailures = host.controlState != "cancelled" && batchResults.hasFileFailures
+            let localGIFFailures = batchResults.hasFileFailures
                 && batchResults.localGIFsKept(lastRequest, processExit: host.lastExitStatus,
                     exitedNormally: host.lastExitWasNormal) != nil
             if !deliveryConfirmed && !mixedFacts && !deferred && !localGIFFailures {
                 photosDiagnostics.markFailed()
             }
             refreshDiagnostics()
-            let interrupted = interruptedWithoutFileSummary
+            let interrupted = interruptedWithoutFileSummary(cancelled: false)
             let failureMessage = mixedFacts && batchResults.fastDeliveries.count == 1
                 ? localized("result.mixed_delivery_facts", String(batchResults.fastDeliveries[0].photosVerified),
                             String(batchResults.fastDeliveries[0].failed))
@@ -11376,8 +11673,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         if closeWhenFinished { NSApp.terminate(nil) }
     }
 
-    private var interruptedWithoutFileSummary: Bool {
-        processEndedWithError && host.controlState != "cancelled" && workerExecution.interruptionSignal != nil
+    private func interruptedWithoutFileSummary(cancelled: Bool) -> Bool {
+        processEndedWithError && !cancelled && workerExecution.interruptionSignal != nil
             && batchResults.totals.isEmpty && batchResults.pendingTotals.isEmpty && !batchResults.hasFastDelivery
             && !batchResults.isIncomplete && !batchResults.mandatoryEvidenceConflict && !batchResults.outputCleanupInvalid
     }
@@ -11395,10 +11692,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             return
         }
         let photos = lastRequest?.shortestPath ?? false
-        let interrupted = interruptedWithoutFileSummary
         let terminalExit = processExit ?? host.lastExitStatus ?? (deliveryFixture ? 1 : nil)
         let normalExit = exitedNormally ?? (deliveryFixture || host.lastExitWasNormal)
-        let unavailableVerification = expectsFastDelivery && host.controlState != "cancelled"
+        let cancelled = host.controlState == "cancelled" && terminalExit == 130
+        let interrupted = interruptedWithoutFileSummary(cancelled: cancelled)
+        let unavailableVerification = expectsFastDelivery && !cancelled
             ? batchResults.confirmedUnavailableVerification(photos: photos, processExit: terminalExit, exitedNormally: normalExit) : nil
         let finalizedRetry = batchResults.retryFinalizationIsConfirmed(processExit: terminalExit, exitedNormally: normalExit,
             runID: workerExecution.singleSuccessfulImageRunID)
@@ -11426,19 +11724,19 @@ private final class AppController: NSObject, NSWindowDelegate {
             updateLogPresentation()
             return
         }
-        let emptyDiscovery = expectsFastDelivery && host.controlState != "cancelled"
+        let emptyDiscovery = expectsFastDelivery && !cancelled
             && batchResults.emptyDiscoveryIsConfirmed(selection: lastRequest?.targetPath,
                 runID: workerExecution.singleSuccessfulImageRunID, processExit: terminalExit, exitedNormally: normalExit)
         let confirmed = batchResults.fastDeliveryIsConfirmed(photos: photos, processExit: terminalExit,
             exitedNormally: normalExit)
-        let mixedFacts = host.controlState != "cancelled" && batchResults.mixedDeliveryFacts(photos: photos,
+        let mixedFacts = !cancelled && batchResults.mixedDeliveryFacts(photos: photos,
             source: lastRequest?.targetPath, processExit: terminalExit, exitedNormally: normalExit)
-        let deferred = host.controlState != "cancelled" && batchResults.deliveryIsDeferred(photos: photos,
+        let deferred = !cancelled && batchResults.deliveryIsDeferred(photos: photos,
             source: lastRequest?.targetPath, processExit: terminalExit, exitedNormally: normalExit)
-        let quarantineBlocked = host.controlState != "cancelled" && photos
+        let quarantineBlocked = !cancelled && photos
             && batchResults.confirmedPhotosQuarantine(source: lastRequest?.targetPath,
                 processExit: terminalExit, exitedNormally: normalExit) != nil
-        let preparationStopped = host.controlState != "cancelled" && photos
+        let preparationStopped = !cancelled && photos
             && batchResults.photosPreparationStopped(source: lastRequest?.targetPath,
                 pendingCount: photosImportProgress.preparationStopPendingCount,
                 processExit: terminalExit, exitedNormally: normalExit)
@@ -11453,7 +11751,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         batchOverviewDelivery.maximumNumberOfLines = deferred || quarantineReason != nil
             || unavailableVerification != nil || !originalDelivery.isEmpty ? 0 : 2
         let retainedOnly = confirmed && batchResults.fastDeliveries.allSatisfy(\.isRetainedOnly)
-        let localGIFsKept = host.controlState != "cancelled"
+        let localGIFsKept = !cancelled
             ? batchResults.localGIFsKept(lastRequest, processExit: terminalExit, exitedNormally: normalExit) : nil
         let confirmedFileFailures = (confirmed || mixedFacts || localGIFsKept != nil) && batchResults.hasFileFailures
         let quarantineChanged = hasConfirmedPhotosQuarantine != quarantineBlocked
@@ -11480,7 +11778,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let failures = processingCountTotal(batchResults.totals.values.map { $0[2] })
         let title: String
         if batchResults.mandatoryEvidenceConflict { title = batchResults.integritySummary ?? localized("result.unconfirmed") }
-        else if host.controlState == "cancelled" { title = localized("status.stopped") }
+        else if cancelled { title = localized("status.stopped") }
         else if unavailableVerification != nil { title = localized("result.independent_verification.title") }
         else if interrupted { title = localized("result.process_terminated") }
         else if countsNeedReview { title = localized("result.counts_need_review") }
@@ -11499,7 +11797,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         else { title = localized("status.completed") }
         batchOverviewTitle.stringValue = title
         batchOverviewTitle.textColor = batchResults.mandatoryEvidenceConflict ? .systemRed
-            : host.controlState == "cancelled" ? .labelColor
+            : cancelled ? .labelColor
             : unavailableVerification != nil ? .systemOrange
             : interrupted ? .systemOrange
             : countsNeedReview ? .systemOrange
@@ -11592,7 +11890,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         batchOverview.isHidden = false
         fileProgressRow.isHidden = true
         if batchResults.mandatoryEvidenceConflict { setStatus(title) }
-        else if host.controlState == "cancelled" { setLocalizedStatus("status.stopped") }
+        else if cancelled { setLocalizedStatus("status.stopped") }
         else if unavailableVerification != nil { setLocalizedStatus("result.independent_verification.title") }
         else if interrupted { setLocalizedStatus("result.process_terminated") }
         else if countsNeedReview { setLocalizedStatus("result.counts_need_review") }
@@ -12859,6 +13157,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":60831,"skipped":26042,"failed":0,"ignored":0,"unprocessed":0,"exit_code":1}"#)
         refreshBatchOverview(processExit: 1, exitedNormally: true)
         guard countStatus == "MATCH", countStatusLabel.textColor == .systemTeal,
+              countStatusLabel.isHidden == !logDetailsExpanded,
               batchOverviewTitle.stringValue == localized("result.integrity_issues", "1269"),
               batchOverviewTitle.textColor == .systemRed,
               statusLabel.stringValue == batchOverviewTitle.stringValue,
@@ -13410,6 +13709,24 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchResults.totals.isEmpty else {
             throw HostError(message: "Final chain failure was shown as a completed delivery")
         }
+        let custodyStage = "custody-receipts"
+        for (index, check) in checks.prefix(3).enumerated() { appendLog(try activity(check, index, stage: custodyStage)) }
+        appendLog(try activity("sync", 2, stage: custodyStage, fileProgress: 0))
+        var unfinished = gateActivity
+        _ = unfinished.ingest(try activity("quarantine", 3, stage: custodyStage), now: 1)
+        guard unfinished.invalid else { throw HostError(message: "Partial custody measurements advanced to another check") }
+        appendLog(try activity("sync", 2, stage: custodyStage, fileProgress: 3))
+        appendLog(try activity("quarantine", 3, stage: custodyStage))
+        var differentTotal = gateActivity
+        _ = differentTotal.ingest(try activity("quarantine", 3, stage: custodyStage, fileProgress: 0, fileTotal: 4), now: 1)
+        guard differentTotal.invalid else { throw HostError(message: "Conflicting relationship inventory counts were accepted") }
+        appendLog(try activity("chain", 4, stage: custodyStage))
+        appendLog(try activity("sync", 5, "failed", stage: custodyStage, fileProgress: 3))
+        guard !gateActivity.invalid, fileProgressLabel.stringValue.contains(localized("gate.custody.receipts", "3", "3")),
+              fileProgressLabel.accessibilityLabel() == fileProgressLabel.stringValue,
+              fileProgressIndicator.doubleValue < 100, batchResults.totals.isEmpty else {
+            throw HostError(message: "Checking every custody receipt hid a delivery blocker")
+        }
         let stage = "quarantine-receipts"
         for (index, check) in checks.prefix(4).enumerated() {
             appendLog(try activity(check, index, stage: stage))
@@ -13850,6 +14167,14 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchResults.totals.isEmpty, batchResults.pendingTotals.isEmpty, processEndedWithError else {
             throw HostError(message: "Bound SIGTERM without file results remained an all-unknown batch failure or invented file outcomes")
         }
+        try host.setControlState("cancelled")
+        finish([spawn, terminated])
+        guard batchOverviewTitle.stringValue == localized("result.process_terminated"),
+              statusLabel.stringValue == localized("result.process_terminated"),
+              batchOverviewDelivery.stringValue.contains("SIGTERM") else {
+            throw HostError(message: "Cancel request concealed a separately observed process termination")
+        }
+        try host.setControlState("running")
         for invalid in [[terminated], [spawn, terminated.replacingOccurrences(of: "1234", with: "1235")],
                         [spawn, terminated.replacingOccurrences(of: "scan-run-1", with: "another-run")],
                         [spawn, terminated.replacingOccurrences(of: #""pipeline":"img""#, with: #""pipeline":"vid""#)],
@@ -14923,6 +15248,22 @@ private func runSelfTest() -> Int32 {
               !results.hasUnprocessed else {
             throw HostError(message: "Skipped files counted as failures")
         }
+        let refusal = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"rejected_before_spawn","succeeded":0,"skipped":0,"failed":1,"ignored":0,"unprocessed":0,"exit_code":null}"#
+        let regular = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":1,"skipped":0,"failed":0,"ignored":0,"unprocessed":0,"exit_code":0}"#
+        for pair in [[refusal, regular], [regular, refusal]] {
+            var statuses = BatchResults()
+            for event in pair { _ = statuses.ingest(event) }
+            guard !statuses.isIncomplete, statuses.hasPartialSuccess, statuses.totals["img"] == [1, 0, 1, 0],
+                  (statuses.pendingTotals["img"] ?? nil) == 0 else { throw HostError(message: "Prelaunch refusal erased measured peer outcomes") }
+        }
+        for bad in [refusal.replacingOccurrences(of: #""admission":"rejected_before_spawn","#, with: ""),
+                    refusal.replacingOccurrences(of: #","exit_code":null"#, with: ""),
+                    refusal.replacingOccurrences(of: #""failed":1"#, with: #""failed":0"#),
+                    refusal.replacingOccurrences(of: #""exit_code":null"#, with: #""exit_code":0"#)] {
+            var statuses = BatchResults()
+            _ = statuses.ingest(bad)
+            guard statuses.isIncomplete else { throw HostError(message: "Unproven admission became a measured refusal") }
+        }
         var nullPending = BatchResults()
         let nullPendingLine = nullPending.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":0,"ignored":0,"unprocessed":null,"exit_code":0}"#)
         guard nullPendingLine?.contains(localized("result.unprocessed", localized("result.unknown"))) == true,
@@ -15645,6 +15986,7 @@ private final class BackgroundPresentationMonitor {
 
 @MainActor
 private func runForegroundFixture(_ application: NSApplication, holding owner: AnyObject) {
+    (guiPreferences.string(forKey: appearancePreferenceKey).flatMap(AppAppearance.init(rawValue:)) ?? .system).apply()
     let observer = ApplicationSession.current.map { session in
         DistributedNotificationCenter.default().addObserver(forName: session.role.activationNotificationName,
             object: nil, queue: .main) { _ in
@@ -15756,7 +16098,6 @@ if CommandLine.arguments.contains("--preflight-ui-fixture") {
         application.setActivationPolicy(.regular)
         let language = LocalizationCatalog.shared.language.resourceName
             ?? Bundle.main.preferredLocalizations.first ?? "en"
-        AppAppearance(rawValue: guiPreferences.string(forKey: appearancePreferenceKey) ?? "system")?.apply()
         let panel = PreflightInspectorPanel(language: language)
         panel.onClose = { application.terminate(nil) }
         panel.showTestFixture()
