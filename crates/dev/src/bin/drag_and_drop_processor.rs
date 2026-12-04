@@ -8728,6 +8728,9 @@ mod tests {
 
     #[test]
     fn fast_image_size_policy_forwards_explicit_overrides() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
         let input = tempfile::tempdir()?;
         for strategy in ["jxl", "avif"] {
             let args = Args::try_parse_from([
