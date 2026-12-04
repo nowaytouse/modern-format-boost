@@ -10,6 +10,7 @@
 | [docs/hardening/](hardening/) | Behavior contracts for verification, delivery, logs and state |
 | [docs/assets/](assets/) | Documentation and application branding assets |
 | [crates/](../crates/) | Rust workspace and native macOS app sources |
+| [static2jxl](../integrations/static2jxl/) | Standalone C converter, build files and precision tests. The Pemia app uses its own verified IMG workflow. |
 | [vendor/](../vendor/) | Vendored components and their licenses |
 
 Local task notes, generated App bundles, test media and run evidence stay in
