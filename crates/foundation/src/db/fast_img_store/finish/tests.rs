@@ -38,6 +38,7 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
     parent.primary_cleanup_journal = journaled;
     parent.processing_contract = Some(FastImgProcessingContract {
         schema: 1,
+        size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Jxl {

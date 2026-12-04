@@ -1030,6 +1030,8 @@ pub fn auto_convert_with_cache(
     // Pause if the user is being prompted to exit via Ctrl+C
     foundation::ctrlc_guard::wait_if_prompt_active();
 
+    foundation::media_conversion_gate::reject_suspected_apate_wrapper(input)?;
+
     // Validate input file (check symlinks, file type, readability)
     if let Err(e) = foundation::conversion::validate_input_file(input) {
         return Err(VidQualityError::ConversionError(e));

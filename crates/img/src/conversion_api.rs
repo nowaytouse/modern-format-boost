@@ -370,6 +370,8 @@ pub fn execute_conversion(
     config: &ConversionConfig,
 ) -> Result<ConversionOutput> {
     let input_path = Path::new(&detection.file_path);
+    foundation::media_conversion_gate::reject_suspected_apate_wrapper(input_path)
+        .map_err(|error| ImgQualityError::ConversionError(error.to_string()))?;
 
     if let Some(early_output) =
         validate_conversion_preflight(detection, strategy, config, input_path)?

@@ -142,9 +142,9 @@ impl ExecutionArgs {
 pub struct ImgPolicy {
     pub allow_database: bool,
     pub quality_heuristic: bool,
-    /// Standard IMG only: permit the configured pure-media growth budget.
+    /// Explicitly permit the configured growth budget for image conversion.
     pub allow_size_tolerance: bool,
-    /// Standard IMG only: inclusive pure-media byte allowance; metadata is excluded.
+    /// Inclusive per-image byte allowance when growth is enabled.
     pub size_tolerance_bytes: u64,
     /// Decode the retired AVIF quality setting from older configurations.
     #[serde(skip_serializing_if = "legacy_avif_quality_is_default")]
@@ -702,6 +702,107 @@ pub fn record_source(
     source_chain.entry(key).or_default().push(source);
 }
 
+impl RuntimeConfig {
+    /// A path-free snapshot for processing logs. Configuration inspection retains full detail.
+    #[must_use]
+    pub fn log_receipt(&self) -> Value {
+        json!({
+            "config_version": self.config_version,
+            "img": self.img,
+            "vid": self.vid,
+            "performance": self.performance,
+            "cache": self.cache,
+            "execution": self.execution,
+            "tools": { "policy": self.tools.policy, "overrides_configured": !self.tools.paths.is_empty() },
+            "photos": {
+                "backend": self.photos.backend,
+                "import_root_configured": self.photos.import_root.is_some(),
+                "album_name_configured": self.photos.album_name.is_some(),
+                "preserve_folder_structure": self.photos.preserve_folder_structure,
+                "native_batch_size": self.photos.native_batch_size,
+                "import_batch_size": self.photos.import_batch_size,
+                "verification_batch_size": self.photos.verification_batch_size,
+                "adaptive_batching": self.photos.adaptive_batching,
+                "native_min_batch_size": self.photos.native_min_batch_size,
+                "native_max_batch_size": self.photos.native_max_batch_size,
+                "target_batch_seconds": self.photos.target_batch_seconds,
+            }
+        })
+    }
+
+    pub fn log_effective_settings(&self) {
+        crate::log_eprintln!("Effective runtime settings: {}", self.log_receipt());
+        crate::log_eprintln!(
+            "Effective environment settings: {}",
+            environment_log_receipt()
+        );
+    }
+}
+
+/// Effective environment preferences, excluding paths and untrusted raw values.
+#[must_use]
+pub fn environment_log_receipt() -> Value {
+    fn source(name: &str) -> &'static str {
+        if std::env::var_os(name).is_some() {
+            "environment"
+        } else {
+            "default"
+        }
+    }
+    fn level(name: &str, default: &str) -> Value {
+        let value = match std::env::var(name) {
+            Ok(value) => value
+                .parse::<tracing::Level>()
+                .map_or_else(|_| "invalid".to_owned(), |level| level.to_string()),
+            Err(std::env::VarError::NotPresent) => default.to_owned(),
+            Err(_) => "invalid".to_owned(),
+        };
+        json!({"value": value, "source": source(name)})
+    }
+    fn timeout(
+        name: &str,
+        min: u64,
+        max: u64,
+        default: u64,
+        actual: impl FnOnce() -> u64,
+    ) -> Value {
+        match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => json!({"value": default, "source": "default"}),
+            Ok(raw)
+                if raw
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|value| (min..=max).contains(&value)) =>
+            {
+                json!({"value": actual(), "source": "environment"})
+            }
+            _ => json!({"value": default, "source": "default_invalid_environment"}),
+        }
+    }
+    let cjxl = crate::process_runner::cjxl_timeout().map(|duration| duration.as_secs());
+    json!({
+        "ffmpeg_timeout_seconds": timeout(
+            crate::constants::ENV_MFB_FFMPEG_TIMEOUT_SECS, 30,
+            crate::constants::VIDEO_PROCESS_HARD_TIMEOUT_SECS, crate::constants::FFMPEG_TIMEOUT_SECS,
+            || crate::ffmpeg_process::ffmpeg_timeout().as_secs()
+        ),
+        "ffprobe_timeout_seconds": timeout(
+            crate::constants::ENV_MFB_FFPROBE_TIMEOUT_SECS, 5, 600,
+            crate::constants::FFPROBE_TIMEOUT_SECS, || crate::ffprobe::ffprobe_timeout().as_secs()
+        ),
+        "cjxl_timeout_seconds": {
+            "value": cjxl.as_ref().ok(),
+            "source": if cjxl.is_err() { "invalid_environment" } else { source(crate::constants::ENV_MFB_CJXL_TIMEOUT_SECS) }
+        },
+        "low_memory_requested": {
+            "value": crate::system_memory::is_low_memory_env(),
+            "source": source(crate::constants::ENV_MFB_LOW_MEMORY)
+        },
+        "gui_log_level": level("PEMIA_GUI_LOG_LEVEL", "WARN"),
+        "file_log_level": level("PEMIA_FILE_LOG_LEVEL", "DEBUG")
+    })
+}
+
 impl LoadedConfig {
     pub fn to_json(&self, pretty: bool) -> Result<String> {
         if pretty {
@@ -730,6 +831,7 @@ impl LoadedConfig {
             "package_version": env!("CARGO_PKG_VERSION"),
             "config": &self.config,
             "sources": &self.sources,
+            "environment": environment_log_receipt(),
         });
         let line = format!("MFB_HISTORY_CONFIG={}\n", serde_json::to_string(&marker)?);
         output
@@ -1660,6 +1762,26 @@ mod tests {
     fn legacy_tool_names_match_resolver_names() {
         assert_eq!(legacy_tool_name("OPJ_DECOMPRESS"), "opj_decompress");
         assert_eq!(legacy_tool_name("HEIF_CONVERT"), "heif-convert");
+    }
+
+    #[test]
+    fn log_receipt_excludes_private_paths_and_names() -> Result<()> {
+        let mut config = RuntimeConfig::default();
+        config.photos.import_root = Some("/secret/photos".into());
+        config.photos.album_name = Some("private-album".into());
+        config
+            .tools
+            .paths
+            .insert("cjxl".into(), "/secret/tool".into());
+        config.performance.mode = PerformanceMode::Tight;
+        let receipt = config.log_receipt();
+        let text = receipt.to_string();
+        assert!(!text.contains("/secret"));
+        assert!(!text.contains("private-album"));
+        assert_eq!(receipt["performance"]["mode"], "tight");
+        assert_eq!(receipt["tools"]["overrides_configured"], true);
+        assert_eq!(receipt["photos"]["album_name_configured"], true);
+        Ok(())
     }
 
     #[test]

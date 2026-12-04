@@ -14,10 +14,10 @@ inference in [`ALGORITHM_LAYER_CONTRACT.md`](ALGORITHM_LAYER_CONTRACT.md)).
 | M2 | Strict static requires finite `features.entropy` | `strict_entropy_trust_reason` in gate |
 | M3 | Non-static sources must not be silently copied as “skipped” JXL successes | `conversion_api` → `ignored: true`, empty output path |
 | M4 | `allow_size_tolerance` CLI default **off**; `ConvertOptions` default has no tolerance flag | `img`/`vid` Clap, `conversion.rs` / `conversion_types.rs` defaults |
-| M5 | Strict layer **vetoes** size tolerance even if `--allow-size-tolerance` is set | `effective_allow_size_tolerance`, `SizeToleranceCheck` |
+| M5 | An explicit IMG size allowance changes the byte budget. Fidelity and delivery checks still apply. | `effective_allow_size_tolerance`, `SizeToleranceCheck` |
 | M6 | Video explore delivery uses `video_explore_pipeline_acceptable` (not `quality_passed \|\| size_target_met`) | `ExploreResult::pipeline_acceptable`, dev grep tests |
 | M7 | Strict explore: `size_target_met` + `confidence ≥ MIN_EXPLORATION_CONFIDENCE` + finite SSIM when matching quality | `video_explore_pipeline_acceptable`, unit tests |
-| M8 | Relax entropy / size tolerance / explore confidence via `MODERN_FORMAT_DISABLE_STRICT_MEDIA_CONVERSION=1` (animation + `analysis_error` stay fail-closed) | `strict_media_conversion_delivery_enabled` |
+| M8 | `MODERN_FORMAT_DISABLE_STRICT_MEDIA_CONVERSION=1` relaxes entropy and exploration confidence checks. IMG size growth requires a separate explicit setting. | `strict_media_conversion_delivery_enabled` |
 | M9 | Delivery fallbacks must emit `[delivery fallback:…]` via `delivery_fallback_audit` (tracing + `log_anomaly`) | path/canonicalize/stem helpers, explore/SSIM helpers, `mutex_guard_or_recover`, `temp_output_suffix_utf8`, `size_delta_report_label`, `process_exit_code_label`, img/vid pipeline fallbacks (cjxl/ICC/HDR) |
 | M10 | Explore quality gate must not use silent `Unknown` / default fail strings | `explore_quality_gate_audit`, `explore_quality_fail_reason`, `animated_image`, `conversion_api` `ExploreQualityFailureDecision` |
 | M11 | HDR / Apple-compat / reconciliation fallbacks use `[delivery fallback:…]` | `hdr_metadata_fallback_audit`, `apple_compat_fallback_audit`, vid reconciliation branches |

@@ -50,6 +50,7 @@ fn fixture_with(
     );
     marker.processing_contract = Some(FastImgProcessingContract {
         schema: 1,
+        size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Jxl {

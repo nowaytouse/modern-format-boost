@@ -919,6 +919,7 @@ mod tests {
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Single,
             fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -1086,6 +1087,7 @@ mod tests {
         parent.tier2_cleanup_journal = true;
         parent.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Single,
             fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {

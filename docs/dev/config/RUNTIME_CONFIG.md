@@ -295,6 +295,15 @@ Known media counts and the original child exit remain available even on history
 failure; unsafe downstream steps stop, and the final summary is attempted without
 replacing the original error. A bad marker does not truncate later worker output.
 
+The session log records a readable settings snapshot for each pipeline at its
+first invocation and whenever the values change. It includes the image size
+budget, encoder recovery policy, tool timeouts, low-memory request and log
+levels. This summary omits tool paths, Photos import locations and album names.
+Fast IMG also reports the applied encoding contract and shows the active size
+limit in the default live log. With tolerance off the effective growth limit is
+zero, even when the saved budget is 524288 or 1048576 bytes. Earlier sessions
+without these fields provide no evidence of their values.
+
 Processing History shows distinct captured snapshots within the selected batch.
 Repeated identical snapshots share a display entry, but captured invocation count
 is separate from processed-file count. Missing historical config is not inferred
@@ -625,6 +634,8 @@ remain subject to macOS behavior.
 | `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. |
 | `img.allow_database` | `false` | Controls optional database access. Quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
 | `img.quality_heuristic` | `false` | Frozen. The resolver converts previously saved `true` values to `false`. Delivery uses measured candidates and verification. |
+| `img.allow_size_tolerance` | `false` | Opt into per-image growth in IMG or Advanced IMG. Fast IMG checks the complete delivery size, and AVIF candidates also check the media payload. Advanced IMG measures the encoded media payload. |
+| `img.size_tolerance_bytes` | `524288` | Inclusive growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
 | `img.jpeg_effort` | `11` | Upper E2–E11 bound for adaptive reversible JPEG comparison. |
 | `img.jxl_distance` | `null` | Optional maximum D for policy-eligible pixel exploration. |
 | `img.jxl_effort` | `null` | Optional E2–E10 ceiling for pixel effort exploration; default E10. |
@@ -653,9 +664,11 @@ remain subject to macOS behavior.
 ### Recovery Operations Versus Encoding Tools
 
 The GUI calls `img.fallback_policy` **Encoding retries and repair**, and
-`tools.policy` **Permitted encoding tools**. CLI names and saved values are
-unchanged. These permissions do not select batch continuation or prove that an
-operation ran, a tool is available, or a file passed verification.
+`tools.policy` **Permitted encoding tools**. The defaults use the primary
+encoder directly. A library caller with no installed runtime configuration
+also needs an explicit configuration to authorize compatibility retries, repair
+or alternate encoders. A recorded permission describes the eligible attempts.
+The per-file receipt describes what actually ran.
 
 - JPEG compatibility retries use `same-semantics` or `repair`; a supported E11 to
   E10 retry still requires exact reconstruction from the original JPEG bytes.
@@ -1959,6 +1972,13 @@ directory-worker batching throughput. No general throughput improvement is claim
 
 Inputs can still change after admission. Conversion, associated metadata,
 final-artifact and deletion checks remain required.
+
+For Apate-style wrappers the input check compares evidence from the outer
+container and a bounded tail read. A matching file is retained for review.
+The adjacent-output copy step applies the check to non-media files as well.
+A familiar extension, a valid-looking cover or a plausible footer length alone
+does not establish that content was wrapped. An unrecognized payload or cover
+can remain unidentified.
 
 ### Fast IMG Launcher Input Scope
 

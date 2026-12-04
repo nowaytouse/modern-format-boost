@@ -15,12 +15,24 @@ private func nativeChildEnvironment() -> [String: String] {
 }
 
 private enum MediaTimeLimit: String, CaseIterable {
-    case ffmpeg, ffprobe
+    case ffmpeg, ffprobe, cjxl
     var preferenceKey: String { "PemiaTimeout." + rawValue }
     var environmentKey: String { "MFB_" + rawValue.uppercased() + "_TIMEOUT_SECS" }
     var labelKey: String { "settings.timeout." + rawValue }
-    var secondsRange: ClosedRange<Int> { self == .ffmpeg ? 30...1_209_600 : 5...600 }
-    var defaultSeconds: Int { self == .ffmpeg ? 7200 : 45 }
+    var secondsRange: ClosedRange<Int> {
+        switch self {
+        case .ffmpeg: 30...1_209_600
+        case .ffprobe: 5...600
+        case .cjxl: 1...604_800
+        }
+    }
+    var defaultSeconds: Int {
+        switch self {
+        case .ffmpeg: 7200
+        case .ffprobe: 45
+        case .cjxl: 300
+        }
+    }
 
     func parse(_ text: String) throws -> Int? {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -916,8 +928,9 @@ private enum MediaSetting: String, CaseIterable {
     var isFailurePolicy: Bool { self == .imgErrorMode || self == .vidErrorMode || self == .fastErrorMode }
     var isJpegSearch: Bool { self == .imgJpegSearch || self == .fastJpegSearch }
     var isEffort: Bool { self == .imgJxlEffort || self == .fastLosslessPixelEffort || self == .imgJpegEffort || self == .fastJpegEffort }
+    var isImageSizePolicy: Bool { self == .imgSizeTolerance || self == .imgSizeToleranceBytes }
     var isDistance: Bool { self == .imgJxlDistance }
-    var usesInheritedChoice: Bool { isFailurePolicy || isEffort || isJpegSearch || self == .fastAvifSpeed }
+    var usesInheritedChoice: Bool { isFailurePolicy || isEffort || isJpegSearch || self == .fastAvifSpeed || self == .imgSizeTolerance }
     private static let lossyJxlDistanceBounds: ClosedRange<Float> = 0.001...25
 
     static func isValidJxlDistance(_ distance: Float) -> Bool {
@@ -1346,7 +1359,7 @@ private struct MediaSettings {
     }
 
     private func argumentValue(for field: MediaSetting) -> String? {
-        if [.imgHeuristic, .fastHeuristic, .imgSizeTolerance, .imgSizeToleranceBytes].contains(field) { return nil }
+        if [.imgHeuristic, .fastHeuristic].contains(field) { return nil }
         if field == .imgJpegEffort && image.jpegEffortSearch != .adaptive { return nil }
         if field == .fastJpegEffort && fastImage.jpegEffortSearch != .adaptive { return nil }
         return values[field]
@@ -1358,6 +1371,7 @@ private struct MediaSettings {
         let videos = operation == .adjacent && processing != .imagesOnly
         let fields = MediaSetting.allCases.filter {
             if $0.isFastImage && !$0.appliesToFast(avif: operation == .fastImgAvif) { return false }
+            if $0.isImageSizePolicy { return images || fastImages }
             if $0 == .externalToolSnapshot { return images || fastImages || operation == .restoreJpeg }
             if $0.isShared { return images || videos || operation.checkpointedMedia }
             if $0.isPhotos { return operation.usesCheckpoint(importToPhotos: importToPhotos) }
@@ -1380,7 +1394,7 @@ private struct MediaSettings {
     func runtimeArguments(fast: Bool, inheritedOnly: Bool, avif: Bool = false, fastVidOriginals: Bool = false) -> [String] {
         var arguments = MediaSetting.allCases.filter {
             if fastVidOriginals { return !inheritedOnly && ($0.isShared || $0.isPhotos) }
-            return ($0.isShared || $0 == .externalToolSnapshot || (fast ? ($0.isFastImage || $0.isPhotos) : $0.isImage))
+            return ($0.isShared || $0.isImageSizePolicy || $0 == .externalToolSnapshot || (fast ? ($0.isFastImage || $0.isPhotos) : $0.isImage))
                 && (!fast || !$0.isFastImage || $0.appliesToFast(avif: avif))
                 && (!inheritedOnly || $0 == (fast ? .fastConfig : .imgConfig))
         }.flatMap { field -> [String] in
@@ -2620,8 +2634,9 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             : ["img", "vid", "photos", "performance"] + (developer ? ["developer"] : []) + ["cache"]
         for section in interfaceOnly ? ["performance", "cache"] : mediaSections {
             let fields = MediaSetting.allCases.filter { field in
-                if [.imgHeuristic, .fastHeuristic, .imgSizeTolerance, .imgSizeToleranceBytes].contains(field) { return false }
+                if [.imgHeuristic, .fastHeuristic].contains(field) { return false }
                 if interfaceOnly { return section == "cache" ? field.isCache : field == .externalToolSnapshot }
+                if field.isImageSizePolicy { return section == "img" && !videos && !fastVidOriginals }
                 if field == .externalToolSnapshot { return section == "performance" && !videos && !fastVidOriginals }
                 if fast && field.isFastImage && !field.appliesToFast(avif: avif) { return false }
                 if field == .performance { return section == "performance" }
@@ -2661,7 +2676,17 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
                     text.placeholderString = field.range == nil ? localized("settings.automatic") : ""
                     text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                     textFields[field] = text
-                    if field.isCache || field == .imgSizeToleranceBytes {
+                    if field == .imgSizeToleranceBytes {
+                        text.setAccessibilityLabel(field.title)
+                        text.placeholderString = localized("settings.automatic")
+                        let presets = [("512 KiB", 524288), ("1 MiB", 1048576)].map { label, bytes in
+                            let button = NSButton(title: label, target: self, action: #selector(selectGrowthBudget(_:)))
+                            button.tag = bytes
+                            button.setAccessibilityLabel("\(field.title), \(label)")
+                            return button
+                        }
+                        control = NSStackView(views: [text] + presets)
+                    } else if field.isCache {
                         // Keep full Int64 precision; NSStepper stores its value as Double.
                         text.placeholderString = localized("settings.automatic")
                         control = text
@@ -3877,7 +3902,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         inheritedMixed.removeAll()
         for field in MediaSetting.allCases {
             guard let key = field.runtimeKey else { continue }
-            let effective = field == .externalToolSnapshot ? (self.fast ? fast : standard)
+            let effective = (field == .externalToolSnapshot || field.isImageSizePolicy) ? (self.fast ? fast : standard)
                 : field.isShared ? (self.fast ? fast : (videos ? video : standard))
                 : (field.isFastImage || field.isPhotos ? fast : (field.isVideo ? video : standard))
             let value = effective?[key]
@@ -4037,6 +4062,11 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         updateSearch()
     }
 
+    @objc private func selectGrowthBudget(_ sender: NSButton) {
+        sourceGeneration = UUID()
+        textFields[.imgSizeToleranceBytes]?.stringValue = String(sender.tag)
+    }
+
     @objc private func stepNumber(_ sender: NSStepper) {
         sourceGeneration = UUID()
         if let field = steppers.first(where: { $0.value === sender })?.key {
@@ -4091,7 +4121,7 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
             } else if field.isVideo || (field.isShared && videos) {
                 requests = [(localized("media.videos"), "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
             } else {
-                let useFast = field.isFastImage || field.isPhotos || ((field.isShared || field == .externalToolSnapshot) && fast)
+                let useFast = field.isFastImage || field.isPhotos || ((field.isShared || field.isImageSizePolicy || field == .externalToolSnapshot) && fast)
                 requests = [(fastVidOriginals ? "VID" : (useFast ? "IMG" : localized("media.images")), "img", settings.runtimeArguments(fast: useFast, inheritedOnly: false, avif: avif, fastVidOriginals: fastVidOriginals))]
             }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -4461,7 +4491,10 @@ private final class MediaSettingsPanel: NSObject, NSTabViewDelegate, NSSearchFie
         try validateSearchForSelfTest()
         try validateFailurePolicyForSelfTest()
         try validateToolPathsForSelfTest()
-        if !fast && !videos {
+        if !videos && !fastVidOriginals && !interfaceOnly {
+            guard popups[.imgSizeTolerance] != nil, textFields[.imgSizeToleranceBytes] != nil else {
+                throw HostError(message: "Image size policy is missing from Settings")
+            }
             var budget = MediaSettings()
             budget.values = [.imgSizeToleranceBytes: String(Int.max)]
             restore(budget)
@@ -7425,6 +7458,7 @@ enum LogTone: Equatable {
 
     static func classify(_ line: String) -> Self {
         let line = message(line)
+        if line.hasPrefix("[SETTINGS] ") { return .stage }
         if line.hasPrefix(OutputCleanupReceipt.prefix) {
             do {
                 guard let receipt = try OutputCleanupReceipt.decode(line) else { return .warning }
@@ -15081,8 +15115,8 @@ private func runSelfTest() -> Int32 {
               configuredArguments.contains("--img-allow-database=false"),
               configuredArguments.contains("--img-error-mode"), configuredArguments.contains("fail-fast"),
               !configuredArguments.contains("log-and-continue"),
-              !configuredArguments.contains("--img-allow-size-tolerance=true"),
-               !configuredArguments.contains("--img-size-tolerance-bytes"),
+              configuredArguments.contains("--img-allow-size-tolerance=true"),
+              configuredArguments.contains("--img-size-tolerance-bytes"),
               !configuredArguments.contains("--vid-codec"), configuredArguments.last == request.targetPath,
               try configured.mediaSettings.arguments(operation: .adjacent, processing: .videosOnly)
                 == ["--vid-codec", "av1", "--vid-error-mode", "fail-fast", "--vid-force-ms-ssim-long=false"],
@@ -15094,6 +15128,7 @@ private func runSelfTest() -> Int32 {
             + configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: false))
         guard effective["img.jpeg_effort"] == "9", effective["img.jxl_effort"] == "7",
               effective.sourceChain["img.jxl_effort"]?.last == "CLI", effective["img.allow_database"] == "false",
+              effective["img.allow_size_tolerance"] == "true", effective["img.size_tolerance_bytes"] == "4096",
               effective["execution.error_mode"] == "fail-fast",
               effective.sourceChain["execution.error_mode"]?.last == "CLI",
               effective["photos.native_batch_size"] == "200", effective["photos.backend"] == "native",
@@ -15121,9 +15156,9 @@ private func runSelfTest() -> Int32 {
                imageEffective["img.quality_search"] == "adaptive", imageEffective["img.jxl_effort_search"] == "full",
                imageEffective.sourceChain["img.jxl_distance"]?.last == "CLI",
                imageEffective.sourceChain["img.jxl_effort"]?.last == "CLI",
-               imageEffective.sourceChain["img.size_tolerance_bytes"]?.last != "CLI",
-               imageEffective.sourceChain["img.allow_size_tolerance"]?.last != "CLI",
-               !(try configured.mediaSettings.arguments(operation: .adjacent, processing: .imagesOnly)).contains("--img-allow-size-tolerance=true"),
+               imageEffective.sourceChain["img.size_tolerance_bytes"]?.last == "CLI",
+               imageEffective.sourceChain["img.allow_size_tolerance"]?.last == "CLI",
+               (try configured.mediaSettings.arguments(operation: .adjacent, processing: .imagesOnly)).contains("--img-allow-size-tolerance=true"),
               imageEffective.sourceChain["execution.error_mode"]?.last == "CLI",
               (try imageEffective.originDescription(key: "execution.error_mode", guiOverride: true)).contains("CLI (GUI)"),
               !configured.mediaSettings.runtimeArguments(fast: false, inheritedOnly: true).contains("--error-mode"),
@@ -15802,6 +15837,7 @@ private func runSelfTest() -> Int32 {
             guard DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences) == .warn,
                   DiagnosticLevel.saved(DiagnosticLevel.fileKey, preferences) == .debug,
                   DiagnosticLevel.warn.shows("[WARN] synthetic warning"),
+                  DiagnosticLevel.warn.shows("ERR: [SETTINGS] jxl: size tolerance off, maximum additional bytes per file=0"),
                   !DiagnosticLevel.warn.shows("ℹ️ INF synthetic info"),
                   DiagnosticLevel.info.shows("ℹ️ INF synthetic info"),
                   !DiagnosticLevel.info.shows("🐛 DBG synthetic debug"),

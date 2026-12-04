@@ -77,7 +77,7 @@ pub fn ffmpeg_timeout() -> Duration {
             crate::log_warn!(
                 crate::infra::static_logs::messages::LABEL_CONVERSION,
                 &format!(
-                    "ffmpeg timeout env {}={raw:?} invalid; using {}s",
+                    "invalid ffmpeg timeout in {}; using {}s",
                     crate::constants::ENV_MFB_FFMPEG_TIMEOUT_SECS,
                     default_secs
                 )

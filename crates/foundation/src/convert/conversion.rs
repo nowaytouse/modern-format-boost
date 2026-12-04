@@ -1227,8 +1227,7 @@ impl ConvertOptions {
         self.flags.contains(ConvertFlags::ALLOW_SIZE_TOLERANCE)
     }
 
-    /// Honours [`crate::media_conversion_gate::effective_allow_size_tolerance`]
-    /// (strict layer may veto).
+    /// Resolve the explicitly requested size-growth policy.
     #[must_use]
     pub fn effective_allow_size_tolerance(&self) -> bool {
         crate::media_conversion_gate::effective_allow_size_tolerance(self.allow_size_tolerance())
@@ -3338,7 +3337,9 @@ impl SizeToleranceCheck<'_> {
         // Primary size gate: candidate must fit within the active policy envelope.
         // Uses SizePolicy::fits() as the single acceptance truth, consistent with
         // the JXL explorer, including the configured inclusive byte allowance.
-        if self.is_guard_active() && !policy.fits(self.output_size, self.input_size) {
+        if (self.is_guard_active() || self.options.effective_allow_size_tolerance())
+            && !policy.fits(self.output_size, self.input_size)
+        {
             return Some(SizeGuardFailure::ToleranceExceeded);
         }
 
@@ -3543,7 +3544,7 @@ impl SizeToleranceCheck<'_> {
     }
 }
 
-/// Enforce a saving on the complete, metadata-finalized image before publication.
+/// Require a complete-file saving unless a pure-media growth budget was requested.
 ///
 /// # Errors
 /// Propagates size reads, cleanup, and any required passthrough copy failure.
@@ -3555,7 +3556,7 @@ pub fn check_complete_image_savings(
     format_label: &str,
 ) -> std::io::Result<Option<TaskResult>> {
     let output_size = fs::metadata(candidate)?.len();
-    if output_size < input_size {
+    if output_size < input_size || options.effective_allow_size_tolerance() {
         return Ok(None);
     }
     let check = SizeToleranceCheck {
@@ -5184,6 +5185,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_tolerance_allows_complete_growth_but_limits_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("source.jpg");
+        let candidate = tmp.path().join("candidate.jxl");
+        fs::write(&input, [0; 100]).unwrap();
+        fs::write(&candidate, [0; 200]).unwrap();
+        let options = ConvertOptions {
+            flags: ConvertFlags::ALLOW_SIZE_TOLERANCE | ConvertFlags::COMPRESS,
+            size_tolerance_bytes: 17,
+            ..Default::default()
+        };
+        assert!(
+            check_complete_image_savings(&input, &candidate, 100, &options, "JXL")
+                .unwrap()
+                .is_none()
+        );
+        let check = SizeToleranceCheck {
+            input: &input,
+            output: &candidate,
+            input_size: 100,
+            output_size: 118,
+            options: &options,
+            format_label: "JXL",
+        };
+        assert_eq!(check.evaluate(), Some(SizeGuardFailure::ToleranceExceeded));
+    }
+
+    #[test]
     fn require_output_delivery_bypasses_size_guard_skip() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e:?}"));
         let input = tmp.path().join("tiny.jpg");
@@ -5424,12 +5453,8 @@ mod tests {
             crate::constants::ENV_DISABLE_STRICT_MEDIA_CONVERSION,
             "0",
         );
-        assert_eq!(options.effective_size_tolerance_bytes(), 0);
-        assert_eq!(
-            options.effective_size_policy(),
-            crate::exploration_policy::SizePolicy::StrictlySmaller
-        );
-        assert!(!options.effective_size_policy().fits(100, 100));
+        assert_eq!(options.effective_size_tolerance_bytes(), u64::MAX);
+        assert!(options.effective_size_policy().fits(100, 100));
     }
 
     #[test]

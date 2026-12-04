@@ -32,6 +32,7 @@ private struct PreflightEntry: Decodable {
     let xmp_xml: PreflightXmpXml?
     let img_fidelity: ImgFidelityPlanEvidence?
     let source_leaf_symlink: Bool?
+    let suspected_wrapper_or_inspection_failed: Bool?
     let action: String
     let reason: String
 }
@@ -162,7 +163,7 @@ private struct PreflightSnapshot: Decodable {
             try require(false, "report shape")
             throw NSError(domain: "MFBPreflight", code: 1)
         }
-        try require((3...14).contains(schema), "unsupported preflight schema")
+        try require((3...14).contains(schema) || schema == 16, "unsupported preflight schema")
         var reportKeys = ["schema_version", "scope", "read_only", "execution_started", "plans", "workers"]
         if schema >= 6 {
             reportKeys.append("scratch_storage")
@@ -212,6 +213,10 @@ private struct PreflightSnapshot: Decodable {
                 if schema >= 11 && entry.keys.contains("source_leaf_symlink") {
                     try require(entry["source_leaf_symlink"] as? Bool == true, "invalid symbolic-link observation")
                     expected.append("source_leaf_symlink")
+                }
+                if schema >= 16 && entry.keys.contains("suspected_wrapper_or_inspection_failed") {
+                    try require(entry["suspected_wrapper_or_inspection_failed"] as? Bool == true, "invalid wrapper observation")
+                    expected.append("suspected_wrapper_or_inspection_failed")
                 }
                 if schema >= 12, entry.keys.contains("img_fidelity") {
                     guard let evidence = entry["img_fidelity"] as? [String: Any] else {
@@ -320,6 +325,12 @@ private struct PreflightSnapshot: Decodable {
                 try require(entry.source_leaf_symlink == true && entry.selected && ["image", "video"].contains(entry.route),
                     "invalid media link observation")
             }
+            if entry.suspected_wrapper_or_inspection_failed != nil {
+                try require(schema >= 16 && entry.suspected_wrapper_or_inspection_failed == true
+                    && entry.source_leaf_symlink == nil
+                    && ((entry.selected && ["image", "video"].contains(entry.route)) || entry.route == "copy_only"),
+                    "invalid wrapper observation")
+            }
             let action: String
             let reason: String
             switch entry.route {
@@ -331,7 +342,10 @@ private struct PreflightSnapshot: Decodable {
                     let addition = selectedBytes.addingReportingOverflow(entry.bytes)
                     try require(!addition.overflow, "selected byte total overflow")
                     selectedBytes = addition.partialValue
-                    if entry.source_leaf_symlink == true {
+                    if entry.suspected_wrapper_or_inspection_failed == true {
+                        action = "retain"
+                        reason = "suspected_wrapper_or_inspection_failed"
+                    } else if entry.source_leaf_symlink == true {
                         action = "retain"
                         reason = "source_leaf_symlink"
                     } else {
@@ -351,9 +365,14 @@ private struct PreflightSnapshot: Decodable {
             case "copy_only":
                 try require(!entry.selected, "other file selected as media")
                 other += 1
-                action = plan.in_place_requested ? "retain" : "copy_after_success"
-                reason = plan.in_place_requested ? "non_media_source_retained_in_place"
-                    : "non_media_copy_is_conditional_on_successful_adjacent_processing"
+                if entry.suspected_wrapper_or_inspection_failed == true {
+                    action = "retain"
+                    reason = "suspected_wrapper_or_inspection_failed"
+                } else {
+                    action = plan.in_place_requested ? "retain" : "copy_after_success"
+                    reason = plan.in_place_requested ? "non_media_source_retained_in_place"
+                        : "non_media_copy_is_conditional_on_successful_adjacent_processing"
+                }
             default:
                 try require(false, "unknown media route")
                 continue
@@ -769,6 +788,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     private func reasonText(_ value: String) -> String {
         switch value {
         case "content_routed_to_image_worker": return text("Image content identified", "内容识别为图像", "内容を画像と識別")
+        case "suspected_wrapper_or_inspection_failed": return text("Possible wrapped file or inspection failure; retained for review", "疑似包装文件或无法检查，已保留待核对", "包装ファイルの可能性または検査失敗のため確認用に保持")
         case "source_leaf_symlink": return text("Selected file is a symbolic link; its original is retained", "选中的文件是符号链接，保留原件", "選択したファイルはシンボリックリンクのため元のファイルを保持")
         case "content_routed_to_video_worker": return text("Video content identified", "内容识别为视频", "内容を動画と識別")
         case "excluded_by_selected_media_filter": return text("Outside selected media filter", "不在选定媒体范围内", "選択したメディア範囲の対象外")
@@ -1205,6 +1225,37 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         } else {
             failures.append("invalid link fixture")
         }
+        var wrapped = xmpReport(["wrapped.mov"], [], [], [])
+        wrapped["schema_version"] = 16
+        if var wrappedPlan = (wrapped["plans"] as? [[String: Any]])?.first,
+           var entry = (wrappedPlan["entries"] as? [[String: Any]])?.first {
+            entry["suspected_wrapper_or_inspection_failed"] = true
+            entry["action"] = "retain"
+            entry["reason"] = "suspected_wrapper_or_inspection_failed"
+            wrappedPlan["entries"] = [entry]
+            wrapped["plans"] = [wrappedPlan]
+            check("suspected selected media retained", wrapped, accepted: true)
+            var copyOnly = entry
+            copyOnly["relative_path"] = "wrapped-copy.mov"
+            copyOnly["route"] = "copy_only"
+            copyOnly["selected"] = false
+            wrappedPlan["entries"] = [entry, copyOnly]
+            wrappedPlan["files_discovered"] = 2
+            wrappedPlan["other_files"] = 1
+            wrapped["plans"] = [wrappedPlan]
+            check("mixed suspected media and copy-only retained", wrapped, accepted: true)
+            wrappedPlan["files_discovered"] = 1
+            wrappedPlan["other_files"] = 0
+            entry["action"] = "submit_vid"
+            wrappedPlan["entries"] = [entry]
+            wrapped["plans"] = [wrappedPlan]
+            check("suspected media cannot be submitted", wrapped)
+            entry["action"] = "retain"
+            entry["suspected_wrapper_or_inspection_failed"] = false
+            wrappedPlan["entries"] = [entry]
+            wrapped["plans"] = [wrappedPlan]
+            check("invalid wrapper observation rejected", wrapped)
+        } else { failures.append("invalid suspected wrapper fixture") }
         let caseReport = xmpReport(["clip.mp4"], ["CLIP.Mp4.XMP"], [["clip.mp4"]], ["candidate"])
         check("v9 case-insensitive full name", caseReport, accepted: true)
         do {

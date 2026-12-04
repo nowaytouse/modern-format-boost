@@ -169,13 +169,13 @@ pub(super) struct RuntimeArgs {
     /// Enable optional image-quality inference. Use =false to override a saved preference.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     quality_heuristic: Option<bool>,
-    /// Standard IMG only: enable the configured pure-media growth budget; verification is unchanged.
+    /// Enable the configured pure-media growth budget; verification is unchanged.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     allow_size_tolerance: Option<bool>,
-    /// Standard IMG only: require no pure-media growth, overriding the saved setting.
+    /// Require no pure-media growth, overriding the saved setting.
     #[arg(long, global = true)]
     no_allow_size_tolerance: bool,
-    /// Standard IMG only: maximum pure-media growth in bytes when tolerance is enabled.
+    /// Maximum pure-media growth in bytes when tolerance is enabled.
     #[arg(long, global = true)]
     size_tolerance_bytes: Option<u64>,
     /// Final AVIF encoder speed for Fast IMG AVIF, in the backend's 0..10 range.
@@ -344,13 +344,17 @@ fn apply<T: Copy>(
 }
 
 impl RuntimeArgs {
-    pub(crate) fn validate_size_tolerance_scope(&self, standard_or_config: bool) -> Result<()> {
+    pub(crate) fn validate_size_tolerance_scope(&self, command: &crate::Commands) -> Result<()> {
+        let image_mode = matches!(
+            command,
+            crate::Commands::Run { .. } | crate::Commands::Config { .. }
+        ) || matches!(command, crate::Commands::FastImg { strategy, .. } if matches!(strategy.as_str(), "jxl" | "avif"));
         anyhow::ensure!(
-            standard_or_config
+            image_mode
                 || (self.allow_size_tolerance.is_none()
                     && !self.no_allow_size_tolerance
                     && self.size_tolerance_bytes.is_none()),
-            "size tolerance flags require img run or config; Fast IMG does not use this policy"
+            "size tolerance flags require IMG, an image Fast IMG strategy, or config"
         );
         Ok(())
     }
@@ -1076,12 +1080,7 @@ mod tests {
                 "--no-config",
                 "--allow-size-tolerance",
             ])?;
-            assert_eq!(
-                cli.policy
-                    .validate_size_tolerance_scope(command != "fast-img")
-                    .is_ok(),
-                command != "fast-img"
-            );
+            cli.policy.validate_size_tolerance_scope(&cli.command)?;
         }
         assert!(
             !runtime_config::RuntimeConfig::default()
@@ -1112,10 +1111,16 @@ mod tests {
             "img",
             "fast-img",
             "/unused",
+            "--strategy",
+            "apple-vid",
             "--size-tolerance-bytes",
             "0",
         ])?;
-        assert!(fast.policy.validate_size_tolerance_scope(false).is_err());
+        assert!(
+            fast.policy
+                .validate_size_tolerance_scope(&fast.command)
+                .is_err()
+        );
         for value in ["-1", "1.5", "18446744073709551616"] {
             assert!(
                 crate::Cli::try_parse_from([

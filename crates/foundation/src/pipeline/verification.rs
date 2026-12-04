@@ -4375,6 +4375,8 @@ pub struct Gate3Checks {
 #[serde(deny_unknown_fields)]
 pub struct FastImgProcessingContract {
     pub schema: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_tolerance_bytes: Option<u64>,
     pub tool_policy: crate::runtime_config::ToolPolicy,
     pub fallback_policy: crate::runtime_config::FallbackPolicy,
     pub encoding: FastImgEncodingParameters,
@@ -6442,6 +6444,7 @@ mod working_copy_tests {
     fn processing_contract() -> super::FastImgProcessingContract {
         super::FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,
             fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
             encoding: super::FastImgEncodingParameters::Jxl {

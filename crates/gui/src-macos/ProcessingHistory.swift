@@ -8385,6 +8385,10 @@ func runProcessingHistorySelfTests() throws {
     let secondLaunch = try payload("MFB_HISTORY_INVOCATION", secondLaunchValue)
     var boundImageValue = imgConfigValue
     boundImageValue["invocation_id"] = "synthetic-call-1"
+    boundImageValue["environment"] = [
+        "cjxl_timeout_seconds": ["value": 300, "source": "default"],
+        "low_memory_requested": ["value": false, "source": "default"]
+    ]
     var boundVideoValue = vidConfigValue
     boundVideoValue["invocation_id"] = "synthetic-call-2"
     let boundImage = try payload("MFB_HISTORY_CONFIG", boundImageValue)

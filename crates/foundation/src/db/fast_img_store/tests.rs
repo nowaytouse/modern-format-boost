@@ -152,6 +152,7 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
     });
     marker.processing_contract = Some(FastImgProcessingContract {
         schema: 1,
+        size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Jxl {
@@ -621,6 +622,7 @@ fn avif_execution_receipt_is_atomic_historical_and_rejects_corruption() -> Resul
     marker.stage = FastImgStageName::OutputPrepared;
     marker.processing_contract = Some(FastImgProcessingContract {
         schema: 1,
+        size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Avif {

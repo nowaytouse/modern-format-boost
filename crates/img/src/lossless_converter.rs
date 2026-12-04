@@ -34,7 +34,7 @@ use foundation::image_analyzer::{ConversionColorContext, ConversionColorRole};
 use foundation::image_jpeg_analysis::is_jpeg_complete;
 use foundation::infra::runtime_config::{self, FallbackPolicy, ToolPolicy};
 use foundation::jxl_effort_policy::JxlEffortPlan;
-use foundation::process_runner::ProcessOutput;
+use foundation::process_runner::{ProcessOutput, cjxl_timeout};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -218,6 +218,20 @@ fn commit_with_size_check(
                     ));
                 }
             }
+            let complete_output_size = fs::metadata(candidate)?.len();
+            if options.require_output_delivery()
+                && options.effective_allow_size_tolerance()
+                && !options
+                    .effective_size_policy()
+                    .fits(complete_output_size, input_size)
+            {
+                rejected = Some(TaskResult::skipped_size_increase(
+                    input,
+                    input_size,
+                    complete_output_size,
+                ));
+                return Ok(false);
+            }
             if let Some(skipped) = foundation::conversion::check_complete_image_savings(
                 input,
                 candidate,
@@ -228,7 +242,10 @@ fn commit_with_size_check(
                 rejected = Some(skipped);
                 return Ok(false);
             }
-            if !options.compress() && !options.require_output_delivery() {
+            if !options.compress()
+                && !options.require_output_delivery()
+                && !options.effective_allow_size_tolerance()
+            {
                 return Ok(true);
             }
             let (input_payload, output_payload) =
@@ -245,7 +262,6 @@ fn commit_with_size_check(
                 output_payload,
                 format_output_size_ratio_pct(input_payload, output_payload),
             ));
-            let complete_output_size = fs::metadata(candidate)?.len();
             if let Some(mut skipped) = check_size_tolerance(
                 input,
                 candidate,
@@ -991,7 +1007,7 @@ fn validate_jxl_distance_for_source(distance: f32, source: JxlSourceSemantics) -
 
 /// Returns true when JXL d=0 output does NOT satisfy the active size policy.
 /// Callers must use `ConvertOptions::effective_size_policy()` to retain the configured
-/// budget and strict-layer veto; never hardcode `StrictlySmaller` here.
+/// budget; never hardcode `StrictlySmaller` here.
 const fn jxl_d0_misses_active_size_policy(
     input_size: u64,
     output_size: u64,
@@ -1276,8 +1292,6 @@ pub fn convert_to_jxl(
                             "Cannot explore JXL without a pure candidate payload measurement: {error}"
                         ))
                     })?;
-                // Resolve active policy: respect effective_allow_size_tolerance which
-                // may veto tolerance even when the caller requested it.
                 let active_policy = options.effective_size_policy();
                 d0_missed_active_size_policy = jxl_d0_misses_active_size_policy(
                     input_payload_size,
@@ -1660,29 +1674,6 @@ impl JpegJbrdLadderDiagnostics {
     }
 }
 
-const CJXL_TIMEOUT_SECS_ENV: &str = "MFB_CJXL_TIMEOUT_SECS";
-
-fn cjxl_timeout() -> anyhow::Result<Duration> {
-    let raw = match std::env::var(CJXL_TIMEOUT_SECS_ENV) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Ok(Duration::from_mins(5)),
-        Err(err) => {
-            anyhow::bail!("Failed to read {CJXL_TIMEOUT_SECS_ENV} for cjxl timeout: {err}");
-        }
-    };
-    let value = raw.trim();
-    if value.is_empty() {
-        anyhow::bail!("{CJXL_TIMEOUT_SECS_ENV} must not be empty");
-    }
-    let seconds = value.parse::<u64>().map_err(|err| {
-        anyhow::anyhow!("Failed to parse {CJXL_TIMEOUT_SECS_ENV}={value:?}: {err}")
-    })?;
-    if seconds == 0 {
-        anyhow::bail!("{CJXL_TIMEOUT_SECS_ENV} must be greater than zero");
-    }
-    Ok(Duration::from_secs(seconds))
-}
-
 fn same_semantics_retry_allowed() -> bool {
     fallback_allows_same_semantics(
         runtime_config::active().map(|config| config.img.fallback_policy),
@@ -1694,15 +1685,15 @@ fn jpeg_repair_allowed() -> bool {
 }
 
 fn fallback_allows_same_semantics(policy: Option<FallbackPolicy>) -> bool {
-    policy != Some(FallbackPolicy::Strict)
+    policy.unwrap_or_default() != FallbackPolicy::Strict
 }
 
 fn fallback_allows_repair(policy: Option<FallbackPolicy>) -> bool {
-    policy.is_none_or(|policy| policy == FallbackPolicy::Repair)
+    policy == Some(FallbackPolicy::Repair)
 }
 
 fn alternate_tools_allowed() -> bool {
-    runtime_config::active().is_none_or(|config| config.tools.policy == ToolPolicy::Fallback)
+    runtime_config::active().is_some_and(|config| config.tools.policy == ToolPolicy::Fallback)
 }
 
 fn jpeg_full_effort_search_enabled() -> bool {
@@ -4738,6 +4729,18 @@ pub fn finalize_meme_avif_probe_at(
             {
                 return Ok(true);
             }
+            let candidate_size = fs::metadata(candidate)?.len();
+            if !options
+                .effective_size_policy()
+                .fits(candidate_size, input_size)
+            {
+                rejected = Some(TaskResult::skipped_size_increase(
+                    source,
+                    input_size,
+                    candidate_size,
+                ));
+                return Ok(false);
+            }
             rejected = foundation::conversion::check_complete_image_savings(
                 source, candidate, input_size, options, LABEL_AVIF,
             )?;
@@ -7495,6 +7498,49 @@ mod tests {
     }
 
     #[test]
+    fn required_delivery_with_tolerance_rejects_oversize_before_publication() -> anyhow::Result<()>
+    {
+        use image::ImageEncoder;
+        let dir = tempdir()?;
+        let input = dir.path().join("source.png");
+        let candidate = dir.path().join("candidate.png");
+        let output = dir.path().join("output.png");
+        let pixels = image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+        pixels.save(&input)?;
+        image::codecs::png::PngEncoder::new_with_quality(
+            fs::File::create(&candidate)?,
+            image::codecs::png::CompressionType::Uncompressed,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(&pixels, 16, 16, image::ExtendedColorType::Rgb8)?;
+        let size = fs::metadata(&input)?.len();
+        let candidate_size = fs::metadata(&candidate)?.len();
+        assert!(candidate_size > size);
+        let options = ConvertOptions {
+            flags: ConvertFlags::FORCE
+                | ConvertFlags::REQUIRE_OUTPUT_DELIVERY
+                | ConvertFlags::ALLOW_SIZE_TOLERANCE,
+            size_tolerance_bytes: 0,
+            ..Default::default()
+        };
+        let result = commit_with_size_check(
+            CommitSource::new(&input, size),
+            &candidate,
+            &output,
+            candidate_size,
+            &options,
+            "PNG",
+            None,
+            PixelAudit::VerifiedByCaller,
+            false,
+        )?;
+        assert!(matches!(result, CommitOutcome::Skipped(_)));
+        assert!(input.exists());
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
     fn pixel_audit_only_skips_delivery_audit_after_explicit_proof() {
         assert!(!PixelAudit::RequiredAtCommit.already_verified());
         assert!(PixelAudit::VerifiedByCaller.already_verified());
@@ -7830,6 +7876,31 @@ exit 1
         )?;
         assert!(oversized.skipped && oversized.output_path.is_none());
         assert!(source.is_file());
+        let growth = u64::try_from(saved_candidate.len())? - fs::metadata(&source)?.len();
+        assert!(growth > 0);
+        let mut tolerant = options.clone();
+        tolerant.flags.insert(ConvertFlags::ALLOW_SIZE_TOLERANCE);
+        tolerant.size_tolerance_bytes = growth - 1;
+        fs::write(&candidate, &saved_candidate)?;
+        let too_large = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &content_blake3,
+            &tolerant,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )?;
+        assert!(too_large.skipped && too_large.output_path.is_none());
+        assert!(source.is_file());
+        tolerant.size_tolerance_bytes = growth;
+        fs::write(&candidate, &saved_candidate)?;
+        let at_limit = finalize_meme_avif_probe(
+            &source,
+            &candidate,
+            &content_blake3,
+            &tolerant,
+            runtime_config::AvifMetadataPolicy::Clear,
+        )?;
+        assert!(at_limit.success && at_limit.output_path.is_some());
         // Exercise the successful transaction and subsequent rejected overwrite as well.
         image::RgbImage::from_fn(256, 128, |x, y| {
             image::Rgb([
@@ -9027,8 +9098,8 @@ exit 1
 
     #[test]
     fn fallback_policy_bounds_jpeg_retries() {
-        assert!(fallback_allows_same_semantics(None));
-        assert!(fallback_allows_repair(None));
+        assert!(!fallback_allows_same_semantics(None));
+        assert!(!fallback_allows_repair(None));
         assert!(!fallback_allows_same_semantics(Some(
             FallbackPolicy::Strict
         )));
@@ -9814,6 +9885,9 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
             return Ok(());
         }
         foundation::logging::init("img", &foundation::logging::LogConfig::default())?;
+        let mut config = runtime_config::RuntimeConfig::default();
+        config.tools.policy = ToolPolicy::Fallback;
+        runtime_config::install(config)?;
         let root = tempdir()?;
         let input = root.path().join("source.png");
         image::RgbImage::from_fn(32, 32, |x, y| {
@@ -10142,6 +10216,7 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
 
     #[test]
     fn cjxl_timeout_malformed_env_returns_error_not_default() {
+        use foundation::constants::ENV_MFB_CJXL_TIMEOUT_SECS as CJXL_TIMEOUT_SECS_ENV;
         let previous = match std::env::var(CJXL_TIMEOUT_SECS_ENV) {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotPresent) => None,

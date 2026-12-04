@@ -159,6 +159,8 @@ pub struct PlannedEntry {
     pub img_fidelity: Option<ImgFidelityPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_leaf_symlink: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspected_wrapper_or_inspection_failed: Option<bool>,
     pub action: &'static str,
     pub reason: &'static str,
 }
@@ -429,7 +431,20 @@ impl RoutingPlan {
             let leaf_link = entry.selected
                 && matches!(entry.route, ScanRoute::Image | ScanRoute::Video)
                 && foundation::conversion::input_file_is_symlink(entry.source.path())?;
+            let suspect_or_unreadable = !leaf_link
+                && (entry.selected && matches!(entry.route, ScanRoute::Image | ScanRoute::Video)
+                    || entry.route == ScanRoute::CopyOnly)
+                && !foundation::conversion::input_file_is_symlink(entry.source.path())?
+                && foundation::media_conversion_gate::reject_suspected_apate_wrapper(
+                    entry.source.path(),
+                )
+                .is_err();
             let (action, reason) = match (entry.route, entry.selected) {
+                (ScanRoute::Image | ScanRoute::Video, true) | (ScanRoute::CopyOnly, _)
+                    if suspect_or_unreadable =>
+                {
+                    ("retain", "suspected_wrapper_or_inspection_failed")
+                }
                 (ScanRoute::Image | ScanRoute::Video, true) if leaf_link => {
                     ("retain", "source_leaf_symlink")
                 }
@@ -484,6 +499,7 @@ impl RoutingPlan {
                     None
                 },
                 source_leaf_symlink: leaf_link.then_some(true),
+                suspected_wrapper_or_inspection_failed: suspect_or_unreadable.then_some(true),
                 action,
                 reason,
             });
@@ -743,7 +759,13 @@ impl PreflightReport {
                 .any(|entry| entry.source_leaf_symlink == Some(true))
         });
         Ok(Self {
-            schema_version: if plans.iter().any(|plan| plan.excluded_non_regular_count > 0) {
+            schema_version: if plans.iter().any(|plan| {
+                plan.entries
+                    .iter()
+                    .any(|entry| entry.suspected_wrapper_or_inspection_failed == Some(true))
+            }) {
+                16
+            } else if plans.iter().any(|plan| plan.excluded_non_regular_count > 0) {
                 14
             } else if has_xmp_document_id {
                 13
@@ -919,6 +941,7 @@ mod tests {
             img_fidelity: None,
             xmp_xml: None,
             source_leaf_symlink: None,
+            suspected_wrapper_or_inspection_failed: None,
             action: "retain",
             reason: "synthetic_inventory",
         }
@@ -1313,6 +1336,44 @@ mod tests {
         assert!(observations[0].candidate_relative_paths.is_empty());
         assert_eq!(observations[0].source_relative_path, sidecar);
         assert!(serde_json::to_value(&observations).is_err());
+    }
+
+    #[test]
+    fn routing_plan_retains_suspected_media_and_copy_only_in_mixed_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        fs::create_dir(&input)?;
+        fs::write(input.join("suspect.mov"), b"moov....GNP\x89\x04\0\0\0")?;
+        fs::write(
+            input.join("suspect.jpg"),
+            b"\xff\xd8\xff\xe1....GNP\x89\x04\0\0\0",
+        )?;
+        fs::write(input.join("normal.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(input.join("notes.txt"), b"ordinary notes")?;
+        let plan = RoutingPlan::inspect(
+            &input,
+            Some(&temp.path().join("output")),
+            ProcessingFilter::Both,
+            false,
+        )?;
+        for entry in &plan.entries {
+            let name = entry.relative_path.to_str().unwrap();
+            if name.starts_with("suspect.") {
+                assert_eq!(
+                    (entry.action, entry.reason),
+                    ("retain", "suspected_wrapper_or_inspection_failed")
+                );
+                assert_eq!(entry.suspected_wrapper_or_inspection_failed, Some(true));
+            } else if name == "normal.jpg" {
+                assert_eq!(entry.action, "submit_img");
+            } else {
+                assert_eq!(entry.action, "copy_after_success");
+            }
+        }
+        let report =
+            PreflightReport::new(vec![plan], Vec::new(), || Ok(temp.path().join("scratch")))?;
+        assert_eq!(report.schema_version, 16);
+        Ok(())
     }
 
     #[test]

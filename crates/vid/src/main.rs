@@ -545,6 +545,29 @@ fn main() -> anyhow::Result<()> {
                 );
                 std::process::exit(foundation::constants::EXIT_CODE_ERROR);
             }
+            if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty()) {
+                if let Some(config) = foundation::runtime_config::active() {
+                    config.log_effective_settings();
+                }
+                foundation::log_eprintln!(
+                    "VID run: codec={}, recursive={}, force={}, delete_original={}, in_place={}, explore={}, match_quality={}, compress={}, apple_compat={}, ultimate={}, archive={}, size_tolerance={}, hdr10plus_static_fallback={}, force_ms_ssim_long={}, resume={}",
+                    configured_codec.as_str(),
+                    recursive,
+                    force,
+                    delete_original,
+                    in_place,
+                    explore,
+                    match_quality,
+                    compress,
+                    apple_compat,
+                    ultimate,
+                    archive,
+                    allow_size_tolerance,
+                    allow_hdr10plus_static_fallback,
+                    force_ms_ssim_long,
+                    resume
+                );
+            }
             let strategy_msg = if explore && match_quality {
                 &foundation::infra::static_logs::messages::MSG_MAIN_VID_MAPPING_LOSSY_MATCH
             } else if explore {

@@ -412,6 +412,121 @@ pub fn output_stem_for_delivery(input: &Path) -> String {
     String::from("output")
 }
 
+/// Refuse a media input with evidence of an Apate-style wrapper.
+/// This is a suspicion, not proof; the original is retained for manual review.
+///
+/// # Errors
+/// Returns an error for a suspicious wrapper or if the input cannot be inspected.
+pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = crate::io_utils::open_regular_nofollow(input)?;
+    let len = file.metadata()?.len();
+    if len < 8 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-4))?;
+    let mut footer = [0; 4];
+    file.read_exact(&mut footer)?;
+    let mask = u64::from(u32::from_le_bytes(footer));
+    // Apate's mask is bounded by its signed integer limit divided by seven.
+    if mask == 0 || mask > (i32::MAX as u64 / 7) || mask > len - 4 {
+        return Ok(());
+    }
+    let saved = mask.min(len - 4 - mask).min(16) as usize;
+    if saved < 3 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-4 - saved as i64))?;
+    let mut head = [0; 16];
+    file.read_exact(&mut head[..saved])?;
+    head[..saved].reverse();
+    let h = &head[..saved];
+    file.seek(SeekFrom::Start(0))?;
+    let mut prefix = [0; 4];
+    file.read_exact(&mut prefix)?;
+    let simple_mov_template = mask == 4 && &prefix == b"moov";
+    let simple_jpeg_template = mask == 4 && prefix == [0xff, 0xd8, 0xff, 0xe1];
+    let recognized = h.starts_with(b"\x89PNG\r\n\x1a\n")
+        || ((simple_mov_template || simple_jpeg_template) && h.starts_with(b"\x89PNG"))
+        || h.starts_with(b"\xff\xd8\xff")
+        || h.starts_with(b"GIF87a")
+        || h.starts_with(b"GIF89a")
+        || h.starts_with(b"\x1a\x45\xdf\xa3")
+        || h.starts_with(b"PK\x03\x04")
+        || h.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || h.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
+        || (h.len() >= 12
+            && &h[4..8] == b"ftyp"
+            && u32::from_be_bytes(h[..4].try_into().unwrap()) >= 16)
+        || (h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WEBP");
+    if recognized {
+        file.seek(SeekFrom::Start(0))?;
+        let outer = crate::image::format_detect::detect_open_format(input, &mut file)
+            .map_err(std::io::Error::other)?;
+        if !simple_mov_template && outer == crate::image::format_detect::FormatKind::Unknown {
+            return Ok(());
+        }
+        return Err(std::io::Error::other(
+            "suspected Apate-style wrapped media; source retained for manual review",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod suspected_apate_tests {
+    #[test]
+    fn recognizes_builtin_templates_with_independent_tail_evidence() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.bin");
+        let jpg = b"\xff\xd8\xff\xe1....GNP\x89\x04\0\0\0";
+        let mov = b"moov....GNP\x89\x04\0\0\0";
+        let mp4 =
+            b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41........\n\x1a\n\rGNP\x89\x20\0\0\0";
+        for sample in [&jpg[..], &mov[..], &mp4[..]] {
+            std::fs::write(&path, sample).unwrap();
+            assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        }
+        let mut one_click = std::fs::File::create(&path).unwrap();
+        one_click
+            .write_all(b"\0\0\0\x18ftypmp42\0\0\0\0mp42mp41\0\0\x27\xffmoov")
+            .unwrap();
+        one_click.set_len(1_175_741 + 8 + 4).unwrap();
+        one_click.seek(SeekFrom::End(-12)).unwrap();
+        one_click.write_all(b"\n\x1a\n\rGNP\x89").unwrap();
+        one_click.write_all(&1_175_741u32.to_le_bytes()).unwrap();
+        drop(one_click);
+        assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        std::fs::write(&path, b"moov....ordinary trailing data").unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        std::fs::write(&path, b"moov....GNP\x89\x05\0\0\0").unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+    }
+
+    #[test]
+    fn requires_outer_format_length_and_recognizable_inner_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.png");
+        let sample: &[u8] = b"\x89PNG\r\n\x1a\nabcdefgh\n\x1a\n\rGNP\x89\x08\0\0\0";
+        std::fs::write(&path, sample).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        let mut invalid_length = sample.to_vec();
+        *invalid_length.last_mut().unwrap() = 0xff;
+        std::fs::write(&path, &invalid_length).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        let mut unknown_outer = sample.to_vec();
+        unknown_outer[0] = 0;
+        std::fs::write(&path, &unknown_outer).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        let mut unknown_inner = sample.to_vec();
+        unknown_inner[16] = 0;
+        std::fs::write(&path, &unknown_inner).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+    }
+}
+
 /// Before adjacent writes or source cleanup, ensure directory aliases stay in the selected source tree.
 ///
 /// # Errors
@@ -7751,15 +7866,10 @@ impl StaticConversionVerdict {
     }
 }
 
-/// When strict media conversion is on, CLI/API size-growth allowance is
-/// suppressed.
+/// An explicit size-growth allowance changes only the size policy.
 #[must_use]
-pub fn effective_allow_size_tolerance(requested: bool) -> bool {
-    if crate::algorithm_runtime::strict_media_conversion_delivery_enabled() {
-        false
-    } else {
-        requested
-    }
+pub const fn effective_allow_size_tolerance(requested: bool) -> bool {
+    requested
 }
 
 #[must_use]
@@ -8453,12 +8563,12 @@ mod tests {
 
     #[test]
     #[serial]
-    fn strict_mode_suppresses_size_tolerance_even_when_requested() {
+    fn explicit_size_tolerance_applies_in_both_strict_modes() {
         let _strict = crate::common_utils::EnvGuard::set(
             crate::constants::ENV_DISABLE_STRICT_MEDIA_CONVERSION,
             "0",
         );
-        assert!(!effective_allow_size_tolerance(true));
+        assert!(effective_allow_size_tolerance(true));
         assert!(!effective_allow_size_tolerance(false));
 
         let _relax = crate::common_utils::EnvGuard::set(

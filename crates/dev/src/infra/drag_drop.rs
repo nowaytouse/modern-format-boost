@@ -1100,6 +1100,41 @@ pub fn sync_non_media_files(
             excludes.push(format!("--exclude=/{}", Path::new(rel).display()));
         }
     }
+    for entry in scan
+        .entries
+        .iter()
+        .filter(|entry| entry.route == ScanRoute::CopyOnly)
+    {
+        if !foundation::conversion::input_file_is_symlink(entry.source.path())?
+            && foundation::media_conversion_gate::reject_suspected_apate_wrapper(
+                entry.source.path(),
+            )
+            .is_err()
+        {
+            entry.source.verify_unchanged()?;
+            let escaped = entry
+                .relative_path
+                .to_str()
+                .context("cannot exactly exclude a non-UTF-8 retained path from rsync")?
+                .chars()
+                .fold(String::new(), |mut value, ch| {
+                    if ch == '\\' {
+                        value.push_str(r"[\\]");
+                    } else {
+                        if matches!(ch, '*' | '?' | '[') {
+                            value.push('\\');
+                        }
+                        value.push(ch);
+                    }
+                    value
+                });
+            excludes.push(format!("--exclude=/{escaped}"));
+            eprintln!(
+                "   [RETAIN] {}: possible wrapped file or inspection failure",
+                entry.relative_path.display()
+            );
+        }
+    }
     let _ = audit_line(
         session_audit,
         &format!("RSYNC_START excludes={}", excludes.len()),
@@ -3567,6 +3602,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         marker.stage = FastImgStageName::Gate1Passed;
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -4298,6 +4334,39 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert_eq!(
             error.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_media_sync_retains_suspected_wrapper_and_copies_other_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::create_dir_all(input.join("nested")).unwrap();
+        fs::create_dir(&output).unwrap();
+        let suspect = input.join("nested/wrapped[1].mov");
+        let bytes = b"moov....GNP\x89\x04\0\0\0";
+        fs::write(&suspect, bytes).unwrap();
+        fs::write(input.join("nested/wrapped\\\\name.mov"), bytes).unwrap();
+        fs::write(
+            input.join("nested/wrappedname.mov"),
+            b"ordinary backslash control",
+        )
+        .unwrap();
+        fs::write(input.join("nested/wrapped1.mov"), b"ordinary file").unwrap();
+        let scan = inspect_content(&input, ProcessingFilter::Both).unwrap();
+        sync_non_media_files(&input, &output, &scan, Path::new("/usr/bin/true"), None).unwrap();
+        assert_eq!(fs::read(&suspect).unwrap(), bytes);
+        assert!(!output.join("nested/wrapped[1].mov").exists());
+        assert!(!output.join("nested/wrapped\\\\name.mov").exists());
+        assert_eq!(
+            fs::read(output.join("nested/wrappedname.mov")).unwrap(),
+            b"ordinary backslash control"
+        );
+        assert_eq!(
+            fs::read(output.join("nested/wrapped1.mov")).unwrap(),
+            b"ordinary file"
         );
     }
 

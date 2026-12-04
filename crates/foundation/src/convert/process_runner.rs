@@ -103,6 +103,32 @@ fn capture_text_stream_bounded<R: Read>(
     Ok(output)
 }
 
+/// Idle timeout for reversible JPEG encoding and its structural recovery steps.
+///
+/// # Errors
+/// Rejects an explicitly invalid timeout so the run cannot silently use a different budget.
+pub fn cjxl_timeout() -> anyhow::Result<Duration> {
+    use crate::constants::ENV_MFB_CJXL_TIMEOUT_SECS as CJXL_TIMEOUT_SECS_ENV;
+    let raw = match std::env::var(CJXL_TIMEOUT_SECS_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(Duration::from_mins(5)),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{CJXL_TIMEOUT_SECS_ENV} must contain a number of seconds");
+        }
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        anyhow::bail!("{CJXL_TIMEOUT_SECS_ENV} must not be empty");
+    }
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|err| anyhow::anyhow!("Failed to parse {CJXL_TIMEOUT_SECS_ENV}: {err}"))?;
+    if seconds == 0 {
+        anyhow::bail!("{CJXL_TIMEOUT_SECS_ENV} must be greater than zero");
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 #[must_use]
 pub const fn image_process_hard_timeout() -> Duration {
     Duration::from_secs(crate::constants::IMAGE_PROCESS_HARD_TIMEOUT_SECS)

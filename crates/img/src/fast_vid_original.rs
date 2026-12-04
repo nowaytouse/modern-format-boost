@@ -115,6 +115,7 @@ pub(super) fn local_delivery(options: FastImgRunOptions<'_>) -> Result<()> {
         let path = source.path();
         let result = (|| -> Result<Option<bool>> {
             source.verify_regular_file_unchanged()?;
+            foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)?;
             if !distribution
                 && matches!(
                     probe_original(FastVidOriginal::AppleVid, path)?,
@@ -280,7 +281,10 @@ pub(super) fn verify_local(
         let path = source.path();
         let rel =
             fast_img_relative_key(path, &root, "Fast VID original").map_err(anyhow::Error::msg)?;
-        match probe_original(original, path) {
+        match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| probe_original(original, path))
+        {
             Ok(OriginalProbe::Eligible(_)) => {
                 skipped += 1;
                 println!(
@@ -384,7 +388,10 @@ pub(super) fn scan_originals(
                 return Ok(());
             }
         }
-        match probe_original(original, path) {
+        match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| probe_original(original, path))
+        {
             Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
             Ok(OriginalProbe::Eligible(_)) if live_photos.is_live(path)? => {
                 ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));

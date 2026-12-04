@@ -1379,6 +1379,7 @@ mod tests {
         let marker = WorkingCopyMarker::new(ctx.src_dir.clone(), ctx.working_copy.clone(), 1);
         let mut contract = FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,
             fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {

@@ -236,10 +236,10 @@ struct Args {
     /// Permit or deny optional image database access, not database credentials.
     #[arg(long, num_args = 1, require_equals = true)]
     img_allow_database: Option<bool>,
-    /// Standard IMG only: enable the configured pure-media growth budget.
+    /// Enable the configured image growth budget.
     #[arg(long, num_args = 1, require_equals = true)]
     img_allow_size_tolerance: Option<bool>,
-    /// Standard IMG only: pure-media growth budget in bytes; does not enable tolerance.
+    /// Image growth budget in bytes. Setting a budget alone keeps growth disabled.
     #[arg(long)]
     img_size_tolerance_bytes: Option<u64>,
 
@@ -829,11 +829,6 @@ fn validate_media_options(args: &Args) -> Result<()> {
     }
     .cli_arguments()?;
     anyhow::ensure!(
-        (args.img_allow_size_tolerance.is_none() && args.img_size_tolerance_bytes.is_none())
-            || matches!(args.mode, LaunchMode::Auto | LaunchMode::Images),
-        "image size tolerance requires --mode auto or images; Fast IMG is unchanged"
-    );
-    anyhow::ensure!(
         args.cache.is_empty()
             || matches!(
                 args.mode,
@@ -865,6 +860,8 @@ fn validate_media_options(args: &Args) -> Result<()> {
         || args.img_avif_speed.is_some()
         || args.img_quality_heuristic.is_some()
         || args.img_allow_database.is_some()
+        || args.img_allow_size_tolerance.is_some()
+        || args.img_size_tolerance_bytes.is_some()
         || args.img_error_mode.is_some();
     anyhow::ensure!(
         !image_options
@@ -5474,6 +5471,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -5768,6 +5766,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -5982,6 +5981,7 @@ mod tests {
             marker.stage = FastImgStageName::CleanupComplete;
             marker.processing_contract = Some(FastImgProcessingContract {
                 schema: 1,
+                size_tolerance_bytes: None,
                 tool_policy: ToolPolicy::Single,
                 fallback_policy: FallbackPolicy::Strict,
                 encoding: FastImgEncodingParameters::Jxl {
@@ -8622,15 +8622,9 @@ mod tests {
             vec![
                 "mfb",
                 "--mode",
-                "fast-img",
+                "restore-jpeg",
                 "--img-size-tolerance-bytes",
                 "1",
-            ],
-            vec![
-                "mfb",
-                "--mode",
-                "fast-img",
-                "--img-allow-size-tolerance=false",
             ],
             vec!["mfb", "--videos-only", "--img-jpeg-effort", "10"],
             vec!["mfb", "--images-only", "--vid-codec", "av1"],
@@ -8730,6 +8724,40 @@ mod tests {
                 rust_run_command(Path::new("/tmp"), bin, &default, Path::new("input")).unwrap();
             assert!(!command.args.iter().any(|arg| arg.starts_with("--cache-")));
         }
+    }
+
+    #[test]
+    fn fast_image_size_policy_forwards_explicit_overrides() -> Result<()> {
+        let input = tempfile::tempdir()?;
+        for strategy in ["jxl", "avif"] {
+            let args = Args::try_parse_from([
+                "mfb",
+                "--mode",
+                "fast-img",
+                "--strategy",
+                strategy,
+                "--img-allow-size-tolerance=true",
+                "--img-size-tolerance-bytes",
+                "1048576",
+                input.path().to_str().unwrap(),
+            ])?;
+            validate_media_options(&args)?;
+            let commands = plan_cli_invocations(&args, Path::new("/tmp"), None)?;
+            assert_eq!(commands.len(), 1);
+            assert!(
+                commands[0]
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--allow-size-tolerance=true")
+            );
+            assert!(
+                commands[0]
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--size-tolerance-bytes", "1048576"])
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -9447,6 +9475,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -9505,6 +9534,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {

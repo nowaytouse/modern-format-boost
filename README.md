@@ -18,7 +18,7 @@ A successful conversion must meet its verification and size requirements. An ori
 
 ## Logs and settings
 
-GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Performance settings also expose low-memory mode and optional time limits for FFmpeg and FFprobe. New installations keep runtime data in `~/.pemia`. An existing installation can continue using its original state root so its saved jobs can resume.
+GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Performance settings also expose low-memory mode and time limits for FFmpeg and FFprobe, and an idle timeout for reversible JPEG transcoding. New installations keep runtime data in `~/.pemia`. An existing installation can continue using its original state root so its saved jobs can resume.
 
 ## Building on macOS
 

@@ -43,6 +43,7 @@ pub trait WorkerSession {
 #[derive(Default)]
 pub struct ToolSnapshotBindings {
     pipelines: std::sync::Mutex<BTreeMap<String, PipelineToolSnapshot>>,
+    settings_receipts: std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
 }
 
 #[derive(Default)]
@@ -53,6 +54,23 @@ struct PipelineToolSnapshot {
 }
 
 impl ToolSnapshotBindings {
+    fn report_settings(
+        &self,
+        pipeline: &str,
+        receipt: serde_json::Value,
+        emit: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut previous = self
+            .settings_receipts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("settings receipt lock poisoned"))?;
+        if previous.get(pipeline) != Some(&receipt) {
+            emit(&format!("Effective {pipeline} runtime settings: {receipt}"))?;
+            previous.insert(pipeline.to_owned(), receipt);
+        }
+        Ok(())
+    }
+
     fn manifest(&self, pipeline: &str) -> Result<Option<String>> {
         let pipelines = self
             .pipelines
@@ -568,6 +586,8 @@ pub struct ChildConfigMarker {
     pub package_version: String,
     pub config: RuntimeConfig,
     pub sources: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<serde_json::Value>,
 }
 
 impl ChildConfigMarker {
@@ -593,6 +613,56 @@ impl ChildConfigMarker {
             "child config marker package_version is empty"
         );
         marker.config.validate()?;
+        if let Some(environment) = &marker.environment {
+            let fields = environment
+                .as_object()
+                .context("invalid environment receipt")?;
+            let names = [
+                "ffmpeg_timeout_seconds",
+                "ffprobe_timeout_seconds",
+                "cjxl_timeout_seconds",
+                "low_memory_requested",
+                "gui_log_level",
+                "file_log_level",
+            ];
+            anyhow::ensure!(
+                fields.len() == names.len(),
+                "invalid environment receipt fields"
+            );
+            for name in names {
+                let item = fields
+                    .get(name)
+                    .and_then(serde_json::Value::as_object)
+                    .context("invalid environment receipt setting")?;
+                let source = item.get("source").and_then(serde_json::Value::as_str);
+                let value = item
+                    .get("value")
+                    .context("missing environment receipt value")?;
+                let valid = match name {
+                    "low_memory_requested" => value.is_boolean(),
+                    "gui_log_level" | "file_log_level" => value.as_str().is_some_and(|level| {
+                        matches!(
+                            level,
+                            "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "invalid"
+                        )
+                    }),
+                    "cjxl_timeout_seconds" => value.is_null() || value.as_u64().is_some(),
+                    _ => value.as_u64().is_some(),
+                };
+                anyhow::ensure!(
+                    item.len() == 2
+                        && valid
+                        && source.is_some_and(|source| matches!(
+                            source,
+                            "environment"
+                                | "default"
+                                | "default_invalid_environment"
+                                | "invalid_environment"
+                        )),
+                    "invalid environment receipt value"
+                );
+            }
+        }
         anyhow::ensure!(
             raw.get("config") == Some(&serde_json::to_value(&marker.config)?),
             "child config marker omits or changes resolved configuration fields"
@@ -1136,11 +1206,26 @@ impl LaunchCommand {
                                                 &marker.config.tools.paths,
                                             )?;
                                         }
+                                        let receipt = serde_json::json!({
+                                            "config": marker.config.log_receipt(),
+                                            "environment": marker.environment,
+                                        });
                                         let mut marker = serde_json::to_value(marker)?;
                                         marker["invocation_id"] =
                                             serde_json::to_value(invocation_id)?;
                                         marker["run_id"] = serde_json::to_value(session.run_id())?;
-                                        session.append_history_event("MFB_HISTORY_CONFIG", marker)
+                                        session
+                                            .append_history_event("MFB_HISTORY_CONFIG", marker)?;
+                                        session.tool_snapshots().report_settings(
+                                            expected_config_pipeline,
+                                            receipt,
+                                            |line| {
+                                                session.append_session_line(line)?;
+                                                println!("{line}");
+                                                io::stdout().flush()?;
+                                                Ok(())
+                                            },
+                                        )
                                     })
                             {
                                 config_marker_error = Some(error);
@@ -1442,6 +1527,23 @@ impl LaunchCommand {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_receipts_report_first_and_changed_values_per_pipeline() -> anyhow::Result<()> {
+        let bindings = super::ToolSnapshotBindings::default();
+        let mut lines = Vec::new();
+        for (pipeline, value) in [("img", 1), ("img", 1), ("vid", 1), ("img", 2)] {
+            bindings.report_settings(pipeline, serde_json::json!({"mode": value}), |line| {
+                lines.push(line.to_owned());
+                Ok(())
+            })?;
+        }
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("img"));
+        assert!(lines[1].contains("vid"));
+        assert!(lines[2].contains("\"mode\":2"));
+        Ok(())
+    }
+
     #[test]
     fn img_plan_argument_fingerprint_matches_the_native_reader() {
         let command = super::LaunchCommand::from_argv(
@@ -2156,6 +2258,12 @@ mod tests {
             "sources": sources,
         });
         assert!(ChildConfigMarker::parse(&valid.to_string(), "img").is_ok());
+        let mut with_environment = valid.clone();
+        with_environment["environment"] = foundation::runtime_config::environment_log_receipt();
+        assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_ok());
+        with_environment["environment"]["gui_log_level"]["value"] =
+            serde_json::json!("/private/secret");
+        assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_err());
 
         let mut invalid = valid.clone();
         invalid["pipeline"] = serde_json::json!("vid");

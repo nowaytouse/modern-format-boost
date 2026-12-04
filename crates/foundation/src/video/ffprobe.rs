@@ -208,7 +208,7 @@ pub fn is_ffprobe_available() -> bool {
     crate::ffmpeg_builder::FfprobeBuilder::check_available()
 }
 
-fn ffprobe_timeout() -> Duration {
+pub fn ffprobe_timeout() -> Duration {
     let default_secs = crate::constants::FFPROBE_TIMEOUT_SECS;
     match std::env::var(crate::constants::ENV_MFB_FFPROBE_TIMEOUT_SECS) {
         Ok(raw) => {
@@ -220,7 +220,7 @@ fn ffprobe_timeout() -> Duration {
             crate::log_warn!(
                 crate::infra::static_logs::messages::LABEL_PROBE,
                 &format!(
-                    "ffprobe timeout env {}={raw:?} invalid; using {}s",
+                    "invalid ffprobe timeout in {}; using {}s",
                     crate::constants::ENV_MFB_FFPROBE_TIMEOUT_SECS,
                     default_secs
                 )

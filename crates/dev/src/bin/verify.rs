@@ -4382,6 +4382,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             .with_strategy("hevc-mov".into());
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 2,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::HevcMov,
@@ -4468,6 +4469,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             WorkingCopyMarker::new(source.clone(), output.clone(), 0).with_strategy("gif".into());
         marker.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Gif,
@@ -5605,6 +5607,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
@@ -5702,6 +5705,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let defaults = foundation::runtime_config::RuntimeConfig::default();
         parent.processing_contract = Some(FastImgProcessingContract {
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: defaults.tools.policy,
             fallback_policy: defaults.img.fallback_policy,
             encoding: FastImgEncodingParameters::Jxl {

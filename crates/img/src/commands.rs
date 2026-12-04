@@ -144,7 +144,8 @@ pub(crate) enum Commands {
     /// that final proof. External XMP is appended without rewriting the
     /// reconstruction-owned JXL boxes, then reconstruction is proved again.
     /// Static PNG and proven lossless WebP/AVIF use d=0 pixel encoding with effort
-    /// exploration up to E10. A verified complete JXL at or below the original size wins.
+    /// exploration up to E10. By default a new JXL must save at least one byte.
+    /// An explicitly enabled size budget allows growth up to the configured byte limit.
     /// Confirmed-lossy modern stills can be delivered to Photos in their original format.
     ///
     /// Locked decisions: D1=Photos import only with shortest-path,

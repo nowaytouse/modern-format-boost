@@ -377,6 +377,30 @@ fn run_img_command(
         );
         std::process::exit(foundation::constants::EXIT_CODE_ERROR);
     }
+    if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty()) {
+        if let Some(config) = foundation::runtime_config::active() {
+            config.log_effective_settings();
+        }
+        foundation::log_eprintln!(
+            "IMG run: codec={}, recursive={}, force={}, delete_original={}, in_place={}, explore={}, match_quality={}, compress={}, apple_compat={}, ultimate={}, archive={}, recovery={}, jxl_fixed_features={}, preserve_timestamps={}, preserve={}, resume={}",
+            codec,
+            recursive,
+            force,
+            delete_original,
+            in_place,
+            explore,
+            match_quality,
+            compress,
+            apple_compat,
+            ultimate,
+            archive,
+            allow_expert_options,
+            jxl_fixed_features,
+            preserve_timestamps,
+            preserve,
+            resume
+        );
+    }
     foundation::log_summary_header!(&format!(
         "{} {}",
         symbols::VIDEO,
@@ -766,10 +790,7 @@ fn main_inner() -> anyhow::Result<()> {
     if let Commands::FastImg { strategy, .. } = &cli.command {
         cli.policy.validate_fast_strategy(strategy)?;
     }
-    cli.policy.validate_size_tolerance_scope(matches!(
-        cli.command,
-        Commands::Run { .. } | Commands::Config { .. }
-    ))?;
+    cli.policy.validate_size_tolerance_scope(&cli.command)?;
     let legacy_expert = matches!(
         &cli.command,
         Commands::Run {
@@ -801,7 +822,6 @@ fn main_inner() -> anyhow::Result<()> {
     let _production_lease = command_requires_production_lease(&cli.command)
         .then(foundation::production_lock::acquire_production_lease)
         .transpose()?;
-    let configuration_log = resolved.to_json(false)?;
     let allow_recovery = resolved.config.img.fallback_policy
         == foundation::infra::runtime_config::FallbackPolicy::Repair
         && resolved.config.tools.policy == foundation::infra::runtime_config::ToolPolicy::Fallback;
@@ -874,7 +894,6 @@ fn main_inner() -> anyhow::Result<()> {
 
     foundation::logging::init("img", &foundation::logging::LogConfig::default())
         .map_err(|e| e.context("Failed to initialize img logging"))?;
-    tracing::info!(target: "runtime_config", resolved = %configuration_log, "Effective runtime configuration");
     if resolved
         .sources
         .values()
@@ -1995,6 +2014,96 @@ mod conversion_result_adapter_tests {
     use std::sync::Arc;
 
     #[test]
+    fn fast_img_size_tolerance_contract_and_saved_delivery() -> anyhow::Result<()> {
+        let mut config = foundation::runtime_config::RuntimeConfig::default();
+        let strict = super::fast_img_processing_contract(&config, "jxl", false, false)?;
+        config.img.size_tolerance_bytes = 1_048_576;
+        assert!(
+            strict.matches_current_settings(&super::fast_img_processing_contract(
+                &config, "jxl", false, false
+            )?)
+        );
+        config.img.allow_size_tolerance = true;
+        let allowed = super::fast_img_processing_contract(&config, "jxl", false, false)?;
+        assert!(!strict.matches_current_settings(&allowed));
+        let saved: foundation::pipeline::verification::FastImgProcessingContract =
+            serde_json::from_slice(&serde_json::to_vec(&allowed)?)?;
+        assert_eq!(saved.size_tolerance_bytes, Some(1_048_576));
+        config.img.size_tolerance_bytes = 524_288;
+        assert!(
+            !saved.matches_current_settings(&super::fast_img_processing_contract(
+                &config, "jxl", false, false
+            )?)
+        );
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.jpg");
+        std::fs::write(&source, [0; 100])?;
+        assert!(!super::fast_img_saved_size_compatible(
+            &source, 101, "src", "out", None
+        )?);
+        assert!(super::fast_img_saved_size_compatible(
+            &source,
+            117,
+            "src",
+            "out",
+            Some(17)
+        )?);
+        assert!(!super::fast_img_saved_size_compatible(
+            &source,
+            118,
+            "src",
+            "out",
+            Some(17)
+        )?);
+        let output = dir.path().join("output.jxl");
+        std::fs::write(&output, [0; 117])?;
+        let output_hash = foundation::common_utils::calculate_blake3_hash(&output)?;
+        assert!(matches!(
+            super::fast_img_check_reused_delivery(
+                &source,
+                "src",
+                &output,
+                "jxl",
+                0,
+                &output_hash,
+                false,
+                None
+            )?,
+            super::ReuseDecision::NeedsReencode { .. }
+        ));
+        assert!(matches!(
+            super::fast_img_check_reused_delivery(
+                &source,
+                "src",
+                &output,
+                "jxl",
+                0,
+                &output_hash,
+                false,
+                Some(17)
+            )?,
+            super::ReuseDecision::Reusable { .. }
+        ));
+        let avif = super::AvifSourceSizes {
+            complete: 100,
+            payload: 90,
+        };
+        let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(true, 17);
+        assert!(!super::fast_img_complete_size_fits(100, 0, policy));
+        assert!(super::fast_img_complete_size_fits(100, 117, policy));
+        assert!(!super::fast_img_complete_size_fits(100, 118, policy));
+        assert!(!super::fast_img_complete_size_fits(
+            100,
+            0,
+            foundation::exploration_policy::SizePolicy::StrictlySmaller
+        ));
+        assert!(avif.fits(117, 107, policy));
+        assert!(!avif.fits(118, 107, policy));
+        assert!(!avif.fits(117, 108, policy));
+        Ok(())
+    }
+
+    #[test]
     fn failed_task_result_is_not_promoted_to_conversion_success() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("corrupt.jpg");
@@ -3020,6 +3129,7 @@ fn auto_convert_single_file(
     config: &AutoConvertConfig,
 ) -> anyhow::Result<ConversionOutput> {
     foundation::infra::static_logs::log_task_start(&input.to_string_lossy());
+    foundation::media_conversion_gate::reject_suspected_apate_wrapper(input)?;
     if input.is_symlink() {
         foundation::conversion::validate_input_file(input).map_err(anyhow::Error::msg)?;
     }
@@ -4338,6 +4448,38 @@ fn validate_fast_img_startup_photos_location(
     Err(location_error.into())
 }
 
+fn fast_img_size_tolerance() -> Option<u64> {
+    foundation::runtime_config::active().and_then(|config| {
+        config
+            .img
+            .allow_size_tolerance
+            .then_some(config.img.size_tolerance_bytes)
+    })
+}
+
+fn fast_img_size_policy() -> foundation::exploration_policy::SizePolicy {
+    let tolerance = fast_img_size_tolerance();
+    foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
+        tolerance.is_some(),
+        tolerance.unwrap_or(0),
+    )
+}
+
+const fn fast_img_complete_size_fits(
+    source: u64,
+    output: u64,
+    policy: foundation::exploration_policy::SizePolicy,
+) -> bool {
+    match policy {
+        foundation::exploration_policy::SizePolicy::StrictlySmaller => {
+            img::lossless_converter::fast_lossless_jxl_fits(source, output)
+        }
+        foundation::exploration_policy::SizePolicy::AllowGrowth { .. } => {
+            output > 0 && policy.fits(output, source)
+        }
+    }
+}
+
 fn fast_img_processing_contract(
     config: &foundation::runtime_config::RuntimeConfig,
     strategy: &str,
@@ -4380,6 +4522,9 @@ fn fast_img_processing_contract(
         } else {
             1
         },
+        size_tolerance_bytes: (matches!(strategy, "jxl" | "avif")
+            && config.img.allow_size_tolerance)
+            .then_some(config.img.size_tolerance_bytes),
         tool_policy: config.tools.policy,
         fallback_policy: config.img.fallback_policy,
         encoding,
@@ -5738,6 +5883,56 @@ fn scan_fast_img_sources_with_policy(
     if let Some(original) = FastVidOriginal::from_strategy(strategy) {
         return fast_vid_original::scan_originals(original, observed, src_dir, None);
     }
+    let mut admitted = None;
+    let mut rejected = Vec::new();
+    for (index, source) in observed.iter().enumerate() {
+        if let Err(error) =
+            foundation::media_conversion_gate::reject_suspected_apate_wrapper(source.path())
+        {
+            // Most batches can reuse the observed slice without cloning every path.
+            admitted.get_or_insert_with(|| observed[..index].to_vec());
+            rejected.push((source, error));
+        } else if let Some(files) = &mut admitted {
+            files.push(source.clone());
+        }
+    }
+    let mut inventory = scan_fast_img_sources_unchecked(
+        admitted.as_deref().unwrap_or(observed),
+        src_dir,
+        strategy,
+        include_lossless,
+        resolve_formats,
+    )?;
+    for (source, error) in rejected {
+        let rel = foundation::pipeline::verification::fast_img_relative_key(
+            source.path(),
+            src_dir,
+            "source admission",
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!("{}", fast_img_file_failure_line(&rel, &error.to_string()));
+        inventory.modern_probe_failures.total += 1;
+        if let Ok(hash) = source.content_blake3() {
+            inventory.modern_probe_failures.hashes.insert(rel, hash);
+        }
+    }
+    Ok(inventory)
+}
+
+fn scan_fast_img_sources_unchecked(
+    observed: &[AdmittedImageFile],
+    src_dir: &Path,
+    strategy: &str,
+    include_lossless: bool,
+    resolve_formats: impl FnOnce(
+        &[PathBuf],
+    ) -> anyhow::Result<
+        Vec<foundation::image::format_identity::FormatIdentity>,
+    >,
+) -> anyhow::Result<FastImgSourceInventory> {
+    if let Some(original) = FastVidOriginal::from_strategy(strategy) {
+        return fast_vid_original::scan_originals(original, observed, src_dir, None);
+    }
     if strategy == "avif" {
         println!(
             "[FASTIMG ] enumerating static image containers in {} (no quality scan)",
@@ -6403,6 +6598,24 @@ fn fast_img_prepare_retry_plan(
 }
 
 fn run_fast_img(options: FastImgRunOptions<'_>) -> anyhow::Result<()> {
+    if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty()) {
+        if let Some(config) = foundation::runtime_config::active() {
+            config.log_effective_settings();
+        }
+    }
+    foundation::log_eprintln!(
+        "Fast processing: strategy={}, photos_delivery={}, dry_run={}, recursive={}, restart={}, resume={}, retry_failed={}, archive={}, recovery={}, extreme_precision={}",
+        options.strategy,
+        options.shortest_path.0,
+        options.dry_run.0,
+        options.recursive.0,
+        options.fresh.0,
+        options.retry.0,
+        options.retry_failed.0,
+        options.archive,
+        options.allow_expert_options,
+        options.extreme_precision
+    );
     run_fast_img_with_format_resolver(options, |paths| {
         Ok(foundation::image::format_identity::resolve_format_identities(paths)?)
     })
@@ -6514,6 +6727,18 @@ fn run_fast_img_with_format_resolver(
     }
     let processing_contract =
         fast_img_active_processing_contract(strategy, archive, allow_expert_options)?;
+    if matches!(strategy, "jxl" | "avif") {
+        let growth = processing_contract.size_tolerance_bytes;
+        foundation::log_eprintln!(
+            "[SETTINGS] {strategy}: size tolerance {}, maximum additional bytes per file={}",
+            if growth.is_some() { "on" } else { "off" },
+            growth.unwrap_or(0)
+        );
+    }
+    foundation::log_eprintln!(
+        "Resolved processing contract: {}",
+        serde_json::to_string(&processing_contract)?
+    );
     if !dry_run.0 {
         if fresh.0 {
             anyhow::ensure!(
@@ -8056,7 +8281,7 @@ impl AvifSourceSizes {
         payload: u64,
         policy: foundation::exploration_policy::SizePolicy,
     ) -> bool {
-        complete < self.complete && policy.fits(payload, self.payload)
+        policy.fits(complete, self.complete) && policy.fits(payload, self.payload)
     }
 }
 
@@ -8138,7 +8363,7 @@ fn probe_single_avif_quality(
     };
     let active_policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
         convert_options.effective_allow_size_tolerance(),
-        foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        convert_options.size_tolerance_bytes,
     );
     if source_sizes.fits(
         candidate.output_size,
@@ -8491,7 +8716,7 @@ fn try_fast_img_lossless_avif(
     };
     let active_policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
         options.effective_allow_size_tolerance(),
-        foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        options.size_tolerance_bytes,
     );
     if !source_sizes.fits(complete_file_size, candidate_pure_media_size, active_policy) {
         foundation::log_detail!(&format!(
@@ -8569,7 +8794,7 @@ fn fast_img_prepare_existing_avif(
         );
         let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
             options.effective_allow_size_tolerance(),
-            foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            options.size_tolerance_bytes,
         );
         anyhow::ensure!(
             policy.fits(
@@ -8650,6 +8875,7 @@ fn fast_img_run_encode_job_inner(
 ) -> anyhow::Result<FastImgTranscodeOutcome> {
     fast_img_verify_source_hash_unchanged(&job.source, &job.src_hash)
         .context("fast-img source identity at encode admission")?;
+    foundation::media_conversion_gate::reject_suspected_apate_wrapper(&job.source)?;
     let relative_output = fast_img_checked_rel_path(&job.out_rel_key)?;
     foundation::pipeline::verification::validate_no_symlink_components(
         working_copy,
@@ -8688,7 +8914,14 @@ fn fast_img_run_encode_job_inner(
             output_dir: None,
             base_dir: Some(src_dir.to_path_buf()),
             flags: foundation::ConvertFlags::AVIF_PROGRESSIVE
-                | foundation::ConvertFlags::DEFER_AAE_PUBLICATION,
+                | foundation::ConvertFlags::DEFER_AAE_PUBLICATION
+                | if fast_img_size_tolerance().is_some() {
+                    foundation::ConvertFlags::ALLOW_SIZE_TOLERANCE
+                } else {
+                    foundation::ConvertFlags::empty()
+                },
+            size_tolerance_bytes: fast_img_size_tolerance()
+                .unwrap_or(foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES),
             ..Default::default()
         };
         if format == FormatKind::Avif {
@@ -8821,6 +9054,11 @@ fn fast_img_run_encode_job_inner(
                 | LosslessConvertFlags::DEFER_AAE_PUBLICATION
                 | LosslessConvertFlags::REQUIRE_OUTPUT_DELIVERY
                 | LosslessConvertFlags::ULTIMATE
+                | if fast_img_size_tolerance().is_some() {
+                    LosslessConvertFlags::ALLOW_SIZE_TOLERANCE
+                } else {
+                    LosslessConvertFlags::empty()
+                }
                 | if archive {
                     LosslessConvertFlags::ARCHIVE
                 } else {
@@ -8838,7 +9076,8 @@ fn fast_img_run_encode_job_inner(
             },
             quality_label: None,
             codec: foundation::conversion_types::SelectedCodec::default(),
-            size_tolerance_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            size_tolerance_bytes: fast_img_size_tolerance()
+                .unwrap_or(foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES),
         };
         if source_format == FormatKind::Jxl {
             use img::lossless_converter::{ExistingJxlCandidate, prepare_existing_jxl};
@@ -8881,6 +9120,20 @@ fn fast_img_run_encode_job_inner(
                 .context("prepare existing JXL destination directory before publication")?;
             let original_size = std::fs::metadata(&job.source)?.len();
             let output_size = std::fs::metadata(&candidate)?.len();
+            if !adopted_existing_jxl
+                && !fast_img_complete_size_fits(
+                    original_size,
+                    output_size,
+                    options.effective_size_policy(),
+                )
+            {
+                return Ok(FastImgTranscodeOutcome::Skipped(
+                    fast_img_skipped_source_proof(
+                        job,
+                        "existing JXL replacement exceeds the size policy; source retained".into(),
+                    )?,
+                ));
+            }
             let committed =
                 foundation::conversion::commit_temp_to_output_preserving_exact_payload_checked(
                     &candidate,
@@ -8888,6 +9141,17 @@ fn fast_img_run_encode_job_inner(
                     false,
                     Some(&job.source),
                     |staged| {
+                        if !adopted_existing_jxl
+                            && !fast_img_complete_size_fits(
+                                original_size,
+                                std::fs::metadata(staged)?.len(),
+                                options.effective_size_policy(),
+                            )
+                        {
+                            return Err(std::io::Error::other(
+                                "final JXL exceeds the size policy; source retained",
+                            ));
+                        }
                         let expected = reconstructed_jpeg_execution
                             .as_ref()
                             .map_or(job.src_hash.as_str(), |execution| {
@@ -9014,7 +9278,7 @@ fn fast_img_publish_lossless_pixels(
     output: &Path,
     options: &LosslessConvertOptions,
 ) -> anyhow::Result<foundation::TaskResult> {
-    use img::lossless_converter::{encode_fast_lossless_jxl, fast_lossless_jxl_fits};
+    use img::lossless_converter::encode_fast_lossless_jxl;
 
     let source_bytes = std::fs::metadata(&job.source)?.len();
     let candidate = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
@@ -9041,7 +9305,7 @@ fn fast_img_publish_lossless_pixels(
         |staged| {
             let size = std::fs::metadata(staged)?.len();
             final_bytes = Some(size);
-            if !fast_lossless_jxl_fits(source_bytes, size) {
+            if !fast_img_complete_size_fits(source_bytes, size, options.effective_size_policy()) {
                 return Ok(false);
             }
             // Reuse only the exact same verified source and complete candidate
@@ -9075,9 +9339,19 @@ fn fast_img_publish_lossless_pixels(
             source_bytes,
             "JXL",
         )),
-        Some(bytes) if !fast_lossless_jxl_fits(source_bytes, bytes) => Ok(
-            foundation::TaskResult::skipped_size_increase(&job.source, source_bytes, bytes),
-        ),
+        Some(bytes)
+            if !fast_img_complete_size_fits(
+                source_bytes,
+                bytes,
+                options.effective_size_policy(),
+            ) =>
+        {
+            Ok(foundation::TaskResult::skipped_size_increase(
+                &job.source,
+                source_bytes,
+                bytes,
+            ))
+        }
         _ => anyhow::bail!("Fast IMG JXL output destination is already occupied; source retained"),
     }
 }
@@ -9094,11 +9368,12 @@ fn fast_img_verify_lossless_pixel_delivery(
     let source_hash = calculate_blake3_hash(source)?;
     let output_hash = calculate_blake3_hash(output)?;
     anyhow::ensure!(
-        img::lossless_converter::fast_lossless_jxl_fits(
+        fast_img_complete_size_fits(
             std::fs::metadata(source)?.len(),
-            std::fs::metadata(output)?.len()
+            std::fs::metadata(output)?.len(),
+            fast_img_size_policy(),
         ),
-        "final lossless JXL must be smaller than its source"
+        "final lossless JXL exceeds its size policy"
     );
     img::lossless_converter::verify_fast_lossless_jxl_pixels(source, output)?;
     foundation::image::orientation::verify_pixel_jxl_orientation_metadata(output)?;
@@ -9136,8 +9411,12 @@ fn fast_img_verify_jxl_output_with_profile(
     }
     if source_format == FormatKind::Jpeg {
         anyhow::ensure!(
-            std::fs::metadata(output)?.len() < std::fs::metadata(source)?.len(),
-            "final reconstructed JPEG XL must be smaller than its source JPEG"
+            fast_img_complete_size_fits(
+                std::fs::metadata(source)?.len(),
+                std::fs::metadata(output)?.len(),
+                fast_img_size_policy()
+            ),
+            "final reconstructed JPEG XL exceeds its size policy"
         );
         if measure {
             let mut timings = FinalJxlVerificationTimings::for_cleanup();
@@ -9366,12 +9645,13 @@ fn fast_img_may_have_primary_photos_submission(marker: &WorkingCopyMarker) -> bo
     reached_import && history.is_none_or(|history| !history.complete_from_creation)
 }
 
-/// A conversion must shrink the complete file. Only a byte-identical original can tie.
+/// Check the saved complete-file size against its processing contract.
 fn fast_img_saved_size_compatible(
     source: &Path,
     output_bytes: u64,
     source_hash: &str,
     output_hash: &str,
+    tolerance: Option<u64>,
 ) -> anyhow::Result<bool> {
     let source_meta = match std::fs::symlink_metadata(source) {
         Ok(meta) => meta,
@@ -9379,8 +9659,13 @@ fn fast_img_saved_size_compatible(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(err) => return Err(err.into()),
     };
+    let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
+        tolerance.is_some(),
+        tolerance.unwrap_or(0),
+    );
     Ok(source_meta.is_file()
-        && (output_bytes < source_meta.len()
+        && output_bytes > 0
+        && (policy.fits(output_bytes, source_meta.len())
             || (output_bytes == source_meta.len() && source_hash == output_hash)))
 }
 
@@ -9392,6 +9677,7 @@ fn fast_img_check_reused_delivery(
     marker_policy_ver: u32,
     expected_output_hash: &str,
     already_submitted: bool,
+    tolerance: Option<u64>,
 ) -> anyhow::Result<ReuseDecision> {
     let metadata = match std::fs::symlink_metadata(output) {
         Ok(m) => m,
@@ -9433,13 +9719,19 @@ fn fast_img_check_reused_delivery(
             ),
         });
     }
-    if !fast_img_saved_size_compatible(source, metadata.len(), source_hash, &actual_hash)? {
+    if !fast_img_saved_size_compatible(
+        source,
+        metadata.len(),
+        source_hash,
+        &actual_hash,
+        tolerance,
+    )? {
         anyhow::ensure!(
             !already_submitted,
-            "saved conversion does not shrink the complete file after possible Photos submission; source, output and receipt retained"
+            "saved conversion exceeds the size policy after possible Photos submission; source, output and receipt retained"
         );
         return Ok(ReuseDecision::NeedsReencode {
-            reason: "saved conversion does not shrink the complete file".to_string(),
+            reason: "saved conversion exceeds the size policy".to_string(),
         });
     }
     if legacy_avif {
@@ -9510,6 +9802,10 @@ where
             marker.metadata_policy_version,
             &entry.out,
             already_submitted || entry.library_asset.is_some(),
+            marker
+                .processing_contract
+                .as_ref()
+                .and_then(|contract| contract.size_tolerance_bytes),
         )?;
         if strategy == "avif" && matches!(decision, ReuseDecision::Reusable { .. }) {
             anyhow::ensure!(
@@ -9837,6 +10133,10 @@ fn fast_img_marker_outputs_current(marker: &WorkingCopyMarker) -> anyhow::Result
                 output_metadata.len(),
                 &entry.src,
                 &output_hash,
+                marker
+                    .processing_contract
+                    .as_ref()
+                    .and_then(|contract| contract.size_tolerance_bytes),
             )?
         {
             return Ok(false);
@@ -10340,9 +10640,13 @@ fn fast_img_preflight_verified_source_deletion(
                     &source,
                     output_metadata.len(),
                     &source_hash,
-                    &output_hash
+                    &output_hash,
+                    marker
+                        .processing_contract
+                        .as_ref()
+                        .and_then(|contract| contract.size_tolerance_bytes),
                 )?,
-                "source cleanup requires a smaller conversion or a byte-identical original"
+                "source cleanup requires an output within the saved size policy or a byte-identical original"
             );
             if source_hash != entry.src {
                 anyhow::bail!(
@@ -13553,6 +13857,10 @@ impl FastImgEncodeContext<'_> {
                             .blake3_log
                             .get(&rel_key)
                             .is_some_and(|entry| entry.library_asset.is_some()),
+                    marker
+                        .processing_contract
+                        .as_ref()
+                        .and_then(|contract| contract.size_tolerance_bytes),
                 )? {
                     ReuseDecision::Reusable { hash } => {
                         if let Some(entry) = marker.blake3_log.get_mut(&rel_key) {
@@ -14365,7 +14673,7 @@ fn fast_img_import_originals_with_failures(
     let saved = marker
         .tier2_imported_assets
         .iter()
-        .map(|asset| asset.rel_path.as_str())
+        .map(|asset| asset.rel_path.clone())
         .collect::<BTreeSet<_>>();
     let mut pending = Vec::new();
     let mut expected = BTreeMap::new();
@@ -14377,6 +14685,28 @@ fn fast_img_import_originals_with_failures(
         );
         if retry.is_some() {
             fast_img_verify_retained_original(source_root, rel, &candidate.blake3, retry)?;
+        }
+        if let Err(error) =
+            foundation::media_conversion_gate::reject_suspected_apate_wrapper(&candidate.path)
+        {
+            if saved.contains(rel) {
+                return Err(error).context("previously imported original requires manual review");
+            }
+            if !marker.tier2_failed_sources.contains_key(rel) {
+                foundation::pipeline::verification::verify_regular_file_blake3(
+                    &candidate.path,
+                    &candidate.blake3,
+                )?;
+                marker.tier2_failed_sources.insert(
+                    rel.to_owned(),
+                    SkippedSourceEntry {
+                        src: candidate.blake3.clone(),
+                        reason: error.to_string(),
+                    },
+                );
+                write_marker_atomic(marker)?;
+            }
+            continue;
         }
         if !saved.contains(rel) && !marker.tier2_failed_sources.contains_key(rel) {
             anyhow::ensure!(
@@ -17404,6 +17734,22 @@ mod fast_img_hardening_tests {
             !private_parent.exists(),
             "zero-work run must not create private output storage"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_img_suspected_wrapper_does_not_block_other_files() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let good = root.path().join("good.png");
+        let suspect = root.path().join("suspect.png");
+        image::RgbImage::new(1, 1).save(&good)?;
+        let sample: &[u8] = b"\x89PNG\r\n\x1a\nabcdefgh\n\x1a\n\rGNP\x89\x08\0\0\0";
+        std::fs::write(&suspect, sample)?;
+        let inventory =
+            super::scan_fast_img_sources(&[good.clone(), suspect.clone()], root.path(), "avif")?;
+        assert_eq!(inventory.source_files, vec![good]);
+        assert_eq!(inventory.modern_probe_failures.total, 1);
+        assert_eq!(std::fs::read(suspect)?, sample);
         Ok(())
     }
 
@@ -22039,6 +22385,7 @@ mod fast_img_hardening_tests {
                     0,
                     &output_hash,
                     submitted,
+                    None,
                 )
             };
             assert_eq!(
@@ -24256,6 +24603,7 @@ esac
                         3,
                         &source_hash,
                         false,
+                        None,
                     )?,
                     super::ReuseDecision::Reusable { .. }
                 ),
@@ -24557,6 +24905,7 @@ esac
             super::FAST_IMG_AVIF_CLEAN_POLICY_VERSION,
             &hash,
             false,
+            None,
         )?;
 
         match res {
@@ -24593,6 +24942,7 @@ esac
             super::FAST_IMG_AVIF_CLEAN_POLICY_VERSION,
             "expected_recorded_hash_A",
             false,
+            None,
         )?;
         assert!(matches!(res, super::ReuseDecision::NeedsReencode { .. }));
 
