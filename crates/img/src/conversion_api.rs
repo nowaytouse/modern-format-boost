@@ -67,7 +67,7 @@ impl Default for ConversionConfig {
 
 impl ConversionConfig {
     #[must_use]
-    fn size_policy(&self) -> foundation::exploration_policy::SizePolicy {
+    const fn size_policy(&self) -> foundation::exploration_policy::SizePolicy {
         foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
             foundation::media_conversion_gate::effective_allow_size_tolerance(
                 self.allow_size_tolerance(),

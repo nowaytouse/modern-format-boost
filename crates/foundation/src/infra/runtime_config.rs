@@ -1765,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn log_receipt_excludes_private_paths_and_names() -> Result<()> {
+    fn log_receipt_excludes_private_paths_and_names() {
         let mut config = RuntimeConfig::default();
         config.photos.import_root = Some("/secret/photos".into());
         config.photos.album_name = Some("private-album".into());
@@ -1781,7 +1781,6 @@ mod tests {
         assert_eq!(receipt["performance"]["mode"], "tight");
         assert_eq!(receipt["tools"]["overrides_configured"], true);
         assert_eq!(receipt["photos"]["album_name_configured"], true);
-        Ok(())
     }
 
     #[test]

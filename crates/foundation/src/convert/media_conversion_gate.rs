@@ -433,11 +433,12 @@ pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
     if mask == 0 || mask > (i32::MAX as u64 / 7) || mask > len - 4 {
         return Ok(());
     }
-    let saved = mask.min(len - 4 - mask).min(16) as usize;
+    let saved = mask.min(len - 4 - mask).min(16);
     if saved < 3 {
         return Ok(());
     }
-    file.seek(SeekFrom::End(-4 - saved as i64))?;
+    file.seek(SeekFrom::Start(len - 4 - saved))?;
+    let saved = saved as usize;
     let mut head = [0; 16];
     file.read_exact(&mut head[..saved])?;
     head[..saved].reverse();
@@ -458,7 +459,7 @@ pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
         || h.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
         || (h.len() >= 12
             && &h[4..8] == b"ftyp"
-            && u32::from_be_bytes(h[..4].try_into().unwrap()) >= 16)
+            && u32::from_be_bytes([h[0], h[1], h[2], h[3]]) >= 16)
         || (h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WEBP");
     if recognized {
         file.seek(SeekFrom::Start(0))?;

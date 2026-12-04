@@ -1229,12 +1229,12 @@ impl ConvertOptions {
 
     /// Resolve the explicitly requested size-growth policy.
     #[must_use]
-    pub fn effective_allow_size_tolerance(&self) -> bool {
+    pub const fn effective_allow_size_tolerance(&self) -> bool {
         crate::media_conversion_gate::effective_allow_size_tolerance(self.allow_size_tolerance())
     }
 
     #[must_use]
-    pub fn effective_size_tolerance_bytes(&self) -> u64 {
+    pub const fn effective_size_tolerance_bytes(&self) -> u64 {
         if self.effective_allow_size_tolerance() {
             self.size_tolerance_bytes
         } else {
@@ -1243,7 +1243,7 @@ impl ConvertOptions {
     }
 
     #[must_use]
-    pub fn effective_size_policy(&self) -> crate::exploration_policy::SizePolicy {
+    pub const fn effective_size_policy(&self) -> crate::exploration_policy::SizePolicy {
         crate::exploration_policy::SizePolicy::strict_or_allow_growth(
             self.effective_allow_size_tolerance(),
             self.size_tolerance_bytes,
@@ -3323,12 +3323,13 @@ impl SizeToleranceCheck<'_> {
         crate::quality_matcher::is_size_guard_active(&input_ext, self.options.apple_compat())
     }
 
-    fn active_size_policy(&self) -> crate::exploration_policy::SizePolicy {
+    const fn active_size_policy(&self) -> crate::exploration_policy::SizePolicy {
         self.options.effective_size_policy()
     }
 
     fn evaluate(&self) -> Option<SizeGuardFailure> {
-        if self.options.require_output_delivery() {
+        if self.options.require_output_delivery() && !self.options.effective_allow_size_tolerance()
+        {
             return None;
         }
 
@@ -5201,15 +5202,23 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let check = SizeToleranceCheck {
-            input: &input,
-            output: &candidate,
-            input_size: 100,
-            output_size: 118,
-            options: &options,
-            format_label: "JXL",
-        };
-        assert_eq!(check.evaluate(), Some(SizeGuardFailure::ToleranceExceeded));
+        let mut options = options;
+        for required in [false, true] {
+            options
+                .flags
+                .set(ConvertFlags::REQUIRE_OUTPUT_DELIVERY, required);
+            let mut check = SizeToleranceCheck {
+                input: &input,
+                output: &candidate,
+                input_size: 100,
+                output_size: 118,
+                options: &options,
+                format_label: "JXL",
+            };
+            assert_eq!(check.evaluate(), Some(SizeGuardFailure::ToleranceExceeded));
+            check.output_size = 117;
+            assert_eq!(check.evaluate(), None);
+        }
     }
 
     #[test]

@@ -6598,10 +6598,10 @@ fn fast_img_prepare_retry_plan(
 }
 
 fn run_fast_img(options: FastImgRunOptions<'_>) -> anyhow::Result<()> {
-    if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty()) {
-        if let Some(config) = foundation::runtime_config::active() {
-            config.log_effective_settings();
-        }
+    if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty())
+        && let Some(config) = foundation::runtime_config::active()
+    {
+        config.log_effective_settings();
     }
     foundation::log_eprintln!(
         "Fast processing: strategy={}, photos_delivery={}, dry_run={}, recursive={}, restart={}, resume={}, retry_failed={}, archive={}, recovery={}, extreme_precision={}",

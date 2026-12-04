@@ -208,6 +208,7 @@ pub fn is_ffprobe_available() -> bool {
     crate::ffmpeg_builder::FfprobeBuilder::check_available()
 }
 
+#[must_use]
 pub fn ffprobe_timeout() -> Duration {
     let default_secs = crate::constants::FFPROBE_TIMEOUT_SECS;
     match std::env::var(crate::constants::ENV_MFB_FFPROBE_TIMEOUT_SECS) {
