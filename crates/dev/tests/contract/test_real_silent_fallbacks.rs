@@ -6513,9 +6513,10 @@ fn media_conversion_unwrap_or_strict_defaults() {
     .expect("smart_file_copier.rs must be readable"); // audited: contract test assertion path; panic/expect is test-only failure signal
     assert!(
         smart.contains("path_extension_lowercase_or_empty_unchecked")
-            && smart.contains("strip_prefix_or_self")
+            && smart.contains("media_conversion_gate::resolve_output_dir_for_delivery")
+            && !smart.contains("strip_prefix_or_self")
             && !smart.contains("unwrap_or_default()"),
-        "smart_file_copier must use gate helpers for extension and strip_prefix"
+        "smart_file_copier must use checked output layout and shared extension handling"
     );
     let loop_intent = fs::read_to_string(join_legacy_aware(
         &root,
@@ -7248,8 +7249,11 @@ fn media_conversion_loop_numeric_unwrap_or_strict_defaults() {
     ] {
         let content = fs::read_to_string(join_legacy_aware(&root, rel))
             .unwrap_or_else(|e| panic!("{rel}: {e}")); // audited: contract test assertion path; panic/expect is test-only failure signal
-        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-        let scope = if use_full_file { &content } else { prod };
+        let scope = if use_full_file {
+            &content
+        } else {
+            production_scope(&content)
+        };
         for needle in needles {
             assert!(
                 scope.contains(needle),
@@ -17961,11 +17965,20 @@ fn progress_mode_stats_and_skip_lines_use_symbol_pick() {
             && content.contains("media_conversion_gate::ui_icon_pick"),
         "progress_mode stats prefix must use gate ui_icon_pick (M61/U7)"
     );
-    assert!(
-        content.contains("fn format_xmp_jxl_images_line")
-            && content.contains("let ok_mark = crate::media_conversion_gate::ui_icon_pick"),
-        "format_xmp_jxl_images_line must use gate ui_icon_pick for ok/fail marks (M61/U7)"
-    );
+    for formatter in ["fn format_image_stats_line(", "fn format_video_stats_line("] {
+        let body = content
+            .split_once(formatter)
+            .expect("stats formatter")
+            .1
+            .split_once("\n}")
+            .expect("stats formatter body")
+            .0;
+        assert!(
+            body.contains("let ok_mark = crate::media_conversion_gate::ui_icon_pick")
+                && body.contains("let fail_mark = crate::media_conversion_gate::ui_icon_pick"),
+            "{formatter} must use gate ui_icon_pick for both ok/fail marks (M61/U7)"
+        );
+    }
     assert!(
         !content.contains("⏭️  {}  {}{}{} — {}"),
         "skip/ignore stderr must not use raw skip emoji format literal"

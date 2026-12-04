@@ -292,6 +292,13 @@ pub fn training_lane_pid_is_active(lane_dir: &Path) -> bool {
 /// Append machine-readable JSONL audit record.
 /// Honors `MFB_SESSION_AUDIT` env var when called via helper functions.
 pub fn append_jsonl_audit_record(audit_path: &Path, event: &str) -> Result<()> {
+    append_jsonl_audit_records(audit_path, [event])
+}
+
+pub(crate) fn append_jsonl_audit_records(
+    audit_path: &Path,
+    events: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<()> {
     if let Some(parent) = audit_path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             eprintln!(
@@ -301,17 +308,19 @@ pub fn append_jsonl_audit_record(audit_path: &Path, event: &str) -> Result<()> {
             err
         })?;
     }
-    let stamp = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    let record = serde_json::json!({
-        "ts": stamp,
-        "event": event
-    });
-    let record_str = serde_json::to_string(&record)?;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(audit_path)?;
-    writeln!(file, "{record_str}")?;
+    let mut line = Vec::new();
+    for event in events {
+        let stamp = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let record = serde_json::json!({"ts": stamp, "event": event.as_ref()});
+        line.clear();
+        serde_json::to_writer(&mut line, &record)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+    }
     Ok(())
 }
 
@@ -659,6 +668,31 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_audit_appends_the_same_json_lines_in_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("session/audit.jsonl");
+        let events = [
+            "start",
+            "ROUTED pipeline=image path=two\nlines.jpg",
+            "引号 \".mov",
+        ];
+        append_jsonl_audit_record(&path, events[0])?;
+        append_jsonl_audit_records(&path, &events[1..])?;
+        let contents = fs::read_to_string(path)?;
+        assert!(contents.ends_with('\n'));
+        let records: Vec<serde_json::Value> = contents
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(records.len(), events.len());
+        for (record, expected) in records.iter().zip(events) {
+            assert_eq!(record["event"], expected);
+            DateTime::parse_from_rfc3339(record["ts"].as_str().unwrap())?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_glob_match() {

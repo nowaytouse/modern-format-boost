@@ -54,7 +54,6 @@ impl Profile {
         self.report_outcome(succeeded, false);
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn deferred(&self) {
         self.report_outcome(false, true);
     }
@@ -70,7 +69,7 @@ impl Profile {
                 let report = serde_json::json!({
                     "schema_version": 1,
                     "backend": data.backend,
-                    "scope": if deferred { "target_preparation" } else { "pending_import_and_verification" },
+                    "scope": if deferred && samples.is_empty() && verified_assets == 0 && data.committed_assets == 0 { "target_preparation" } else { "pending_import_and_verification" },
                     "succeeded": succeeded,
                     "delivery_deferred": deferred,
                     "verified_assets": verified_assets,

@@ -110,9 +110,7 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
     let mut decoder = options
         .read_info(signature.as_slice().chain(file))
         .map_err(io::Error::other)?;
-    let global_colors = decoder
-        .global_palette()
-        .map_or(0, |palette| palette.len() / 3);
+    let global_colors = decoder.global_palette().map(|palette| palette.len() / 3);
     let mut frame_count = 0u64;
     while let Some(frame) = decoder.read_next_frame().map_err(io::Error::other)? {
         if frame.width == 0 || frame.height == 0 {
@@ -121,19 +119,24 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
                 "empty GIF frame",
             ));
         }
-        let colors = frame
-            .palette
-            .as_ref()
-            .map_or(global_colors, |p| p.len() / 3);
-        if strict
-            && colors < 256
-            && (frame.transparent.is_some_and(|i| usize::from(i) >= colors)
-                || frame.buffer.iter().any(|&i| usize::from(i) >= colors))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GIF palette index out of bounds",
-            ));
+        if strict {
+            let colors = frame
+                .palette
+                .as_ref()
+                .map(|p| p.len() / 3)
+                .or(global_colors)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "GIF frame has no color table")
+                })?;
+            if colors < 256
+                && (frame.transparent.is_some_and(|i| usize::from(i) >= colors)
+                    || frame.buffer.iter().any(|&i| usize::from(i) >= colors))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "GIF palette index out of bounds",
+                ));
+            }
         }
         if decoder
             .fill_buffer(&mut [0u8; 1])

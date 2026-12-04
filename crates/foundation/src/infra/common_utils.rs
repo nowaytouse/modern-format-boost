@@ -180,8 +180,7 @@ pub fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 #[must_use]
 pub fn is_hidden_file(path: &Path) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
 }
 
 #[must_use]
@@ -383,7 +382,7 @@ pub fn detect_real_extension(path: &Path) -> Option<&'static str> {
     }
 
     if buffer[0] == 0x89 && buffer[1] == 0x50 && buffer[2] == 0x4E && buffer[3] == 0x47 {
-        match crate::image::png_validation::is_apng_file(path) {
+        match crate::image::png_validation::is_apng_on_open_file(path, &mut file) {
             Ok(true) => return Some("apng"),
             Ok(false) => {}
             Err(error) => {

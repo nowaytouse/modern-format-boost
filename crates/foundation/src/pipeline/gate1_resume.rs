@@ -168,13 +168,21 @@ fn same_open_file(before: &std::fs::Metadata, after: &std::fs::Metadata) -> io::
             && before.ctime() == after.ctime()
             && before.ctime_nsec() == after.ctime_nsec())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok(same)
+        use crate::io_utils::windows_file_identity;
+        Ok(same && windows_file_identity(before)? == windows_file_identity(after)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native file identity is unavailable",
+        ))
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct FileProofInput {
     path: PathBuf,
@@ -184,21 +192,8 @@ struct FileProofInput {
 
 impl FileProofInput {
     fn capture(path: &Path) -> io::Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let mut file = options.open(path)?;
+        let mut file = crate::io_utils::open_regular_input_leaf(path)?;
         let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Gate proof input is not a regular file",
-            ));
-        }
         let mut hash = blake3::Hasher::new();
         io::copy(&mut file, &mut hash)?;
         let after = file.metadata()?;
@@ -228,14 +223,17 @@ struct ProofInputs {
     output_xmp: Option<FileProofInput>,
 }
 
-#[derive(Debug)]
-pub(crate) struct FinalInputObservation {
+/// Fresh full-file digest and filesystem identity for the current delivery attempt.
+#[derive(Debug, Clone)]
+pub struct FinalInputObservation {
     content: FileProofInput,
     metadata: std::fs::Metadata,
 }
 
 impl FinalInputObservation {
-    pub(crate) fn capture(path: &Path) -> io::Result<Self> {
+    /// # Errors
+    /// Rejects links, non-regular files, failed reads and changes while hashing.
+    pub fn capture(path: &Path) -> io::Result<Self> {
         let before = std::fs::symlink_metadata(path)?;
         if !before.is_file() || before.file_type().is_symlink() {
             return Err(error(
@@ -250,8 +248,14 @@ impl FinalInputObservation {
         Ok(Self { content, metadata })
     }
 
-    pub(crate) fn verify_unchanged(&self) -> io::Result<()> {
+    /// # Errors
+    /// Rejects changes to the observed entry or its bytes on a fresh read.
+    pub fn verify_unchanged(&self) -> io::Result<()> {
         let current = Self::capture(&self.content.path)?;
+        self.verify_matches(&current)
+    }
+
+    fn verify_matches(&self, current: &Self) -> io::Result<()> {
         if current.content != self.content || !same_open_file(&self.metadata, &current.metadata)? {
             return Err(error(format!(
                 "final verification input content or filesystem metadata changed: {}",
@@ -261,12 +265,25 @@ impl FinalInputObservation {
         Ok(())
     }
 
-    pub(crate) fn blake3(&self) -> &str {
+    #[must_use]
+    pub fn blake3(&self) -> &str {
         &self.content.blake3
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.content.path
     }
 
     pub(crate) const fn metadata(&self) -> &std::fs::Metadata {
         &self.metadata
+    }
+
+    pub(crate) fn verify_open_file(&self, file: &std::fs::File) -> io::Result<()> {
+        if !same_open_file(&self.metadata, &file.metadata()?)? {
+            return Err(error("opened file no longer matches its observed identity"));
+        }
+        Ok(())
     }
 }
 
@@ -296,8 +313,10 @@ pub(crate) fn retained_source_observation(
 /// Current-attempt observations bind fresh checks to the files later removed.
 /// This contains no reusable check results and is never serialized.
 pub struct FinalVerificationInputs {
+    outputs_by_source: BTreeMap<PathBuf, PathBuf>,
     files: BTreeMap<PathBuf, FinalInputObservation>,
     absent_sources: BTreeSet<PathBuf>,
+    absent_parents: BTreeSet<PathBuf>,
     sidecars: XmpSidecarIndex,
     sidecar_by_media: BTreeMap<PathBuf, Option<PathBuf>>,
 }
@@ -312,6 +331,13 @@ impl std::fmt::Debug for FinalVerificationInputs {
 }
 
 impl FinalVerificationInputs {
+    pub(crate) fn verify_observation(&self, observed: &FinalInputObservation) -> io::Result<()> {
+        self.files
+            .get(&observed.content.path)
+            .ok_or_else(|| error("cleanup file was not observed by the final gate"))?
+            .verify_matches(observed)
+    }
+
     /// `absent_sources` must already have passed the caller's historical cleanup admission.
     pub fn capture(ctx: &PipelineCtx, absent_sources: &BTreeSet<String>) -> io::Result<Self> {
         if absent_sources
@@ -320,6 +346,7 @@ impl FinalVerificationInputs {
         {
             return Err(error("final verification absence has no source mapping"));
         }
+        let mut outputs_by_source = BTreeMap::new();
         let mut expected = BTreeMap::new();
         let mut absent = BTreeSet::new();
         for (source, entry) in &ctx.blake3_log {
@@ -331,24 +358,34 @@ impl FinalVerificationInputs {
                 .ok_or_else(|| error("final verification requires an explicit output mapping"))?;
             super::verification::validate_marker_relative_path("output path", output)
                 .map_err(error)?;
+            let source_path = ctx.src_dir.join(source);
+            let output_path = ctx.working_copy.join(output);
+            outputs_by_source.insert(source_path.clone(), output_path.clone());
             if absent_sources.contains(source) {
-                let source = ctx.src_dir.join(source);
-                require_absent(&source)?;
-                absent.insert(source);
-            } else if expected
-                .insert(ctx.src_dir.join(source), &entry.src)
-                .is_some()
-            {
+                require_absent(&source_path)?;
+                absent.insert(source_path);
+            } else if expected.insert(source_path, &entry.src).is_some() {
                 return Err(error("final verification source mapping is ambiguous"));
             }
-            if expected
-                .insert(ctx.working_copy.join(output), &entry.out)
-                .is_some()
-            {
+            if expected.insert(output_path, &entry.out).is_some() {
                 return Err(error("final verification output mapping is ambiguous"));
             }
         }
-        let paths = expected.keys().cloned().collect::<Vec<_>>();
+        let mut paths = expected.keys().cloned().collect::<Vec<_>>();
+        let mut absent_parents = BTreeSet::new();
+        let mut sidecar_by_media = BTreeMap::new();
+        for path in &absent {
+            let parent = crate::media_conversion_gate::path_parent_or_dot(path);
+            match std::fs::symlink_metadata(parent) {
+                Ok(metadata) if metadata.is_dir() => paths.push(path.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    absent_parents.insert(parent.to_path_buf());
+                    sidecar_by_media.insert(path.clone(), None);
+                }
+                Ok(_) => return Err(error("absent source parent is not a regular directory")),
+                Err(e) => return Err(e),
+            }
+        }
         let sidecars = XmpSidecarIndex::capture(&paths)?;
         let mut files = BTreeMap::new();
         for (path, expected_hash) in expected {
@@ -361,19 +398,25 @@ impl FinalVerificationInputs {
             }
             files.insert(path, observed);
         }
-        let mut sidecar_by_media = BTreeMap::new();
         for path in paths {
             let selected = sidecars.find(&path)?;
-            if let Some(sidecar) = &selected
-                && !files.contains_key(sidecar)
-            {
-                files.insert(sidecar.clone(), FinalInputObservation::capture(sidecar)?);
+            if let Some(sidecar) = &selected {
+                let std::collections::btree_map::Entry::Vacant(slot) = files.entry(sidecar.clone())
+                else {
+                    return Err(error(format!(
+                        "XMP is shared by multiple final verification inputs: {}",
+                        sidecar.display()
+                    )));
+                };
+                slot.insert(FinalInputObservation::capture(sidecar)?);
             }
             sidecar_by_media.insert(path, selected);
         }
         Ok(Self {
+            outputs_by_source,
             files,
             absent_sources: absent,
+            absent_parents,
             sidecars,
             sidecar_by_media,
         })
@@ -381,7 +424,7 @@ impl FinalVerificationInputs {
 
     pub fn verify_unchanged(&self) -> io::Result<()> {
         self.sidecars.verify_unchanged()?;
-        for path in &self.absent_sources {
+        for path in self.absent_sources.iter().chain(&self.absent_parents) {
             require_absent(path)?;
         }
         for observed in self.files.values() {
@@ -392,15 +435,82 @@ impl FinalVerificationInputs {
 
     /// Re-read only this deletion's inputs; earlier authorized removals are expected.
     pub fn verify_pair(&self, source: &Path, output: &Path) -> io::Result<()> {
+        self.verified_xmp(source)?;
+        self.verify_pair_after_source_xmp(source, output)
+    }
+
+    pub(crate) fn verified_xmp(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let parent = crate::media_conversion_gate::path_parent_or_dot(path);
+        let selected = if self.absent_parents.contains(parent) {
+            require_absent(parent)?;
+            None
+        } else {
+            self.sidecars
+                .scan_for_unlink(path, crate::metadata::find_xmp_sidecar)?
+        };
+        self.confirm_xmp(path, selected.as_deref())?;
+        Ok(selected)
+    }
+
+    pub(crate) fn verified_companions(
+        &self,
+        path: &Path,
+    ) -> io::Result<crate::metadata::AdjacentSidecars> {
+        let selected = self
+            .sidecars
+            .scan_for_unlink(path, crate::metadata::find_xmp_and_aae)?;
+        self.confirm_xmp(path, selected.xmp.as_deref())?;
+        Ok(selected)
+    }
+
+    fn confirm_xmp(&self, path: &Path, selected: Option<&Path>) -> io::Result<()> {
+        let admitted = self
+            .sidecar_by_media
+            .get(path)
+            .ok_or_else(|| error("final XMP selection is absent"))?;
+        if admitted.as_deref() != selected {
+            return Err(error(format!(
+                "XMP selection changed after final verification: {}",
+                path.display()
+            )));
+        }
+        if let Some(sidecar) = admitted {
+            self.files
+                .get(sidecar)
+                .ok_or_else(|| error("final XMP observation is absent"))?
+                .verify_unchanged()?;
+        }
+        Ok(())
+    }
+
+    /// The unlink path already discovers the source XMP immediately before removal.
+    pub(crate) fn verify_pair_after_source_xmp(
+        &self,
+        source: &Path,
+        output: &Path,
+    ) -> io::Result<()> {
+        self.verify_pair_files(source, output)?;
+        self.verified_xmp(output)?;
+        Ok(())
+    }
+
+    fn verify_probe_pair(&self, source: &Path, output: &Path) -> io::Result<()> {
+        self.verify_pair_files(source, output)?;
+        for media in [source, output] {
+            self.confirm_xmp(media, self.sidecars.find(media)?.as_deref())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_pair_files(&self, source: &Path, output: &Path) -> io::Result<()> {
+        if self.outputs_by_source.get(source).map(PathBuf::as_path) != Some(output) {
+            return Err(error(
+                "source and output do not match the final verification manifest",
+            ));
+        }
         for path in [source, output] {
             if let Some(observed) = self.files.get(path) {
                 observed.verify_unchanged()?;
-                if let Some(sidecar) = self.sidecar_by_media.get(path).and_then(Option::as_ref) {
-                    self.files
-                        .get(sidecar)
-                        .ok_or_else(|| error("final XMP observation is absent"))?
-                        .verify_unchanged()?;
-                }
             } else if path == source && self.absent_sources.contains(path) {
                 require_absent(path)?;
             } else {
@@ -701,11 +811,11 @@ impl<'a> Gate1ProofCache<'a> {
             let inputs = self.final_inputs.as_ref().ok_or_else(|| {
                 error("cache-disabled verification requires current-attempt input observations")
             })?;
-            inputs.verify_pair(source, output)?;
+            inputs.verify_probe_pair(source, output)?;
             probe()?;
             crate::batch_control::checkpoint().map_err(error)?;
             crate::common_utils::verify_tool_runtime().map_err(error)?;
-            inputs.verify_pair(source, output)?;
+            inputs.verify_probe_pair(source, output)?;
             self.fresh.set(self.fresh.get() + 1);
             return Ok(());
         }
@@ -1228,6 +1338,9 @@ mod tests {
         ctx.expected_count = 2;
         let inputs = FinalVerificationInputs::capture(&ctx, &BTreeSet::new())?;
         inputs.verify_unchanged()?;
+        assert!(inputs.verify_pair(&first_source, &second_output).is_err());
+        assert!(inputs.verify_pair(&first_output, &first_source).is_err());
+        assert!(inputs.verify_pair(&first_xmp, &first_output).is_err());
         inputs.verify_pair(&first_source, &first_output)?;
         std::fs::remove_file(&first_source)?;
         std::fs::remove_file(&first_xmp)?;
@@ -1236,9 +1349,133 @@ mod tests {
         assert!(inputs.verify_pair(&second_source, &second_output).is_err());
         assert!(second_source.exists() && second_xmp.exists());
         let fresh = FinalVerificationInputs::capture(&ctx, &BTreeSet::from(["a.jpeg".into()]))?;
+        fresh.verify_pair(&first_source, &first_output)?;
+        assert!(fresh.verify_pair(&first_source, &second_output).is_err());
         std::fs::write(&second_output, b"late output bytes")?;
         assert!(fresh.verify_pair(&second_source, &second_output).is_err());
         assert!(second_source.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn final_pair_rechecks_xmp_selection_on_both_sides_including_resumed_absences() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let (ctx, source, output) = fixture(temp.path())?;
+        let inputs = FinalVerificationInputs::capture(&ctx, &BTreeSet::new())?;
+        inputs.verify_unchanged()?;
+        for media in [&source, &output] {
+            let added = media.with_added_extension("XmP");
+            std::fs::write(&added, b"new companion")?;
+            assert!(inputs.verify_pair(&source, &output).is_err(), "late XMP");
+            std::fs::remove_file(added)?;
+            inputs.verify_pair(&source, &output)?;
+        }
+        let xmp = source.with_extension("XMP");
+        std::fs::write(&xmp, b"admitted companion")?;
+        let inputs = FinalVerificationInputs::capture(&ctx, &BTreeSet::new())?;
+        let competitor = source.with_added_extension("xmp");
+        std::fs::write(&competitor, b"second candidate")?;
+        assert!(
+            inputs.verify_pair(&source, &output).is_err(),
+            "ambiguous XMP"
+        );
+        std::fs::remove_file(competitor)?;
+        std::fs::remove_file(&source)?;
+        let resumed = FinalVerificationInputs::capture(&ctx, &BTreeSet::from(["a.jpeg".into()]))?;
+        resumed.verify_pair(&source, &output)?;
+        std::fs::write(&xmp, b"changed after resuming")?;
+        assert!(
+            resumed.verify_pair(&source, &output).is_err(),
+            "resumed XMP"
+        );
+        assert!(xmp.is_file() && output.is_file());
+        std::fs::remove_file(&xmp)?;
+        std::fs::remove_dir(&ctx.src_dir)?;
+        let pruned = FinalVerificationInputs::capture(&ctx, &BTreeSet::from(["a.jpeg".into()]))?;
+        pruned.verify_unchanged()?;
+        pruned.verify_pair(&source, &output)?;
+        std::fs::create_dir(&ctx.src_dir)?;
+        std::fs::write(&xmp, b"new companion in recreated source directory")?;
+        assert!(pruned.verify_pair(&source, &output).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn final_gate_refuses_one_xmp_claimed_by_two_media() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut ctx, source, _) = fixture(temp.path())?;
+        let second = source.with_extension("png");
+        std::fs::copy(&source, &second)?;
+        let shared = source.with_extension("XmP");
+        std::fs::write(&shared, b"shared companion")?;
+        let mut entry = ctx.blake3_log["a.jpeg"].clone();
+        std::fs::copy(
+            ctx.working_copy.join("a.JXL"),
+            ctx.working_copy.join("second.JXL"),
+        )?;
+        entry.out_rel = Some("second.JXL".into());
+        ctx.blake3_log.insert("a.png".into(), entry);
+        ctx.expected_count = 2;
+        let err = FinalVerificationInputs::capture(&ctx, &BTreeSet::new()).unwrap_err();
+        assert!(err.to_string().contains("XMP is shared"));
+        assert!(source.is_file() && second.is_file() && shared.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_rechecks_companions_after_the_journal_is_ready() -> anyhow::Result<()> {
+        use crate::fast_img::{
+            IntegrityResult, SourceUnlinkEvent, unlink_remaining_xmp, unlink_verified_media,
+        };
+        let temp = tempfile::tempdir()?;
+        let (ctx, source, output) = fixture(temp.path())?;
+        let inputs = FinalVerificationInputs::capture(&ctx, &BTreeSet::new())?;
+        let proof = IntegrityResult::FinalModernDelivery {
+            source_hash: ctx.blake3_log["a.jpeg"].src.clone(),
+            output_hash: ctx.blake3_log["a.jpeg"].out.clone(),
+        };
+        let added = output.with_added_extension("xmp");
+        let mut removed = Vec::new();
+        let err = unlink_verified_media(
+            &source,
+            &output,
+            &proof,
+            &mut removed,
+            None,
+            Some(&inputs),
+            &mut |event, _, _, _| {
+                if event == SourceUnlinkEvent::Ready {
+                    std::fs::write(&added, b"new output companion")?;
+                }
+                Ok(())
+            },
+        )
+        .expect_err("new output XMP must protect the source");
+        assert!(err.to_string().contains("XMP selection changed"));
+        assert!(removed.is_empty() && source.is_file() && added.is_file());
+
+        std::fs::remove_file(&source)?;
+        let xmp = source.with_extension("xmp");
+        std::fs::write(&xmp, b"admitted companion")?;
+        let resumed = FinalVerificationInputs::capture(&ctx, &BTreeSet::from(["a.jpeg".into()]))?;
+        let competing = source.with_added_extension("XmP");
+        let err = unlink_remaining_xmp(
+            &source,
+            &output,
+            Some(&ctx.blake3_log["a.jpeg"].out),
+            &mut removed,
+            Some(&resumed),
+            &mut |event, _, _, _| {
+                if event == SourceUnlinkEvent::Ready {
+                    std::fs::write(&competing, b"second candidate")?;
+                }
+                Ok(())
+            },
+        )
+        .expect_err("ambiguous XMP must be retained on resume");
+        assert!(err.to_string().contains("ambiguous XMP"), "{err}");
+        assert!(removed.is_empty() && xmp.is_file() && competing.is_file());
         Ok(())
     }
 

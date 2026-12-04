@@ -250,9 +250,6 @@ pub struct PipelineSummary {
     pub fast_img_session_output_bytes: Option<u64>,
     /// Newly converted files; zero denotes resume-only byte totals.
     pub fast_img_session_converted: Option<u64>,
-    /// Post-delivery size override for drag summary when output dir is cleaned
-    /// (Shortest Path).
-    pub fast_img_size_after_override: Option<u64>,
     /// Names (relative) of files that failed conversion, for terminal and
     /// session-log enumeration. Each entry is "filename: reason".
     pub failed_file_names: Vec<String>,

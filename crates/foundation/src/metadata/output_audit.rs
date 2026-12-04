@@ -190,6 +190,9 @@ fn verify_output_embedded_metadata_with_discovery(
                     ],
                     paired_jxl_custody,
                 )?;
+            if source_format == FormatKind::Tiff && output_format == FormatKind::Jxl {
+                exclude_proven_primary_tiff_strip(src, &mut src_tags)?;
+            }
             if src_sidecar.is_some() {
                 overlay_metadata(&mut src_tags, &source_xmp);
             } else {
@@ -585,6 +588,42 @@ fn metadata_comparison_key(key: &str) -> String {
         return format!("{group}:{tag}");
     }
     key.to_owned()
+}
+
+fn exclude_proven_primary_tiff_strip(
+    source: &Path,
+    tags: &mut BTreeMap<String, String>,
+) -> io::Result<()> {
+    const IMAGE: &str = "IFD0:PreviewImage";
+    const START: &str = "IFD0:PreviewImageStart";
+    const LENGTH: &str = "IFD0:PreviewImageLength";
+    let (Some(encoded), Some(start), Some(length)) = (
+        tags.get(IMAGE)
+            .and_then(|value| value.strip_prefix("base64:")),
+        tags.get(START).and_then(|value| value.parse().ok()),
+        tags.get(LENGTH).and_then(|value| value.parse().ok()),
+    ) else {
+        return Ok(());
+    };
+    match crate::image_formats::tiff_family::primary_jpeg_strip_digest(source, start, length) {
+        Ok(Some(primary)) => {
+            let mut decoded = base64::read::DecoderReader::new(
+                encoded.as_bytes(),
+                &base64::engine::general_purpose::STANDARD,
+            );
+            let mut hasher = blake3::Hasher::new();
+            if io::copy(&mut decoded, &mut hasher)? == length && hasher.finalize() == primary {
+                for tag in [IMAGE, START, LENGTH] {
+                    tags.remove(tag);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::debug!(%error, "TIFF preview role unproven; retaining ordinary metadata comparison");
+        }
+    }
+    Ok(())
 }
 
 fn overlay_metadata(base: &mut BTreeMap<String, String>, overlay: &BTreeMap<String, String>) {

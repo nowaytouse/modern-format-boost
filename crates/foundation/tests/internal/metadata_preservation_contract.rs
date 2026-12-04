@@ -376,6 +376,8 @@ fn contract_handle_aae_copy_reports_action_and_preserves_source() {
     fs::create_dir_all(dst.parent().expect("dst parent")).expect("create dst parent");
     fs::write(&src, b"heic").expect("write src");
     fs::write(&sidecar, b"aae-payload").expect("write sidecar");
+    #[cfg(target_os = "macos")]
+    xattr::set(&sidecar, "org.pemia.synthetic", b"adjustment").expect("set synthetic attribute");
     let source_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
     std::fs::set_times(&sidecar, std::fs::FileTimes::new().set_modified(source_mtime.into())).expect("set source AAE mtime");
 
@@ -392,6 +394,11 @@ fn contract_handle_aae_copy_reports_action_and_preserves_source() {
         b"aae-payload"
     );
     assert!(sidecar.is_file(), "copy mode must not remove source AAE");
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        xattr::get(dst.with_extension("AAE"), "org.pemia.synthetic").expect("read staged attribute").as_deref(),
+        Some(b"adjustment".as_slice())
+    );
     assert_eq!(
         filetime::FileTime::from_system_time(fs::metadata(dst.with_extension("AAE")).expect("copied AAE metadata").modified().expect("read modified timestamp")),
         source_mtime,
@@ -420,6 +427,21 @@ fn contract_handle_aae_collision_preserves_both_files() {
         fs::read(&destination).expect("read destination AAE"),
         b"unrelated-existing-aae"
     );
+}
+
+#[test]
+fn aae_publication_rejects_a_replaced_source_even_with_the_same_payload() -> std::io::Result<()> {
+    let temp = TempDir::new()?;
+    let source = temp.path().join("edit.AAE");
+    fs::write(&source, b"synthetic adjustments")?;
+    let observed = crate::pipeline::verification::FinalInputObservation::capture(&source)?;
+    fs::rename(&source, temp.path().join("earlier"))?;
+    fs::write(&source, b"synthetic adjustments")?;
+    let mut staged = tempfile::NamedTempFile::new_in(temp.path())?;
+    assert!(super::copy_observed_file_to_stage(&observed, &mut staged).is_err());
+    assert_eq!(staged.as_file().metadata()?.len(), 0);
+    assert_eq!(fs::read(&source)?, b"synthetic adjustments");
+    Ok(())
 }
 
 #[test]

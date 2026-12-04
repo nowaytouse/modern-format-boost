@@ -382,7 +382,10 @@ impl Report {
             );
             let probe_hashes = (routed.is_none()).then_some(&probe_failures.hashes);
             anyhow::ensure!(
-                unbound_failures == probe_hashes.map_or(0, BTreeMap::len),
+                match probe_hashes {
+                    Some(hashes) => hashes.len() == unbound_failures,
+                    None => unbound_failures == 0,
+                },
                 "failed sources are not all bound to recorded source hashes"
             );
             if let Some(probes) = probe_hashes {

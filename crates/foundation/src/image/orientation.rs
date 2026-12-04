@@ -30,6 +30,8 @@ pub enum DiffTolerance {
     JxlReconstructionOrientation,
     /// Exact rendered sample equivalence; not a source-deletion authorization.
     JxlPixelEquivalent,
+    /// Ordinary lossy JXL only. Compare native 8-bit color within one code value.
+    BoundedLossyJxl,
     /// Lossless HEIC/HEIF/WebP — one LSB per channel is allowed.
     LsbAvif,
     /// Lossy AVIF (meme mode) — structure must still correlate with the source.
@@ -41,6 +43,7 @@ impl DiffTolerance {
         match self {
             // Lossy AVIF is handled by its separate quality contract below.
             Self::Exact
+            | Self::BoundedLossyJxl
             | Self::LossyAvif
             | Self::JxlOrientation
             | Self::JxlReconstructionOrientation
@@ -167,11 +170,22 @@ pub fn verify_orientation_pixel_diff(
     fmt: FormatKind,
     diff_tolerance: DiffTolerance,
 ) -> Result<PixelDiffResult> {
-    if diff_tolerance == DiffTolerance::JxlReconstructionOrientation && fmt != FormatKind::Jxl {
+    if matches!(
+        diff_tolerance,
+        DiffTolerance::JxlReconstructionOrientation | DiffTolerance::BoundedLossyJxl
+    ) && fmt != FormatKind::Jxl
+    {
         return Err(ImgQualityError::AnalysisError(
-            "pixel-diff: JPEG reconstruction orientation requires a JXL output".to_string(),
+            "pixel-diff: selected JXL proof requires a JXL output".to_string(),
         ));
     }
+    let diff_tolerance = if diff_tolerance == DiffTolerance::BoundedLossyJxl
+        && !crate::image_formats::jxl::bounded_lossy_color_domain(source_image, output)?
+    {
+        DiffTolerance::Exact
+    } else {
+        diff_tolerance
+    };
     let decoder_tool = match fmt {
         FormatKind::Jxl => "djxl",
         FormatKind::Avif => "avifdec",
@@ -211,7 +225,10 @@ pub fn verify_orientation_pixel_diff(
     };
     let float_source = matches!(
         diff_tolerance,
-        DiffTolerance::Exact | DiffTolerance::JxlOrientation | DiffTolerance::JxlPixelEquivalent
+        DiffTolerance::Exact
+            | DiffTolerance::JxlOrientation
+            | DiffTolerance::JxlPixelEquivalent
+            | DiffTolerance::BoundedLossyJxl
     ) && fmt == FormatKind::Jxl
         && match crate::image_detection::open_image_with_limits(source_image) {
             Ok(image) => matches!(
@@ -453,7 +470,10 @@ fn read_jxl_codestream_info(path: &Path) -> Result<JxlCodestreamInfo> {
     let timeout = std::time::Duration::from_secs(30);
     let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command)?
         .wait_liveness_timeout_for_short_task(timeout, timeout, "JXL codestream orientation")?;
-    if !output.status.success() {
+    if !output.status.success()
+        || crate::jxl_utils::jxlinfo_reported_decode_error(&output.stderr)
+        || crate::jxl_utils::jxlinfo_reported_decode_error(&output.stdout)
+    {
         return Err(ImgQualityError::AnalysisError(format!(
             "pixel-diff: jxlinfo failed for {}: {}",
             path.display(),
@@ -469,23 +489,12 @@ fn parse_jxlinfo_info(stdout: &str) -> Result<JxlCodestreamInfo> {
             "pixel-diff: missing, duplicate or invalid JXL raw codestream dimensions".into(),
         )
     };
-    let mut headers = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("JPEG XL image, "));
-    let dimensions = headers.next().ok_or_else(invalid)?;
-    if headers.next().is_some() {
-        return Err(invalid());
-    }
-    let dimensions = dimensions.split_once(", ").ok_or_else(invalid)?.0;
-    let (width, height) = dimensions.split_once('x').ok_or_else(invalid)?;
-    let width = width.parse::<u32>().map_err(|_| invalid())?;
-    let height = height.parse::<u32>().map_err(|_| invalid())?;
-    if width == 0 || height == 0 {
-        return Err(invalid());
-    }
+    let header = crate::jxl_utils::jxlinfo_header(stdout)
+        .filter(|header| !header.animation)
+        .ok_or_else(invalid)?;
     Ok(JxlCodestreamInfo {
         orientation: parse_jxlinfo_orientation(stdout)?,
-        dimensions: (width, height),
+        dimensions: header.dimensions,
     })
 }
 
@@ -897,6 +906,9 @@ fn diff_dynamic_images(
     if tol == DiffTolerance::LossyAvif {
         return diff_lossy_avif_structure(ref_img, out_img);
     }
+    if tol == DiffTolerance::BoundedLossyJxl {
+        return diff_bounded_jxl_samples(ref_img, out_img);
+    }
     if matches!(
         tol,
         DiffTolerance::Exact | DiffTolerance::JxlPixelEquivalent
@@ -927,6 +939,52 @@ fn diff_dynamic_images(
         });
     }
 
+    Ok(PixelDiffResult::Match)
+}
+
+fn diff_bounded_jxl_samples(
+    reference: &image::DynamicImage,
+    output: &image::DynamicImage,
+) -> Result<PixelDiffResult> {
+    let color = reference.color();
+    if color != output.color() {
+        return Err(ImgQualityError::AnalysisError(format!(
+            "pixel-diff: bounded JXL proof requires matching decoded channel layout and precision ({color:?} vs {:?})",
+            output.color()
+        )));
+    }
+    if !matches!(
+        color,
+        image::ColorType::L8
+            | image::ColorType::La8
+            | image::ColorType::Rgb8
+            | image::ColorType::Rgba8
+    ) {
+        return diff_exact_samples(reference, output);
+    }
+    let channels = usize::from(color.channel_count());
+    let alpha = color.has_alpha().then_some(channels - 1);
+    let mut changed_samples = 0usize;
+    for (source, decoded) in reference
+        .as_bytes()
+        .chunks_exact(channels)
+        .zip(output.as_bytes().chunks_exact(channels))
+    {
+        let hidden = alpha.is_some_and(|a| source[a] == 0);
+        for (channel, (&expected, &actual)) in source.iter().zip(decoded).enumerate() {
+            let delta = expected.abs_diff(actual);
+            let exact = alpha == Some(channel) || hidden;
+            if delta > u8::from(!exact) {
+                return Ok(PixelDiffResult::Mismatch {
+                    max_delta: delta,
+                    channel: crate::numeric_cast::usize_to_u8_sat(channel),
+                });
+            }
+            changed_samples += usize::from(delta != 0);
+        }
+    }
+    tracing::info!(target: "orientation_pixel_diff", samples = reference.as_bytes().len(), changed_samples,
+        max_delta = u8::from(changed_samples != 0), "Final bounded JXL sample comparison passed");
     Ok(PixelDiffResult::Match)
 }
 
@@ -1339,6 +1397,51 @@ mod tests {
 
     fn rgb_image(pixel: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, 1, Rgb(pixel)))
+    }
+
+    #[test]
+    fn bounded_lossy_jxl_checks_visible_samples_alpha_hidden_color_and_precision()
+    -> anyhow::Result<()> {
+        let path = std::path::Path::new("synthetic.jxl");
+        let compare = |a: &DynamicImage, b: &DynamicImage| {
+            diff_dynamic_images(a, b, DiffTolerance::BoundedLossyJxl, path)
+        };
+        let rgba = |c| DynamicImage::ImageRgba8(ImageBuffer::from_pixel(2, 1, Rgba(c)));
+        let reference = rgba([50, 60, 70, 128]);
+        assert_eq!(
+            compare(&reference, &rgba([51, 59, 71, 128]))?,
+            PixelDiffResult::Match
+        );
+        for (a, b) in [
+            (reference.clone(), rgba([50, 60, 72, 128])),
+            (reference.clone(), rgba([50, 60, 70, 127])),
+            (rgba([50, 60, 70, 0]), rgba([51, 60, 70, 0])),
+        ] {
+            assert!(matches!(compare(&a, &b)?, PixelDiffResult::Mismatch { .. }));
+        }
+        assert!(compare(&reference, &rgb_image([50, 60, 70])).is_err());
+        let high = |c| DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([c])));
+        assert!(matches!(
+            compare(&high(1024), &high(1025))?,
+            PixelDiffResult::Mismatch { .. }
+        ));
+        assert!(
+            compare(
+                &high(257),
+                &DynamicImage::ImageLuma8(ImageBuffer::from_pixel(1, 1, Luma([1])))
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            diff_dynamic_images(
+                &reference,
+                &rgba([51, 59, 71, 128]),
+                DiffTolerance::Exact,
+                path
+            )?,
+            PixelDiffResult::Mismatch { .. }
+        ));
+        Ok(())
     }
 
     fn pattern_byte(value: u32) -> u8 {

@@ -203,7 +203,7 @@ fn prior_intents<'a>(
         .collect()
 }
 
-fn read_journal(path: &Path) -> Result<Value> {
+pub(super) fn read_journal(path: &Path) -> Result<Value> {
     let root = crate::process_lock::inspect_mfb_root_path()
         .map_err(unresolved)?
         .join("photos-native");

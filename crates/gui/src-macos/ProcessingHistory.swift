@@ -952,6 +952,31 @@ private struct CurrentCleanupInventory: Decodable {
     let directories: Int?
     let symlinks: Int?
     let other_entries: Int?
+    struct AdjacentCandidates: Decodable {
+        let state: State
+        let reason: Reason?
+        let roots, regular_files: UInt?
+        let logical_bytes: UInt64?
+
+        var valid: Bool {
+            switch state {
+            case .unknown: return reason != nil && roots == nil && regular_files == nil && logical_bytes == nil
+            case .absent: return false
+            case .observed:
+                guard reason == nil, let roots, let regular_files, let logical_bytes,
+                      roots <= 4096, regular_files <= 4096 - roots else { return false }
+                return (roots > 0 || regular_files == 0) && (regular_files > 0 || logical_bytes == 0)
+            }
+        }
+
+        var detail: String? {
+            if let roots, roots > 0, let regular_files, let logical_bytes {
+                return localized("cleanup.inventory.adjacent", String(roots), String(regular_files), String(logical_bytes))
+            }
+            return reason.map { localized("cleanup.inventory.adjacent_unmeasured", localized("cleanup.inventory.reason.\($0.rawValue)")) }
+        }
+    }
+    let adjacent_candidates: AdjacentCandidates?
 
     static func decode(_ data: Data, output: String) throws -> Self {
         guard data.count <= 64 * 1024 else { throw invalidReport() }
@@ -967,6 +992,7 @@ private struct CurrentCleanupInventory: Decodable {
     }
 
     private var valid: Bool {
+        if let adjacent_candidates, state == .unknown || !adjacent_candidates.valid { return false }
         if state == .unknown {
             return reason != nil && categories.isEmpty && directories == nil && symlinks == nil && other_entries == nil
         }
@@ -993,7 +1019,8 @@ private struct CurrentCleanupInventory: Decodable {
 
     func detail(privacy: Bool) -> String {
         switch state {
-        case .absent: return localized("cleanup.inventory.absent")
+        case .absent:
+            return [localized("cleanup.inventory.absent"), adjacent_candidates?.detail].compactMap { $0 }.joined(separator: "\n\n")
         case .unknown: return reason.map { localized("cleanup.inventory.reason.\($0.rawValue)") }
             ?? localized("cleanup.inventory.unavailable")
         case .observed: break
@@ -1009,6 +1036,7 @@ private struct CurrentCleanupInventory: Decodable {
                 .joined(separator: "\n")
         }
         lines.append(localized("cleanup.inventory.other", String(directories), String(symlinks), String(other_entries)))
+        if let adjacent = adjacent_candidates?.detail { lines.append(adjacent) }
         return lines.joined(separator: "\n\n")
     }
 }
@@ -1179,6 +1207,7 @@ private enum HistoryFileQueueScope: Int {
     case images = 1
     case media = 2
     case mediaWithXMP = 3
+    case mediaWithAAE = 4
 
     var workerScope: String { self == .images ? "planned_img_workers" : "planned_standard_media_workers" }
     var tailScope: String { self == .images ? "undispatched_standard_img_tail" : "undispatched_standard_media_tail" }
@@ -1236,12 +1265,21 @@ private struct HistoryFilePlan: Decodable {
     let queue_index: Int?
     let queue_total: Int?
     let planned_xmp: String?
+    let planned_aae: String?
     let img_fidelity: ImgFidelityPlanEvidence?
 
     // Only the explicit local diagnostic export exposes paths. These are historical observations.
     func xmpObservation() throws -> Any {
-        guard let planned_xmp, planned_xmp.utf8.count <= 64 * 1024 else { throw HistoryParseError.invalid }
-        let data = Data(planned_xmp.utf8)
+        try sidecarObservation(planned_xmp, extension: "xmp")
+    }
+
+    func aaeObservation() throws -> Any {
+        try sidecarObservation(planned_aae, extension: "aae")
+    }
+
+    private func sidecarObservation(_ witness: String?, extension ext: String) throws -> Any {
+        guard let witness, witness.utf8.count <= 64 * 1024 else { throw HistoryParseError.invalid }
+        let data = Data(witness.utf8)
         let object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         if let state = object as? String, ["absent", "ambiguous"].contains(state) { return state }
         guard let wrapper = object as? [String: Any], wrapper.count == 1, let present = wrapper["present"] as? [String: Any],
@@ -1256,9 +1294,9 @@ private struct HistoryFilePlan: Decodable {
         let name = String(decoding: mediaName, as: UTF8.self)
         let xmpName = String(decoding: sidecarName, as: UTF8.self)
         let candidate = xmpFilenameKey(xmpName, removingExtension: true)
-        guard xmpName.lowercased().hasSuffix(".xmp"), candidate != xmpFilenameKey(xmpName, removingExtension: false),
-              candidate == xmpFilenameKey(name, removingExtension: false)
-                || candidate == xmpFilenameKey(name, removingExtension: true) else { throw HistoryParseError.invalid }
+        guard xmpName.lowercased().hasSuffix("." + ext), candidate != xmpFilenameKey(xmpName, removingExtension: false),
+              candidate == xmpFilenameKey(name, removingExtension: true)
+                || (ext == "xmp" && candidate == xmpFilenameKey(name, removingExtension: false)) else { throw HistoryParseError.invalid }
         return object
     }
 
@@ -1292,8 +1330,9 @@ private struct HistoryFilePlan: Decodable {
               context.mode == "auto" || context.mode == (pipeline == "img" ? "images" : "videos"),
               run_id == context.run_id, validHistoryIdentity(invocation_id),
               !context.dry_run, target.in_place == context.in_place, source.valid, isLowercaseHexDigest(arguments_sha256),
-              (scope == .mediaWithXMP ? (try? xmpObservation()) != nil : planned_xmp == nil),
-              img_fidelity.map({ scope == .mediaWithXMP && pipeline == "img" && $0.valid }) ?? true,
+              (scope.rawValue >= 3 ? (try? xmpObservation()) != nil : planned_xmp == nil),
+              (scope == .mediaWithAAE ? (try? aaeObservation()) != nil : planned_aae == nil),
+              img_fidelity.map({ scope.rawValue >= 3 && pipeline == "img" && $0.valid }) ?? true,
               absolute(input_argument)?.utf8.elementsEqual(source.source.utf8) == true,
               [target.output_directory, target.base_directory].compactMap({ $0 }).allSatisfy({ absolute($0) != nil })
         else { return false }
@@ -1323,14 +1362,16 @@ private struct HistoryFilePlan: Decodable {
         guard launch.invocation_id == invocation_id, launch.run_id == run_id, launch.pipeline == pipeline,
               launch.plan_arguments_sha256 == arguments_sha256, Self.argumentsFingerprint(args) == arguments_sha256,
               args.first == "run", args.count > 1,
-              args[1].utf8.elementsEqual(input_argument.utf8), let index = args.lastIndex(of: "--planned-source"),
-              index + 1 < args.count,
+              args[1].utf8.elementsEqual(input_argument.utf8), let index = args.firstIndex(of: "--planned-source"),
+              index + 1 < args.count, !args[(index + 1)...].contains("--planned-source"),
               let launched = try? JSONDecoder().decode(Observation.self, from: Data(args[index + 1].utf8)),
               source.matches(launched) else { return false }
-        if let planned_xmp {
-            let flags = args.indices.filter { args[$0] == "--planned-xmp" }
-            guard flags.count == 1, let index = flags.first, index + 1 < args.count,
-                  args[index + 1].utf8.elementsEqual(planned_xmp.utf8) else { return false }
+        for (flag, witness) in [("--planned-xmp", planned_xmp), ("--planned-aae", planned_aae)] {
+            let flags = args.indices.filter { args[$0] == flag }
+            if let witness {
+                guard flags.count == 1, let index = flags.first, index + 1 < args.count,
+                      args[index + 1].utf8.elementsEqual(witness.utf8) else { return false }
+            } else if !flags.isEmpty { return false }
         }
         // The launcher writes both optional path arguments immediately after the input.
         var position = 2
@@ -1368,7 +1409,7 @@ private struct HistoryFileQueueStop: Decodable {
         guard tail.count == queue_total - first_index,
               tail.allSatisfy({ !requested.contains($0.invocation_id) && entry.workerExecutions[$0.invocation_id] == nil })
         else { return false }
-        return HistoryFilePlan.argumentsFingerprint(tail.flatMap { [$0.invocation_id, $0.arguments_sha256] + [$0.planned_xmp].compactMap { $0 } }) == tail_sha256
+        return HistoryFilePlan.argumentsFingerprint(tail.flatMap { [$0.invocation_id, $0.arguments_sha256] + [$0.planned_xmp, $0.planned_aae].compactMap { $0 } }) == tail_sha256
     }
 }
 
@@ -2135,6 +2176,13 @@ private struct HistoryEntry {
         cleanupRecoveryInvalid || outputCleanupInvalid || outputCleanups.contains(where: \.needsAttention)
             || historicalOutputCleanupInvalid || historicalOutputCleanup?.needsAttention == true
     }
+    func outputCleanupRecord() throws -> [String: Any] {
+        let historical = try historicalOutputCleanup.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+        return ["run_id": context?.run_id as Any? ?? NSNull(),
+                "state": outputCleanupInvalid ? "inconsistent" : outputCleanups.isEmpty ? "unavailable" : "recorded",
+                "receipts": outputCleanupInvalid ? [] : outputCleanups.map(\.recordedObject),
+                "historical_invalid": historicalOutputCleanupInvalid, "historical": historical ?? NSNull()]
+    }
     var hasOutputStorageAttention: Bool {
         unboundOutputStorageInvalid || !invalidOutputStorageInvocations.isEmpty
             || outputStorage.values.contains { $0.state == "failed" || !$0.capture_complete }
@@ -2683,7 +2731,7 @@ private enum HistoryStore {
                     guard current.finished == nil, current.fileQueueStop == nil, !current.contradictoryFields.contains("file_admission"),
                           !current.workerExecutionEvidenceInvalid, !current.invocationEvidenceInvalid,
                           admission.schema_version == 1, admission.state == "rejected_before_spawn", ["source_admission_changed", "source_leaf_symlink"].contains(admission.reason_code),
-                          let plan = current.filePlans[admission.invocation_id], plan.schema_version == 3,
+                          let plan = current.filePlans[admission.invocation_id], plan.schema_version >= 3,
                           let invocation = request(admission.invocation_id), plan.matches(invocation),
                           admission.run_id == invocation.run_id, admission.pipeline == invocation.pipeline,
                           current.workerExecutions[admission.invocation_id] == nil,
@@ -3367,7 +3415,10 @@ private enum HistoryStore {
              "size": nullable(value.size.map { ["scope": $0.scope, "input_bytes": nullable($0.input_bytes), "output_bytes": nullable($0.output_bytes)] })]
         }
         let finishedObject: [String: Any]? = entry.finished.map {
-            ["schema_version": $0.schema_version, "outcome": $0.outcome, "error": nullable($0.error), "output_sequence": nullable($0.output_sequence)]
+            ["schema_version": $0.schema_version, "outcome": $0.outcome, "error": nullable($0.error), "output_sequence": nullable($0.output_sequence),
+             "completed_with_file_errors": nullable($0.completed_with_file_errors),
+             "photos_quarantine_blocked": nullable($0.photos_quarantine_blocked),
+             "verification_unavailable": nullable($0.verification_unavailable?.rawValue)]
         }
         let configurations: [[String: Any]] = try entry.configSnapshots.map {
             ["pipeline": $0.pipeline, "package_version": $0.packageVersion,
@@ -3417,7 +3468,7 @@ private enum HistoryStore {
                 "listed_items": NSNull(), "reported_ignored": nullable(entry.ignoredByImageWorker), "diagnostic": error.localizedDescription]
         }
         var queue = entry.fileQueueCounts?.recordedObject(scope: entry.fileQueueScope)
-        if entry.fileQueueScope == .mediaWithXMP {
+        if let scope = entry.fileQueueScope, scope.rawValue >= 3 {
             if case .confirmed = entry.fileQueueCounts {
                 queue?["rejected_before_spawn_ids"] = entry.rejectedBeforeSpawn.sorted()
                 queue?["undispatched_tail_count"] = entry.fileQueueStop.map { $0.queue_total - $0.first_index } ?? 0
@@ -3425,6 +3476,10 @@ private enum HistoryStore {
             let orderedPlans = entry.filePlans.values.sorted { ($0.queue_index ?? 0) < ($1.queue_index ?? 0) }
             queue?["planned_xmp_by_file"] = try orderedPlans
                 .map { ["invocation_id": $0.invocation_id, "source": $0.source.source, "observation": try $0.xmpObservation()] as [String: Any] }
+            if scope == .mediaWithAAE {
+                queue?["planned_aae_by_file"] = try orderedPlans
+                    .map { ["invocation_id": $0.invocation_id, "source": $0.source.source, "observation": try $0.aaeObservation()] as [String: Any] }
+            }
             let fidelity = orderedPlans.compactMap { plan -> [String: String]? in
                 guard let observation = plan.img_fidelity else { return nil }
                 return ["invocation_id": plan.invocation_id, "source": plan.source.source,
@@ -3436,7 +3491,7 @@ private enum HistoryStore {
         let artifact: [String: Any] = ["schema_version": 2, "artifact_kind": "mfb_selected_run_diagnostic",
             "authoritative_state": false, "full_run_manifest": false,
             "exported_at": ISO8601DateFormatter().string(from: Date()), "session_id": entry.stamp,
-            "history_entry_id": entry.id, "run_id": nullable(context.run_id),
+            "history_entry_id": entry.id, "run_id": nullable(context.run_id), "display_status_key": entry.statusKey,
             "scope": ["output_start_exclusive": start, "output_end_inclusive": end, "known_end_sequence": nullable(knownEnd),
                 "end_source": entry.outputEndSource,
                 "total_output_rows": total, "retained_output_rows": retained.count, "diagnostic_log_rows": diagnosticCount,
@@ -3457,12 +3512,7 @@ private enum HistoryStore {
                 encoder.keyEncodingStrategy = .convertToSnakeCase
                 return try JSONSerialization.jsonObject(with: encoder.encode(receipt))
             }],
-            "output_cleanup": ["state": entry.outputCleanups.isEmpty ? "unavailable" : "recorded",
-                "receipts": entry.outputCleanups.map(\.recordedObject),
-                "historical_invalid": entry.historicalOutputCleanupInvalid,
-                "historical": nullable(try entry.historicalOutputCleanup.map {
-                    try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
-                })], "records": retained]
+            "output_cleanup": try entry.outputCleanupRecord(), "records": retained]
         let data = try JSONSerialization.data(withJSONObject: artifact, options: [.prettyPrinted, .sortedKeys])
         guard data.count <= maximumScanBytes else { throw HostError(message: localized("history.export.limit")) }
         guard sqlite3_exec(database, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw databaseError(database) }
@@ -5751,13 +5801,19 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             return FailureDisplayRow(path: key.sourcePath, absolutePath: key.absolutePath,
                                      reason: reason, source: key, observations: observations)
         }.sorted { $0.source!.ordering.lexicographicallyPrecedes($1.source!.ordering) }
-        let recordedPaths = Set(sourceRows.map { Data($0.path.utf8) })
+        let recordedPaths = Set(sourceRows.filter { row in
+            row.observations.contains { $0.failure.failure_phase != .sourceCleanup }
+        }.map { Data($0.path.utf8) })
+        let cleanupPaths = Set(sourceRows.filter { row in
+            row.observations.contains { $0.failure.failure_phase == .sourceCleanup }
+        }.map { Data($0.path.utf8) })
         var seenPaths = Set<Data>()
         let missingRows = paths.filter {
             let bytes = Data($0.utf8)
             return !recordedPaths.contains(bytes) && seenPaths.insert(bytes).inserted
         }.map {
-            FailureDisplayRow(path: $0, absolutePath: nil, reason: localized("history.file_failure.not_recorded"),
+            FailureDisplayRow(path: $0, absolutePath: nil, reason: localized(cleanupPaths.contains(Data($0.utf8))
+                ? "history.file_failure.failure_reason_unknown" : "history.file_failure.not_recorded"),
                               source: nil, observations: [])
         }
         let candidates = sourceRows + missingRows
@@ -5824,12 +5880,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                 + (entry.outputCleanupInvalid ? [localized("cleanup.invalid")] : [])
                 + [historicalDetails].compactMap { $0 }).joined(separator: "\n\n")
         }
-        let state = entry.outputCleanupInvalid ? "inconsistent" : entry.outputCleanups.isEmpty ? "unavailable" : "recorded"
-        let historicalObject = try entry.historicalOutputCleanup.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
-        let object: [String: Any] = ["run_id": entry.context?.run_id as Any? ?? NSNull(),
-            "state": state, "receipts": entry.outputCleanupInvalid ? [] : entry.outputCleanups.map(\.recordedObject),
-            "historical_invalid": entry.historicalOutputCleanupInvalid, "historical": historicalObject ?? NSNull()]
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let data = try JSONSerialization.data(withJSONObject: entry.outputCleanupRecord(), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         let details = entry.outputCleanupInvalid ? localized("cleanup.invalid") : entry.outputCleanups.isEmpty
             ? localized("cleanup.not_recorded") : entry.outputCleanups.map(\.detailText).joined(separator: "\n\n")
         return ([currentDetails].compactMap { $0 }
@@ -6138,11 +6189,14 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         guard let page = outputPage else { return }
         let end = page.shown == 0 ? 0 : page.firstOrdinal + Int64(page.shown) - 1
         let label = localized("history.output.range", page.firstOrdinal, end, page.total)
+        func visibleContents(_ rows: [HistoryStore.Output.Row]) -> String {
+            localized("history.output.visible_page", rows.count(where: { $0.line != nil }), page.shown)
+        }
         if privacyEnabled {
             let rows = page.rows.filter { row in
                 row.line.map { DisplayPrivacy.problemTone($0) != nil } ?? true
             }
-            detail.string = label + "\n" + localized("privacy.display.output_notice") + "\n\n"
+            detail.string = label + "\n" + visibleContents(rows) + "\n" + localized("privacy.display.output_notice") + "\n\n"
                 + rows.map { $0.line.flatMap(OutputCleanupReceipt.privateLogDetail) ?? $0.text }.joined(separator: "\n")
         } else if outputFilter.selectedSegment == 1 {
             let groups = page.diagnosticGroups
@@ -6156,7 +6210,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             detail.string = label + "\n" + localized("history.output.diagnostic_groups", count, groups.count)
                 + "\n" + localized("history.output.diagnostics_note") + "\n\n" + sections.joined(separator: "\n\n")
         } else {
-            detail.string = label + "\n" + localized("history.output.visible_page", page.shown, page.shown)
+            detail.string = label + "\n" + visibleContents(page.rows)
                 + "\n\n" + page.rows.map(\.text).joined(separator: "\n")
         }
         detail.scrollToBeginningOfDocument(nil)
@@ -6694,6 +6748,24 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
               let cell = tableView(failedTable, viewFor: failedTable.tableColumns[1], row: 0) as? NSTableCellView,
               cell.textField?.accessibilityLabel() == failureDisplayRows[0].reason else {
             throw HostError(message: "Cleanup issue was presented as a failed conversion or lost its phase")
+        }
+    }
+
+    fileprivate func validateCleanupDoesNotExplainFailureForSelfTest(_ entry: HistoryEntry, issues: HistoryStore.BatchIssues) throws {
+        entries = [entry]
+        filter.selectedSegment = 0
+        applyFilter()
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        batchIssueResult = issues
+        detailMode.selectedSegment = 2
+        detailModeChanged()
+        guard let cleanup = issues.fileFailures.first, cleanup.failure_phase == .sourceCleanup,
+              entry.summary?.img.failed == 1,
+              failureDisplayRows.contains(where: { $0.path == cleanup.source_path && $0.source != nil
+                  && $0.observations.first?.failure.failure_phase == .sourceCleanup }),
+              failureDisplayRows.contains(where: { $0.path == cleanup.source_path && $0.source == nil
+                  && $0.reason == localized("history.file_failure.failure_reason_unknown") }) else {
+            throw HostError(message: "Cleanup evidence concealed an independently unrecorded file failure")
         }
     }
 
@@ -7580,6 +7652,23 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         guard detail.string.contains(phase), detail.string.contains("ERR: " + repeated), outputPage?.shown == 3 else {
             throw HostError(message: "All output did not retain the original diagnostic and phase records")
         }
+        let unreadable = localized("history.output.row_issue", Int64(4))
+        let rowsWithGap = groupedRows + [HistoryStore.Output.Row(sequence: 4, text: unreadable, diagnostic: true, pipeline: nil, line: nil)]
+        outputPage = HistoryStore.Output(rows: rowsWithGap, total: 100, upper: 100, firstOrdinal: 1, issues: [unreadable])
+        renderOutput()
+        guard detail.string.contains(localized("history.output.visible_page", 3, 4)), detail.string.contains(unreadable) else {
+            throw HostError(message: "An unreadable row was counted as displayed content")
+        }
+        let previousPrivacy = preferences.object(forKey: DisplayPrivacy.preferenceKey)
+        preferences.set(true, forKey: DisplayPrivacy.preferenceKey)
+        renderOutput()
+        let privateText = detail.string
+        if let previousPrivacy { preferences.set(previousPrivacy, forKey: DisplayPrivacy.preferenceKey) }
+        else { preferences.removeObject(forKey: DisplayPrivacy.preferenceKey) }
+        guard privateText.contains(localized("history.output.visible_page", 2, 4)),
+              privateText.contains(unreadable), !privateText.contains(phase) else {
+            throw HostError(message: "Private history counted a hidden or unreadable row as displayed content")
+        }
         outputPage = previousPage
         outputFilter.selectedSegment = 1
         outputFilterChanged()
@@ -7923,10 +8012,45 @@ func runProcessingHistorySelfTests() throws {
                 .replacingOccurrences(of: "confirmed_lossless", with: "jpeg_reconstruction")
             try require(try parsed([ctx, wrongFidelity]).entries[0].fileQueueCounts == .invalid,
                 "A JPEG reconstruction plan was accepted for a PNG header")
+            let duplicate = args + ["--planned-source", sourceJSON, "--planned-xmp", present]
+            let duplicateHash = HistoryFilePlan.argumentsFingerprint(duplicate)
+            let duplicateRequest = try payload("MFB_HISTORY_INVOCATION", invocation.merging(
+                ["arguments": duplicate, "plan_arguments_sha256": duplicateHash]) { _, new in new })
+            try require(try parsed([ctx, v3(present, arguments: duplicate), duplicateRequest]).entries[0].invocationEvidenceInvalid,
+                "Duplicate source proof accepted")
             let legacy = try parsed([ctx, v2First]).entries[0]
             try require(legacy.filePlans["call-1"]?.img_fidelity == nil, "Legacy file plan invented fidelity evidence")
             try require(legacy.filePlans["call-1"]?.planned_xmp == nil,
                 "Legacy file plan invented an XMP observation")
+            let aaePath = "/synthetic/input/A.AAE"
+            let aaeSource = observation.merging(["source": aaePath, "resolved": aaePath]) { _, new in new }
+            let aaePresent = String(decoding: try JSONSerialization.data(withJSONObject: ["present": aaeSource]), as: UTF8.self)
+            for aae in [#""absent""#, #""ambiguous""#, aaePresent] {
+                let workerArgs = args + ["--planned-xmp", present, "--planned-aae", aae]
+                let fp = HistoryFilePlan.argumentsFingerprint(workerArgs)
+                let v4 = try payload("MFB_HISTORY_FILE_PLAN", firstPlan.merging(["schema_version": 4, "queue_total": 1,
+                    "planned_xmp": present, "planned_aae": aae, "arguments_sha256": fp]) { _, new in new })
+                let request = try payload("MFB_HISTORY_INVOCATION", invocation.merging(["arguments": workerArgs, "plan_arguments_sha256": fp]) { _, new in new })
+                let tail = HistoryFilePlan.argumentsFingerprint(["call-1", fp, present, aae])
+                let stop = try payload("MFB_HISTORY_FILE_QUEUE_STOP", closure.merging(["schema_version": 4, "queue_total": 1,
+                    "first_index": 0, "scope": "undispatched_standard_media_tail", "tail_sha256": tail]) { _, new in new })
+                try require(try parsed([ctx, v4, request]).entries[0].issues.isEmpty
+                    && parsed([ctx, v4, stop]).entries[0].fileQueueCounts == .confirmed(total: 1, started: 0, notStarted: 1, unknown: 0),
+                    "Matching AAE witness or queue digest rejected")
+                let fakeStop = stop.replacingOccurrences(of: tail, with: HistoryFilePlan.argumentsFingerprint(["call-1", fp, present]))
+                try require(try parsed([ctx, v4, fakeStop]).entries[0].fileQueueCounts == .invalid,
+                    "AAE-free queue receipt accepted")
+                let changed = try payload("MFB_HISTORY_FILE_PLAN", firstPlan.merging(["schema_version": 4, "queue_total": 1,
+                    "planned_xmp": present, "planned_aae": aae == #""absent""# ? #""ambiguous""# : #""absent""#,
+                    "arguments_sha256": fp]) { _, new in new })
+                try require(try parsed([ctx, changed, request]).entries[0].invocationEvidenceInvalid,
+                    "Substituted AAE accepted")
+            }
+            let wrongAAE = aaePresent.replacingOccurrences(of: "A.AAE", with: "a.png.AAE")
+            let invalidAAE = try payload("MFB_HISTORY_FILE_PLAN", firstPlan.merging(["schema_version": 4, "queue_total": 1,
+                "planned_xmp": present, "planned_aae": wrongAAE]) { _, new in new })
+            try require(try parsed([ctx, invalidAAE]).entries[0].fileQueueCounts == .invalid,
+                "Media-name-appended AAE accepted")
         }
         let unplannedVideo = try payload("MFB_HISTORY_INVOCATION", invocation.filter { $0.key != "plan_arguments_sha256" }
             .merging(["pipeline": "vid", "invocation_id": "video-without-plan"]) { _, new in new })
@@ -8872,6 +8996,19 @@ func runProcessingHistorySelfTests() throws {
             return try CurrentCleanupInventory.decode(data, output: inventoryPath)
         }
         let inventoryFixture = try inventory()
+        let adjacent = try inventory(["adjacent_candidates": ["state": "observed", "roots": 2,
+                                      "regular_files": 3, "logical_bytes": 45]])
+        try require(adjacent.detail(privacy: true).contains(localized("cleanup.inventory.adjacent", "2", "3", "45")),
+                    "Unbound adjacent candidates lost their separate logical size")
+        let absent = try inventory(["state": "absent", "categories": inventoryGroups.map {
+            ["category": $0["category"]!, "files": 0, "bytes": 0, "sample": [], "sample_truncated": false] as [String: Any]
+        }, "directories": 0, "symlinks": 0, "other_entries": 0,
+            "adjacent_candidates": ["state": "observed", "roots": 1, "regular_files": 1, "logical_bytes": 7]])
+        try require(absent.detail(privacy: true) == localized("cleanup.inventory.absent") + "\n\n"
+                    + localized("cleanup.inventory.adjacent", "1", "1", "7"), "Absent output hid adjacent staging observations")
+        try require((try? inventory(["adjacent_candidates": ["state": "observed", "roots": 0,
+                                  "regular_files": 1, "logical_bytes": 45]])) == nil,
+                    "Accepted adjacent file bytes without an observed staging directory")
         let privateInventory = inventoryFixture.detail(privacy: true)
         let owned = localized("cleanup.inventory.category.regenerable_owned")
         try require(privateInventory.contains(localized("cleanup.inventory.group", owned, "1", "13"))
@@ -9697,6 +9834,36 @@ func runProcessingHistorySelfTests() throws {
     var outputContext: [String: Any] = ["schema_version": 1, "inputs": ["/synthetic/input"], "mode": "fast-img",
         "dry_run": false, "in_place": false, "shortest_path": false, "version": "0.12.0", "retry": true,
         "resume": false, "no_resume": false, "output_sequence": 0]
+    do {
+        let dir = directory.appendingPathComponent("terminal-export")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let context = try payload("MFB_HISTORY_CONTEXT", outputContext.merging(["run_id": "terminal-test",
+            "output": "/synthetic/output", "shortest_path": true]) { _, new in new })
+        let cleanup = try payload("MFB_HISTORY_OUTPUT_CLEANUP", ["schema_version": 1, "run_id": "terminal-test",
+            "output_path": "/synthetic/output", "outcome": "verification_blocked", "error": NSNull()])
+        let cases: [(String, [String: Any])] = [("file-errors", ["completed_with_file_errors": true]),
+            ("quarantine", ["photos_quarantine_blocked": 4]), ("unavailable", ["verification_unavailable": "checkpoint"]),
+            ("older", [:])]
+        try writeDatabase(try cases.map { stamp, fields in
+            let terminal: [String: Any] = ["schema_version": 1, "run_id": "terminal-test", "outcome": "failed",
+                "output_sequence": 0, "error": "synthetic terminal failure"]
+            return (stamp, [context, cleanup, try payload("MFB_HISTORY_FINISHED", terminal.merging(fields) { _, new in new })])
+        }, schema: 3, destination: dir.appendingPathComponent("history.sqlite3"))
+        let loaded = try HistoryStore.load(directory: dir)
+        try require(loaded.entries.count == cases.count, "Missing cold terminal export fixtures")
+        for entry in loaded.entries {
+            let document = try JSONSerialization.jsonObject(with: HistoryStore.diagnosticArtifact(for: entry)) as? [String: Any]
+            let finished = document?["finished"] as? [String: Any]
+            let storedCleanup = document?["output_cleanup"] as? [String: Any]
+            try require(document?["display_status_key"] as? String == entry.statusKey
+                && storedCleanup?["state"] as? String == "recorded"
+                && (entry.stamp == "file-errors" ? finished?["completed_with_file_errors"] as? Bool == true : finished?["completed_with_file_errors"] is NSNull)
+                && (entry.stamp == "quarantine" ? finished?["photos_quarantine_blocked"] as? Int == 4 : finished?["photos_quarantine_blocked"] is NSNull)
+                && (entry.stamp == "unavailable" ? finished?["verification_unavailable"] as? String == "checkpoint"
+                    && entry.statusKey == "result.independent_verification.title" : finished?["verification_unavailable"] is NSNull),
+                "Cold history and diagnostic export disagreed on terminal evidence for \(entry.stamp)")
+        }
+    }
     let firstContext = try payload("MFB_HISTORY_CONTEXT", outputContext)
     outputContext["output_sequence"] = 1
     let secondContext = try payload("MFB_HISTORY_CONTEXT", outputContext)
@@ -10360,6 +10527,21 @@ func runProcessingHistorySelfTests() throws {
     try require(cleanupIssues.fileFailures.contains(where: { $0 == cleanupFailure })
                 && cleanupEntry.summary?.img.failed == 1,
                 "Reopening history lost the file-linked cleanup failure or changed conversion counts")
+    let cleanupOnlyFailureEnd = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed",
+        "error": "synthetic", "run_id": "run-synthetic-1", "output_sequence": 1])
+    try writeDatabase([("file-reasons", [identityContextLine, identityLaunchLine, identitySummaryLine, cleanupOnlyFailureEnd])], schema: 2)
+    var cleanupOnlyDB: OpaquePointer?
+    guard sqlite3_open_v2(databaseURL.path, &cleanupOnlyDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+          let cleanupOnlyDB else { throw HostError(message: "Synthetic cleanup/failure database open failed") }
+    try insertFailureLines([cleanupLine], into: cleanupOnlyDB)
+    sqlite3_close(cleanupOnlyDB)
+    guard let cleanupOnlyEntry = try HistoryStore.load(directory: directory).entries.first(where: { $0.stamp == "file-reasons" }) else {
+        throw HostError(message: "Synthetic cleanup/failure history was not found")
+    }
+    let cleanupOnlyIssues = try HistoryStore.batchIssues(for: cleanupOnlyEntry)
+    try MainActor.assumeIsolated {
+        try ProcessingHistoryPanel(directory: directory).validateCleanupDoesNotExplainFailureForSelfTest(cleanupOnlyEntry, issues: cleanupOnlyIssues)
+    }
     var successfulCleanupSummary = identitySummary
     successfulCleanupSummary["img"] = media
     successfulCleanupSummary["failed_files"] = []

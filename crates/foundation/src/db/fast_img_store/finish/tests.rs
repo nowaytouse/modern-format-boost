@@ -18,7 +18,7 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
     let source = root.join("source");
     std::fs::create_dir(&source)?;
     let input = source.join("retained.jpg");
-    std::fs::write(&input, b"synthetic retained source")?;
+    std::fs::write(&input, [0xAB; 128])?;
     let observed = DiscoveredSource::from_metadata(&input, &std::fs::metadata(&input)?)?;
     let source_hash = observed.content_blake3();
     let xmp = if journaled {

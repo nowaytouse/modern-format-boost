@@ -923,36 +923,27 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
     })
 }
 
-/// Build the structured session summary without conflating counts with integrity proof.
-pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
+/// Byte measurements for conversions in this run, shared by the live and archived summaries.
+pub fn converted_size_receipt(
+    summary: &PipelineSummary,
+) -> Option<(&'static str, ProcessorByteTotals)> {
     let active = [
         (&summary.img, summary.has_image_stats()),
         (&summary.vid, summary.has_video_stats()),
     ];
-    let size_invalid = active
-        .iter()
-        .any(|(stats, enabled)| *enabled && stats.converted_bytes_invalid);
-    let size = (summary
+    if summary.img.converted_bytes_invalid || summary.vid.converted_bytes_invalid {
+        return None;
+    }
+    let fast = summary
         .fast_img_session_converted
         .is_some_and(|count| count > 0)
         && (summary.fast_img_session_source_bytes.is_some()
-            || summary.fast_img_session_output_bytes.is_some()))
-    .then(|| {
-        serde_json::json!({
-            "scope": if summary.has_video_stats() && !summary.has_image_stats() { "converted_this_run" } else { "fast_img_converted_this_run" },
-            "input_bytes": summary.fast_img_session_source_bytes,
-            "output_bytes": summary.fast_img_session_output_bytes,
-        })
-    })
-    .or_else(|| {
-        if size_invalid
-            || !active
-                .iter()
-                .any(|(stats, enabled)| *enabled && stats.converted_bytes.is_some())
-        {
-            return None;
-        }
-        let bytes = active
+            || summary.fast_img_session_output_bytes.is_some());
+    let bytes = if active
+        .iter()
+        .any(|(stats, enabled)| *enabled && stats.converted_bytes.is_some())
+    {
+        active
             .iter()
             .filter(|(_, enabled)| *enabled)
             .map(|(stats, _)| {
@@ -960,13 +951,39 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
                     .converted_bytes
                     .unwrap_or_else(ProcessorByteTotals::unknown)
             })
-            .reduce(ProcessorByteTotals::merge)?;
-        let supported = |value: Option<u64>| value.filter(|bytes| i64::try_from(*bytes).is_ok());
-        Some(serde_json::json!({
-            "scope": "converted_this_run",
-            "input_bytes": supported(bytes.input_bytes),
-            "output_bytes": supported(bytes.output_bytes),
-        }))
+            .reduce(ProcessorByteTotals::merge)?
+    } else if fast {
+        ProcessorByteTotals {
+            input_bytes: summary.fast_img_session_source_bytes,
+            output_bytes: summary.fast_img_session_output_bytes,
+        }
+    } else {
+        return None;
+    };
+    let scope = if fast && !summary.has_video_stats() {
+        "fast_img_converted_this_run"
+    } else {
+        "converted_this_run"
+    };
+    let supported = |value: Option<u64>| value.filter(|bytes| i64::try_from(*bytes).is_ok());
+    Some((
+        scope,
+        ProcessorByteTotals {
+            input_bytes: supported(bytes.input_bytes),
+            output_bytes: supported(bytes.output_bytes),
+        },
+    ))
+}
+
+/// Build the structured session summary without conflating counts with integrity proof.
+pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
+    let size_invalid = summary.img.converted_bytes_invalid || summary.vid.converted_bytes_invalid;
+    let size = converted_size_receipt(summary).map(|(scope, bytes)| {
+        serde_json::json!({
+            "scope": scope,
+            "input_bytes": bytes.input_bytes,
+            "output_bytes": bytes.output_bytes,
+        })
     });
     serde_json::json!({
         "schema_version": 1,

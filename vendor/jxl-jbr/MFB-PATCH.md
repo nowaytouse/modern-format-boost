@@ -7,6 +7,10 @@ The upstream MIT and Apache-2.0 licenses are included without modification.
 
 ## Changes
 
+- The JPEG comment writer emits the marker prefix once. The JBRD comment
+  record already contains the marker code, length and payload. Its recorded
+  length is checked before writing. The regression covers multiple comments,
+  an empty comment and binary payload bytes.
 - `Cargo.toml` is normalized for use outside the upstream workspace. Its sibling
   crates retain the upstream Git source; the repository's `Cargo.lock` fixes their
   revisions. No new codec implementation or dependency is introduced.

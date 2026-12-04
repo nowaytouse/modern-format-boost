@@ -10,7 +10,7 @@ use crate::mfb_sqlite_store::{self, NS_PATH_TREE};
 pub(crate) use crate::mfb_sqlite_store::{PathTreeLookup, PathTreeMissReason};
 
 /// Path-tree snapshot schema version (bump when snapshot semantics change).
-pub const PATH_TREE_SCHEMA_VERSION: u32 = 4;
+pub const PATH_TREE_SCHEMA_VERSION: u32 = 5;
 
 fn schema_i32(schema_version: u32) -> Result<i32> {
     i32::try_from(schema_version)
@@ -173,20 +173,24 @@ mod tests {
     }
 
     #[test]
-    fn file_identity_schema_retires_directory_only_cache_keys() {
+    fn path_tree_schema_retires_older_file_identity_and_media_routing_keys() {
         let temporary = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temporary.path()).unwrap();
-        let mut retired = blake3::Hasher::new_derive_key("MFB path-tree cache identity v3");
-        retired.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
-        retired.update(blake3::hash(b"image").as_bytes());
-        retired.update(&[1]);
-        retired.update(&3_u32.to_le_bytes());
-        retired.update(blake3::hash(b"png").as_bytes());
-        assert_eq!(PATH_TREE_SCHEMA_VERSION, 4);
-        assert_ne!(
-            path_tree_cache_key(&root, &["png"], true, "image"),
-            retired.finalize().to_hex().to_string(),
-        );
+        for (context, version) in [
+            ("MFB path-tree cache identity v3", 3_u32),
+            ("MFB path-tree cache identity v4", 4),
+        ] {
+            let mut retired = blake3::Hasher::new_derive_key(context);
+            retired.update(blake3::hash(root.as_os_str().as_encoded_bytes()).as_bytes());
+            retired.update(blake3::hash(b"image").as_bytes());
+            retired.update(&[1]);
+            retired.update(&version.to_le_bytes());
+            retired.update(blake3::hash(b"webp").as_bytes());
+            assert_ne!(
+                path_tree_cache_key(&root, &["webp"], true, "image"),
+                retired.finalize().to_hex().to_string()
+            );
+        }
     }
 
     #[test]

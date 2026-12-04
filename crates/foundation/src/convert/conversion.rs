@@ -2588,7 +2588,7 @@ fn audit_orientation_pixel_verification_for_delivery(
                 return Err(std::io::Error::new(
                     kind,
                     crate::UnifiedError::conversion_error(format!(
-                        "{message} Strict JXL delivery requires exact decoded samples; changed samples need a separately validated lossy acceptance contract."
+                        "{message} This JXL delivery requires exact decoded samples."
                     )),
                 ));
             }
@@ -3617,6 +3617,11 @@ pub fn input_file_is_symlink(input: &Path) -> std::io::Result<bool> {
 /// # Errors
 /// Returns an error message if validation fails.
 pub fn validate_input_file(input: &Path) -> Result<(), String> {
+    open_validated_input(input).map(drop)
+}
+
+pub(crate) fn open_validated_input(input: &Path) -> Result<fs::File, String> {
+    use crate::infra::static_logs::messages;
     crate::path_validator::validate_path(input).map_err(|e| e.to_string())?;
 
     if input.to_str().is_none() {
@@ -3626,16 +3631,20 @@ pub fn validate_input_file(input: &Path) -> Result<(), String> {
         );
     }
 
-    // Check if path exists
-    if !input.exists() {
-        return Err(
-            crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_EXIST
-                .replace("{}", &input.display().to_string()),
-        );
-    }
-
-    // Check if it's a symbolic link (security risk)
-    if input_file_is_symlink(input).map_err(|error| error.to_string())? {
+    let read_error = |error: std::io::Error| {
+        format!(
+            "{} ({error})",
+            messages::MSG_CONVERSION_VALIDATE_READ.replace("{}", &input.display().to_string())
+        )
+    };
+    let metadata = fs::symlink_metadata(input).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            messages::MSG_CONVERSION_VALIDATE_EXIST.replace("{}", &input.display().to_string())
+        } else {
+            read_error(error)
+        }
+    })?;
+    if metadata.file_type().is_symlink() {
         return Err(
             crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_SYMLINK
                 .replace("{}", &input.display().to_string()),
@@ -3643,23 +3652,14 @@ pub fn validate_input_file(input: &Path) -> Result<(), String> {
     }
 
     // Check if it's a regular file
-    if !input.is_file() {
+    if !metadata.is_file() {
         return Err(
             crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_REGULAR
                 .replace("{}", &input.display().to_string()),
         );
     }
 
-    // Check if file is readable by attempting to open it
-    if let Err(e) = fs::File::open(input) {
-        return Err(
-            crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_READ
-                .replacen("{}", &input.display().to_string(), 1)
-                .replacen("{}", &e.to_string(), 1),
-        );
-    }
-
-    Ok(())
+    crate::io_utils::open_regular_input_leaf(input).map_err(read_error)
 }
 
 /// Validate output path for conversion.
@@ -4713,7 +4713,7 @@ mod tests {
             (
                 "lossy-distance",
                 &source,
-                Some("separately validated lossy acceptance contract"),
+                Some("requires exact decoded samples"),
                 false,
                 "8",
             ),
@@ -4866,6 +4866,55 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("newline path should be rejected before filesystem access"));
         assert!(err.contains("PATH SECURITY ERROR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_validation_preserves_directory_aliases_and_refuses_special_leaves()
+    -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("media");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("image"), b"synthetic")?;
+        let alias = root.path().join("alias");
+        symlink(&directory, &alias)?;
+        let file = open_validated_input(&alias.join("image")).map_err(anyhow::Error::msg)?;
+        // SAFETY: F_GETFL only reads flags from this live descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        let link = alias.join("link");
+        symlink("image", &link)?;
+        assert!(
+            validate_input_file(&link)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+        fs::remove_file(directory.join("image"))?;
+        assert!(
+            validate_input_file(&link)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+        assert!(
+            validate_input_file(&alias.join("absent"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let fifo = directory.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(
+            validate_input_file(&fifo)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

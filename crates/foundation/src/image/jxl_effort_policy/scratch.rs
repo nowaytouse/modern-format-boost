@@ -550,8 +550,11 @@ impl EmptyOnlyScratch {
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 impl Drop for EmptyOnlyScratch {
     fn drop(&mut self) {
-        if !self.cleanup_attempted {
-            let _ = std::fs::remove_dir(&self.path);
+        if !self.cleanup_attempted
+            && let Err(error) = std::fs::remove_dir(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(kind = ?error.kind(), "JPEG search scratch retained after interruption");
         }
     }
 }

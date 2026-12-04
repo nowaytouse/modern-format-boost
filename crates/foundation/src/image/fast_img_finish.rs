@@ -161,6 +161,84 @@ pub fn inspect_saved_photos_originals(marker: &WorkingCopyMarker) -> Result<usiz
     })
 }
 
+/// Count only current source paths whose recorded delivery was reverified in Photos.
+/// This lower bound is an observation, not permission to delete or reuse anything.
+pub fn inspect_saved_photos_overlap(
+    marker: &WorkingCopyMarker,
+    input: &Path,
+) -> Result<(usize, Option<usize>)> {
+    let verified = inspect_saved_photos_originals(marker)?;
+    let count = crate::fast_img_store::read_admission_plan(marker)
+        .map_err(anyhow::Error::from)
+        .and_then(|admissions| count_current_recorded_sources(marker, input, admissions.as_ref()))
+        .inspect_err(|_| tracing::debug!("Current source overlap could not be established"))
+        .ok();
+    ensure!(
+        crate::fast_img_store::read_marker(&marker.working_copy)? == *marker,
+        "saved task changed during overlap preview"
+    );
+    Ok((verified, count))
+}
+
+fn count_current_recorded_sources(
+    marker: &WorkingCopyMarker,
+    input: &Path,
+    admissions: Option<&crate::fast_img_store::FastImgAdmissionPlan>,
+) -> Result<usize> {
+    use crate::fast_img_store::FastImgAdmissionRoute::{Original, Primary};
+    let input = input.canonicalize()?;
+    let root = marker.src_dir.canonicalize()?;
+    ensure!(root == marker.src_dir, "saved source root changed identity");
+    ensure!(
+        input == root || input.starts_with(&root),
+        "preview input changed scope"
+    );
+    let mut observations = Vec::new();
+    let primary = marker
+        .blake3_log
+        .iter()
+        .map(|(path, entry)| (path, &entry.src, Primary));
+    let original = marker
+        .tier2_imported_assets
+        .iter()
+        .map(|asset| (&asset.rel_path, &asset.blake3, Original));
+    for (source, hash, route) in primary.chain(original) {
+        ensure!(
+            route != Original || !marker.blake3_log.contains_key(source),
+            "ambiguous source delivery routes"
+        );
+        // Old tasks can still have fully verified receipts and source hashes without an admission plan.
+        if let Some(plan) = admissions
+            && !plan
+                .get(source)
+                .is_some_and(|entry| entry.route == route && &entry.source_blake3 == hash)
+        {
+            continue;
+        }
+        let path = root.join(relative(source)?);
+        if !path.starts_with(&input) {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() || path.canonicalize()? != path
+        {
+            continue;
+        }
+        let observed = DiscoveredSource::from_metadata(&path, &metadata)?;
+        if observed.content_blake3() == *hash {
+            observations.push((path, PlannedSource::encode(&observed)?));
+        }
+    }
+    for (path, claim) in &observations {
+        PlannedSource::verify(claim, path)?;
+    }
+    Ok(observations.len())
+}
+
 pub(super) fn inspect_saved_photos_originals_with(
     marker: &WorkingCopyMarker,
     mut active_library: impl FnMut(&Path) -> super::Result<()>,
@@ -342,7 +420,9 @@ fn verify_output_photos_custody_with(
             "output custody contains a duplicate output path"
         );
         match fs::symlink_metadata(&candidate.path) {
-            Ok(_) => observe_file(&candidate.path, &candidate.blake3, &mut Vec::new())?,
+            Ok(_) => {
+                observe_file(&candidate.path, &candidate.blake3, &mut Vec::new())?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("inspect output custody local file"),
         }
@@ -541,7 +621,7 @@ fn observe_file(
     path: &Path,
     expected: &str,
     observations: &mut Vec<(PathBuf, String)>,
-) -> Result<()> {
+) -> Result<u64> {
     let metadata = fs::symlink_metadata(path).context("inspect finish-only verified resource")?;
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() > 0,
@@ -553,7 +633,7 @@ fn observe_file(
         "finish-only complete resource BLAKE3 differs from the recorded output"
     );
     observations.push((path.to_path_buf(), PlannedSource::encode(&observed)?));
-    Ok(())
+    Ok(observed.bytes())
 }
 
 fn primary_xmp_custody(
@@ -699,12 +779,12 @@ fn verify_with_progress(
         let expected = expected_outputs
             .get(rel)
             .context("finish-only output escaped its inventory")?;
-        observe_file(&path, expected, &mut observations)?;
+        let bytes = observe_file(&path, expected, &mut observations)?;
         ensure!(
             !quarantined(&path, None)?,
             "finish-only output is quarantined"
         );
-        artifacts.insert(rel.clone(), path);
+        artifacts.insert(rel.clone(), (path, bytes));
     }
     let (primary_count, original_count) = match context.requested_delivery() {
         FailedRetryDeliveryIntent::Local => {
@@ -795,7 +875,7 @@ fn verify_with_progress(
                     !super::fast_img_require_icloud_upload_proof() || probe.incloud == Some(true),
                     "finish-only requested iCloud proof is unavailable"
                 );
-                observe_file(&probe.path, resource.expected_hash(), &mut observations)?;
+                let bytes = observe_file(&probe.path, resource.expected_hash(), &mut observations)?;
                 ensure!(
                     !quarantined(&probe.path, Some((library, resource)))?,
                     "finish-only Photos original is quarantined"
@@ -803,7 +883,7 @@ fn verify_with_progress(
                 if let Some(rel) = output_rel {
                     artifacts
                         .entry(rel.to_path_buf())
-                        .or_insert_with(|| probe.path.clone());
+                        .or_insert_with(|| (probe.path.clone(), bytes));
                 }
                 progress(index + 1, total);
             }
@@ -821,7 +901,7 @@ fn verify_with_progress(
                 .as_deref()
                 .context("finish-only output identity disappeared")?,
         )?;
-        let artifact = artifacts
+        let (artifact, output_bytes) = artifacts
             .get(out)
             .context("finish-only output has no current complete-byte custody")?;
         ensure!(
@@ -834,6 +914,21 @@ fn verify_with_progress(
             .admissions()
             .get(source)
             .context("finish-only output lost its admitted source")?;
+        let source_bytes = PlannedSource::admitted_file_bytes(
+            &admission.claim,
+            &marker.src_dir.join(source),
+            &entry.src,
+        )?;
+        let tolerance = marker
+            .processing_contract
+            .as_ref()
+            .context("finish-only output has no saved size policy")?
+            .size_tolerance_bytes;
+        let policy = crate::exploration_policy::SizePolicy::from_growth_budget(tolerance);
+        ensure!(
+            policy.fits_saved_file(*output_bytes, source_bytes, entry.src == entry.out),
+            "finish-only output exceeds the saved size policy ({output_bytes} output bytes, {source_bytes} admitted bytes)"
+        );
         primary_xmp_custody(marker, admission, artifact, &entry.out)?;
     }
     for (path, claim) in observations {
@@ -900,7 +995,7 @@ mod tests {
         let source = root.join(format!("source-{name}"));
         fs::create_dir(&source)?;
         let source = source.canonicalize()?;
-        let source_bytes = b"synthetic admitted JPEG source";
+        let source_bytes = &[0x6A; 128];
         for (stem, _) in media {
             fs::write(source.join(format!("{stem}.jpg")), source_bytes)?;
         }
@@ -1533,6 +1628,123 @@ mod tests {
         fs::write(&output, &fixture.bytes)?;
         fs::create_dir(&fixture.marker.src_dir)?;
         assert!(verify_failed_retry_finish(&fixture.snapshot).is_err());
+        fs::remove_dir(&fixture.marker.src_dir)?;
+
+        // A matching digest and historical passing Gate do not authorize an oversized output.
+        let mut oversized = fixture.bytes;
+        oversized.resize(129, 0);
+        fs::write(&output, &oversized)?;
+        let mut marker = fixture.marker;
+        marker.blake3_log.get_mut("a.jpg").unwrap().out =
+            blake3::hash(&oversized).to_hex().to_string();
+        write_marker_atomic(&marker)?;
+        let snapshot = crate::fast_img_store::inspect_failed_retry_finish(&marker.working_copy)?
+            .context("missing saved attempt")?;
+        let error = verify_failed_retry_finish(&snapshot).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("129 output bytes, 128 admitted bytes"),
+            "{error:#}"
+        );
+        assert_eq!(
+            crate::pipeline::verification::read_marker(&marker.working_copy)?,
+            marker
+        );
+        assert_eq!(fs::read(&output)?, oversized);
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_counts_only_unchanged_recorded_source_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::create_dir(&source)?;
+        let first = source.join("a.jpg");
+        let second = source.join("b.jpg");
+        fs::write(&first, b"source a")?;
+        fs::write(&second, b"source b")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), root.join("output"), 2);
+        for (name, bytes) in [("a.jpg", &b"source a"[..]), ("b.jpg", &b"source b"[..])] {
+            marker.blake3_log.insert(
+                name.into(),
+                Blake3Entry {
+                    src: blake3::hash(bytes).to_hex().to_string(),
+                    out: blake3::hash(b"output").to_hex().to_string(),
+                    out_rel: Some(format!("{name}.jxl")),
+                    library_asset: None,
+                },
+            );
+        }
+        let mut admissions: crate::fast_img_store::FastImgAdmissionPlan = marker
+            .blake3_log
+            .iter()
+            .map(|(path, entry)| {
+                (
+                    path.clone(),
+                    crate::fast_img_store::FastImgSourceAdmission {
+                        source_blake3: entry.src.clone(),
+                        route: crate::fast_img_store::FastImgAdmissionRoute::Primary,
+                        xmp: None,
+                        aae: None,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            count_current_recorded_sources(&marker, &source, Some(&admissions))?,
+            2
+        );
+        assert_eq!(
+            count_current_recorded_sources(&marker, &first, Some(&admissions))?,
+            1
+        );
+        admissions.get_mut("b.jpg").unwrap().source_blake3 =
+            blake3::hash(b"different manifest").to_hex().to_string();
+        assert_eq!(
+            count_current_recorded_sources(&marker, &source, Some(&admissions))?,
+            1
+        );
+        admissions.get_mut("b.jpg").unwrap().source_blake3 =
+            blake3::hash(b"source b").to_hex().to_string();
+        fs::write(&second, b"changed")?;
+        assert_eq!(
+            count_current_recorded_sources(&marker, &source, Some(&admissions))?,
+            1
+        );
+        fs::remove_file(&first)?;
+        assert_eq!(
+            count_current_recorded_sources(&marker, &source, Some(&admissions))?,
+            0
+        );
+        let group = source.join("group");
+        fs::create_dir(&group)?;
+        let original = group.join("original.webp");
+        fs::write(&original, b"synthetic original")?;
+        let source_hash = blake3::hash(b"synthetic original").to_hex().to_string();
+        marker.tier2_imported_assets.push(LibraryAssetRecord {
+            rel_path: "group/original.webp".into(),
+            blake3: source_hash.clone(),
+            library_blake3: Some(blake3::hash(b"enriched copy").to_hex().to_string()),
+            ..Default::default()
+        });
+        assert_eq!(count_current_recorded_sources(&marker, &source, None)?, 1);
+        assert_eq!(
+            count_current_recorded_sources(&marker, &source, Some(&admissions))?,
+            0
+        );
+        let mut original_admission = admissions["a.jpg"].clone();
+        original_admission.route = crate::fast_img_store::FastImgAdmissionRoute::Original;
+        original_admission.source_blake3 = source_hash;
+        admissions.insert("group/original.webp".into(), original_admission);
+        assert_eq!(count_current_recorded_sources(&marker, &group, None)?, 1);
+        assert_eq!(
+            count_current_recorded_sources(&marker, &original, Some(&admissions))?,
+            1
+        );
+        fs::write(&original, b"enriched copy")?;
+        assert_eq!(count_current_recorded_sources(&marker, &source, None)?, 0);
         Ok(())
     }
 

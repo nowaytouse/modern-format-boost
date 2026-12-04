@@ -31,6 +31,15 @@ Fast AVIF explores quality separately within its locator and final speed domains
 
 These are route summaries, not substitutes for detailed container admission.
 
+JXL output inspection recognizes either the raw codestream marker or the full
+12-byte container signature. It checks for a complete displayable frame in the
+native parser. When available, `jxlinfo` also inspects the output. Its decoder
+errors invalidate the result even on exit status zero. A dimensions line can
+be printed before the last frame is complete. Geometry, alpha and bit depth
+come from the image summary line. Text about profiles and boxes cannot supply
+those properties. Publication still requires the applicable pixel or exact
+JPEG reconstruction proof.
+
 ### JPEG Structure, Geometry And Color Evidence
 
 JPEG completeness follows the primary image's length-delimited segments and
@@ -63,14 +72,36 @@ remaining outputs. The JXL display and decode checks consume a complete independ
 binary raster. A header alone, a truncated raster or a JPEG reconstruction
 cannot establish successful rendering.
 
-Pixel-encoded JXL uses exact samples in the source display domain, preserving
+Archival pixel-encoded JXL uses exact samples in the source display domain, preserving
 integer precision, alpha and floating-point bit patterns through orientation
 transforms. Pearson correlation, flat-field exemptions and choosing whichever
 raw/oriented reference looks closer cannot authorize JXL delivery or recovery.
 When independent decoding confirms a JXL sample mismatch, the worker records
 one failed file and retains the source. Record-and-continue proceeds to the
-next file. Fail-fast leaves pending files unprocessed. Changed-sample D>0
-candidates still require a separately validated lossy acceptance contract.
+next file. Fail-fast leaves pending files unprocessed.
+
+Ordinary IMG can publish a separate JXL copy with changed pixels when the winning
+encode used a positive distance and the source is a proven lossy, single-raster
+TIFF. The final staged JXL is decoded again after metadata delivery. In a
+matching 8-bit gray or RGB display domain, each visible color sample may differ
+by at most one code value. Alpha and all color samples under zero alpha must
+match exactly. The file log records how many samples changed and their maximum
+difference. An embedded TIFF ICC must match the original JXL profile byte for
+byte. Untagged input requires the corresponding default sRGB encoding. Other
+precision or color domains, including separate TIFF white-point, primaries or
+ExifIFD declarations, stay on the exact-sample path. A decode error, changed
+channel layout or conflicting profile rejects the bounded proof.
+
+In a single-strip JPEG-compressed TIFF, ExifTool can report the primary image
+as an IFD0 preview. The metadata audit excludes that alias only after matching
+the native strip's offset, length and complete bytes and ruling out separate
+metadata inside the JPEG. Embedded thumbnails and comments still require
+preservation.
+
+Source deletion, in-place replacement, archival mode and Fast IMG delivery
+retain their stricter proof. The measured allowance applies to pixels only.
+Payload size, complete-file savings where required, and metadata preservation
+are still checked on the staged output before publication.
 The format-only default for AVIF,
 HEIC/HEIF and WebP is also exact: choosing a codec does not opt into a statistical
 acceptance gate. Existing changed-sample lossy outputs can therefore be rejected
@@ -467,7 +498,9 @@ quality probes. The locator remains Speed6. A different final Speed requires
 fresh probes. At final Speed6, a repeated coordinate can reuse same-run
 proof of the candidate and its exact input and encoder parameters. Reuse
 preserves the final search's coordinates and keeps delivery verification
-independent. Confirmed-lossless input still attempts the
+independent. The locator stops when the encoder cannot read the source format.
+A failure specific to a quality coordinate leaves both size bounds unchanged.
+Confirmed-lossless input still attempts the
 existing true-lossless route first. A verified progressive AVIF can be adopted
 with its encoded media intact. A non-progressive AVIF with a proven, compatible
 8-bit RGB layout can be normalized in the selected final speed domain if its

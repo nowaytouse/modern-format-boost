@@ -4,7 +4,7 @@ use super::{probe_ifds, read_tiff_u16, read_tiff_u32, read_tiff_u64};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Default)]
@@ -232,4 +232,49 @@ pub fn measure_encoded_bytes(path: &Path) -> Result<u64> {
         "TIFF requires original-container preservation"
     );
     layout.measure(&mut file, file_len)
+}
+
+/// `ExifTool` can expose the sole primary JPEG strip as `IFD0:PreviewImage`.
+/// An independent preview, nested metadata or an unsupported layout stays subject to audit.
+///
+/// # Errors
+/// Returns an error when the TIFF structure or strip cannot be read and measured.
+pub fn primary_jpeg_strip_digest(
+    path: &Path,
+    start: u64,
+    length: u64,
+) -> Result<Option<blake3::Hash>> {
+    let mut file = File::open(path)?;
+    let mut layout = Layout::default();
+    if probe_ifds(&mut file, None, Some(&mut layout))?
+        || layout.scalar(259, 1) != 7
+        || layout.values.get(&273).map(Vec::as_slice) != Some(&[start])
+        || layout.values.get(&279).map(Vec::as_slice) != Some(&[length])
+    {
+        return Ok(None);
+    }
+    let file_len = file.metadata()?.len();
+    let image_bytes = layout.measure(&mut file, file_len)?;
+    if image_bytes != length {
+        // Accept only the exact default codec header. A thumbnail, density, custom
+        // APP payload or comment has independent meaning and must remain visible.
+        const ADOBE: &[u8] = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00";
+        const JFIF: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        let Some(header) = [ADOBE, JFIF]
+            .into_iter()
+            .find(|bytes| u64::try_from(bytes.len() - 2).ok() == length.checked_sub(image_bytes))
+        else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(start))?;
+        let mut prefix = [0_u8; JFIF.len()];
+        file.read_exact(&mut prefix[..header.len()])?;
+        if &prefix[..header.len()] != header {
+            return Ok(None);
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut hasher = blake3::Hasher::new();
+    let bytes = std::io::copy(&mut file.take(length), &mut hasher)?;
+    Ok((bytes == length).then(|| hasher.finalize()))
 }

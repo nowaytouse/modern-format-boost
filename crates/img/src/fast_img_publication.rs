@@ -16,7 +16,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use foundation::fast_img_store::PUBLICATION_STAGE_PREFIX as PREFIX;
+use foundation::fast_img_store::{
+    PUBLICATION_STAGE_PREFIX as PREFIX, PublicationStageLocation as StageLocation,
+};
 
 #[derive(Debug)]
 pub(super) struct PublicationConflict;
@@ -91,24 +93,6 @@ impl Identity {
     #[cfg(not(any(unix, windows)))]
     fn read(_: &fs::Metadata) -> Result<Self> {
         anyhow::bail!("native file identity is unavailable for Fast IMG publication")
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-enum StageLocation {
-    Scratch,
-    OutputParent,
-}
-
-impl StageLocation {
-    fn base(self, working_copy: &Path) -> Result<PathBuf> {
-        match self {
-            Self::Scratch => Ok(foundation::process_lock::get_mfb_tmp_dir()?.canonicalize()?),
-            Self::OutputParent => Ok(working_copy
-                .parent()
-                .context("working copy has no parent")?
-                .canonicalize()?),
-        }
     }
 }
 
@@ -325,6 +309,15 @@ struct Paths {
 
 fn resolve(marker: &WorkingCopyMarker, record: &PendingPublication) -> Result<(Evidence, Paths)> {
     let evidence: Evidence = serde_json::from_value(record.proof.clone())?;
+    let paths = resolve_paths(marker, record, &evidence)?;
+    Ok((evidence, paths))
+}
+
+fn resolve_paths(
+    marker: &WorkingCopyMarker,
+    record: &PendingPublication,
+    evidence: &Evidence,
+) -> Result<Paths> {
     ensure!(
         evidence.proof.rel_key == record.source_rel
             && evidence.proof.out_rel == record.output_rel
@@ -361,19 +354,59 @@ fn resolve(marker: &WorkingCopyMarker, record: &PendingPublication) -> Result<(E
     }
     let staged = root.join(&relative);
     let target = marker.working_copy.join(relative);
-    Ok((
-        evidence,
-        Paths {
-            root,
-            staged,
-            target,
-            directories,
-        },
-    ))
+    Ok(Paths {
+        root,
+        staged,
+        target,
+        directories,
+    })
 }
 
 fn owns(meta: &fs::Metadata, expected: &Identity) -> Result<bool> {
     Ok(meta.is_file() && Identity::read(meta)? == *expected)
+}
+
+#[derive(Default, Debug, Serialize)]
+pub(super) struct AdjacentStageUsage {
+    pub(super) files: usize,
+    pub(super) logical_bytes: u64,
+    pub(super) missing: usize,
+    pub(super) unresolved: usize,
+}
+
+/// Observe only journaled candidates next to the selected output, without listing siblings.
+pub(super) fn adjacent_stage_usage(marker: &WorkingCopyMarker) -> Result<AdjacentStageUsage> {
+    let mut usage = AdjacentStageUsage::default();
+    for record in fast_img_store::pending_publications(marker)? {
+        foundation::batch_control::checkpoint()?;
+        let evidence: Evidence = serde_json::from_value(record.proof.clone())?;
+        if !matches!(evidence.location, StageLocation::OutputParent) {
+            continue;
+        }
+        let observation = (|| -> Result<Option<u64>> {
+            let paths = resolve_paths(marker, &record, &evidence)?;
+            let Some(metadata) = observed(&paths.staged)? else {
+                return Ok(None);
+            };
+            ensure!(
+                owns(&metadata, &evidence.file)?,
+                "adjacent publication candidate was replaced"
+            );
+            Ok(Some(metadata.len()))
+        })();
+        match observation {
+            Ok(Some(bytes)) => {
+                usage.logical_bytes = usage
+                    .logical_bytes
+                    .checked_add(bytes)
+                    .context("adjacent publication byte count overflow")?;
+                usage.files += 1;
+            }
+            Ok(None) => usage.missing += 1,
+            Err(_) => usage.unresolved += 1,
+        }
+    }
+    Ok(usage)
 }
 
 pub(super) fn publish(

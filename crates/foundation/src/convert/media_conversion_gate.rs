@@ -418,10 +418,18 @@ pub fn output_stem_for_delivery(input: &Path) -> String {
 /// # Errors
 /// Returns an error for a suspicious wrapper or if the input cannot be inspected.
 pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+    let mut file = crate::io_utils::open_regular_input_leaf(input)?;
+    let source = crate::batch::AdmittedMediaFile::from_metadata(input, &file.metadata()?)?;
+    inspect_wrapper_contents(input, &mut file, source.bytes())?;
+    source.verify_regular_file_unchanged()
+}
 
-    let mut file = crate::io_utils::open_regular_nofollow(input)?;
-    let len = file.metadata()?.len();
+fn inspect_wrapper_contents(
+    input: &Path,
+    file: &mut std::fs::File,
+    len: u64,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
     if len < 8 {
         return Ok(());
     }
@@ -463,7 +471,7 @@ pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
         || (h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WEBP");
     if recognized {
         file.seek(SeekFrom::Start(0))?;
-        let outer = crate::image::format_detect::detect_open_format(input, &mut file)
+        let outer = crate::image::format_detect::detect_open_format(input, file)
             .map_err(std::io::Error::other)?;
         if !simple_mov_template && outer == crate::image::format_detect::FormatKind::Unknown {
             return Ok(());
@@ -6919,17 +6927,35 @@ fn delivery_system_temp_dir_ssot() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Private system temporary directory for media probes and transient imports.
+/// # Errors
+/// Returns an error when the system temp directory cannot be resolved or created in.
+pub fn private_media_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix(prefix)
+        .tempdir_in(delivery_system_temp_dir_ssot().canonicalize()?)
+}
+
 /// MFB state root under the gate-owned system temp SSOT.
 #[must_use]
 pub fn delivery_temp_mfb_root_ssot() -> PathBuf {
     delivery_system_temp_dir_ssot().join(crate::constants::MFB_DEFAULT_HOME_DIRNAME)
 }
 
+/// Formal scratch for operations that must retain the recorded storage location.
+pub use crate::process_lock::get_mfb_tmp_dir as delivery_managed_scratch_dir;
+
 /// Scratch/temp directory for delivery artifacts (`get_mfb_tmp_dir` → audited
 /// system temp).
 #[must_use]
 pub fn delivery_scratch_temp_dir_or_system_temp(context: &str) -> PathBuf {
-    crate::process_lock::get_mfb_tmp_dir().unwrap_or_else(|err| {
+    delivery_managed_scratch_dir().unwrap_or_else(|err| {
         delivery_runtime_batch_audit(
             "scratch_temp_dir",
             format!("{context}: mfb tmp unavailable ({err}); using system temp_dir"),
@@ -8288,6 +8314,26 @@ mod tests {
         let expected = std::env::current_dir().expect("test working directory");
         assert_eq!(delivery_cwd_or_err("unit_test").unwrap(), expected);
         assert_eq!(delivery_cwd_or_audit("unit_test"), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_media_scratch_uses_the_resolved_system_temp_and_owner_only_access()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = private_media_tempdir("pemia-synthetic-")?;
+        assert_eq!(
+            scratch.path().parent(),
+            Some(delivery_system_temp_dir_ssot().canonicalize()?.as_path())
+        );
+        assert_eq!(
+            std::fs::metadata(scratch.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        let path = scratch.path().to_owned();
+        scratch.close()?;
+        assert!(!path.try_exists()?);
+        Ok(())
     }
 
     #[test]

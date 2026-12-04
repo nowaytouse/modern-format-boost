@@ -128,14 +128,93 @@ enum CommitOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PixelAudit {
+pub(crate) enum PixelAudit {
     RequiredAtCommit,
     VerifiedByCaller,
+    BoundedLossyJxl,
 }
 
 impl PixelAudit {
-    const fn already_verified(self) -> bool {
-        matches!(self, Self::VerifiedByCaller)
+    pub(crate) fn for_jxl(
+        source: JxlSourceSemantics,
+        distance: f32,
+        retain_original: bool,
+    ) -> Self {
+        if retain_original
+            && jxl_distance_exploration_allowed(source)
+            && distance > 0.0
+            && distance <= 25.0
+        {
+            Self::BoundedLossyJxl
+        } else {
+            Self::RequiredAtCommit
+        }
+    }
+
+    fn ordinary_jxl(source: JxlSourceSemantics, distance: f32, options: &ConvertOptions) -> Self {
+        Self::for_jxl(
+            source,
+            distance,
+            !(options.should_delete_original()
+                || options.archive()
+                || options.require_jpeg_reconstruction()
+                || options.require_output_delivery()),
+        )
+    }
+
+    pub(crate) const fn caller_supplies_proof(self) -> bool {
+        !matches!(self, Self::RequiredAtCommit)
+    }
+
+    pub(crate) fn verify_final_candidate(
+        self,
+        source: &Path,
+        candidate: &Path,
+        destination: &Path,
+    ) -> std::io::Result<()> {
+        use foundation::image::format_detect::{FormatKind, detect_true_format};
+        use foundation::image::orientation::{
+            DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
+        };
+        if self != Self::BoundedLossyJxl {
+            return Ok(());
+        }
+        if foundation::smart_file_copier::paths_alias(source, destination)
+            .map_err(std::io::Error::other)?
+            || detect_true_format(candidate).map_err(std::io::Error::other)? != FormatKind::Jxl
+            || detect_jxl_source_semantics(source).map_err(std::io::Error::other)?
+                != JxlSourceSemantics::ConfirmedLossy
+        {
+            return Err(std::io::Error::other(
+                "Bounded JXL delivery requires a separate JXL destination and a proven eligible lossy source",
+            ));
+        }
+        match verify_orientation_pixel_diff(
+            source,
+            candidate,
+            FormatKind::Jxl,
+            DiffTolerance::BoundedLossyJxl,
+        )
+        .map_err(std::io::Error::other)?
+        {
+            PixelDiffResult::Match => {
+                tracing::info!(
+                    contract = "bounded_lossy_jxl",
+                    "Final JXL display samples verified; original retained"
+                );
+                Ok(())
+            }
+            PixelDiffResult::Mismatch { max_delta, channel } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                foundation::UnifiedError::conversion_error(format!(
+                    "Final bounded JXL sample proof failed at channel {channel} (delta {max_delta}); original retained"
+                )),
+            )),
+            PixelDiffResult::SkippedToolAbsent { tool } => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Final bounded JXL sample proof requires {tool}; original retained"),
+            )),
+        }
     }
 }
 
@@ -204,9 +283,10 @@ fn commit_with_size_check(
         output,
         options.force(),
         Some(input),
-        pixel_audit.already_verified(),
+        pixel_audit.caller_supplies_proof(),
         preserve_codec_embedded_metadata,
         |candidate| {
+            pixel_audit.verify_final_candidate(input, candidate, output)?;
             foundation::common_utils::verify_tool_runtime_snapshot()
                 .map_err(std::io::Error::other)?;
             if let Some(expected) = &prepared_jpeg_hash {
@@ -305,6 +385,7 @@ fn finalize_with_size_check(
     options: &ConvertOptions,
     format_label: &str,
     extra_info: Option<&str>,
+    pixel_audit: PixelAudit,
 ) -> Result<TaskResult> {
     match commit_with_size_check(
         CommitSource::new(input, input_size),
@@ -314,7 +395,7 @@ fn finalize_with_size_check(
         options,
         format_label,
         extra_info,
-        PixelAudit::RequiredAtCommit,
+        pixel_audit,
         false,
     )? {
         CommitOutcome::Skipped(task) => Ok(task),
@@ -442,6 +523,7 @@ fn finalize_fallback_jxl(
         options,
         LABEL_JXL,
         Some(label),
+        PixelAudit::RequiredAtCommit,
     )
 }
 
@@ -811,6 +893,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                                 options,
                                 LABEL_JXL,
                                 Some("(ffmpeg fallback)"),
+                                PixelAudit::RequiredAtCommit,
                             ));
                         }
 
@@ -1337,7 +1420,7 @@ pub fn convert_to_jxl(
                         JXL_AVIF_HANDOFF_QUALITY_FLOOR,
                         jxl_pre_avif_distance()
                     );
-                    match finalize_with_exact_metadata_and_size_check(
+                    match finalize_with_size_check(
                         input,
                         &temp_output,
                         &output,
@@ -1346,6 +1429,11 @@ pub fn convert_to_jxl(
                         options,
                         LABEL_JXL,
                         Some(&extra_info),
+                        PixelAudit::ordinary_jxl(
+                            source_semantics,
+                            jxl_pre_avif_distance(),
+                            options,
+                        ),
                     ) {
                         Ok(result) => return Ok(result),
                         Err(error) => {
@@ -1370,6 +1458,9 @@ pub fn convert_to_jxl(
             }
 
             let explored_optimized = explore_result.is_some();
+            let final_distance = explore_result
+                .as_ref()
+                .map_or(actual_dist, |result| result.accepted_distance);
             let (final_output_size, extra_info) =
                 explore_result.map_or((output_size, None), |result| {
                     (
@@ -1403,6 +1494,7 @@ pub fn convert_to_jxl(
                     options,
                     LABEL_JXL,
                     extra_info.as_deref(),
+                    PixelAudit::ordinary_jxl(source_semantics, final_distance, options),
                 )?
             };
             Ok(if explored_optimized {
@@ -1684,8 +1776,11 @@ fn jpeg_repair_allowed() -> bool {
     fallback_allows_repair(runtime_config::active().map(|config| config.img.fallback_policy))
 }
 
-fn fallback_allows_same_semantics(policy: Option<FallbackPolicy>) -> bool {
-    policy.unwrap_or_default() != FallbackPolicy::Strict
+const fn fallback_allows_same_semantics(policy: Option<FallbackPolicy>) -> bool {
+    matches!(
+        policy,
+        Some(FallbackPolicy::SameSemantics | FallbackPolicy::Repair)
+    )
 }
 
 fn fallback_allows_repair(policy: Option<FallbackPolicy>) -> bool {
@@ -5080,7 +5175,7 @@ fn try_jxl_pre_avif_fallback(
         })?;
 
     match probe_jxl_pre_avif_fallback_with(input_payload_size, active_policy, |distance| {
-        let output_size = encode_jxl_probe_to_output(JxlProbeContext {
+        encode_jxl_probe_to_output(JxlProbeContext {
             input,
             actual_input,
             output: &candidate_output,
@@ -5091,16 +5186,7 @@ fn try_jxl_pre_avif_fallback(
             icc_path,
             color_info,
             stage_label: "Pre-AVIF fallback probe",
-        })?;
-        if active_policy.fits(output_size, input_payload_size) {
-            foundation::fast_img::verify_pixel_equivalence_integrity(
-                input,
-                &candidate_output,
-                foundation::image::format_detect::FormatKind::Jxl,
-            )
-            .map_err(|error| format!("JXL q75 pre-handoff quality verification failed: {error}"))?;
-        }
-        Ok(output_size)
+        })
     }) {
         Ok(output_size) => {
             let Some(output_size) = output_size else {
@@ -5450,6 +5536,7 @@ pub fn convert_to_jxl_matched(
                 options,
                 "Quality-matched JXL",
                 Some(&extra),
+                PixelAudit::ordinary_jxl(source_semantics, actual_dist, options),
             )
         }
         Ok(output_cmd) => {
@@ -7361,52 +7448,7 @@ fn get_output_path(
     Ok(output)
 }
 
-fn has_jxl_magic(header: &[u8]) -> bool {
-    const JXL_CODESTREAM_MAGIC: &[u8] = &[0xFF, 0x0A];
-    const JXL_CONTAINER_MAGIC: &[u8] = &[
-        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
-    ];
-    header.starts_with(JXL_CODESTREAM_MAGIC) || header.starts_with(JXL_CONTAINER_MAGIC)
-}
-
-fn validate_jxl_output_preflight(path: &Path) -> Result<()> {
-    let metadata = fs::metadata(path).map_err(|err| {
-        ImgQualityError::ConversionError(format!(
-            "cjxl reported success but output is missing: {} ({err})",
-            path.display()
-        ))
-    })?;
-    if metadata.len() == 0 {
-        return Err(ImgQualityError::ConversionError(format!(
-            "cjxl reported success but output is empty: {}",
-            path.display()
-        )));
-    }
-
-    let mut file = fs::File::open(path).map_err(|err| {
-        ImgQualityError::ConversionError(format!(
-            "cjxl output preflight cannot open {}: {err}",
-            path.display()
-        ))
-    })?;
-    let mut header = [0u8; 12];
-    let read_len = file.read(&mut header).map_err(|err| {
-        ImgQualityError::ConversionError(format!(
-            "cjxl output preflight cannot read {}: {err}",
-            path.display()
-        ))
-    })?;
-    if !has_jxl_magic(&header[..read_len]) {
-        return Err(ImgQualityError::ConversionError(format!(
-            "cjxl reported success but output magic is not JXL: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
 fn verify_jxl_health(path: &Path) -> Result<()> {
-    validate_jxl_output_preflight(path)?;
     foundation::jxl_utils::verify_jxl_health(path).map_err(ImgQualityError::ConversionError)
 }
 
@@ -7542,8 +7584,49 @@ mod tests {
 
     #[test]
     fn pixel_audit_only_skips_delivery_audit_after_explicit_proof() {
-        assert!(!PixelAudit::RequiredAtCommit.already_verified());
-        assert!(PixelAudit::VerifiedByCaller.already_verified());
+        assert!(!PixelAudit::RequiredAtCommit.caller_supplies_proof());
+        assert!(PixelAudit::VerifiedByCaller.caller_supplies_proof());
+    }
+
+    #[test]
+    fn bounded_lossy_jxl_requires_actual_lossy_distance_and_source_retention() {
+        let options = ConvertOptions::default();
+        let select = PixelAudit::ordinary_jxl;
+        assert_eq!(
+            select(JxlSourceSemantics::ConfirmedLossy, 0.01, &options),
+            PixelAudit::BoundedLossyJxl
+        );
+        for distance in [0.0, -0.01, 26.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                select(JxlSourceSemantics::ConfirmedLossy, distance, &options),
+                PixelAudit::RequiredAtCommit
+            );
+        }
+        for source in [
+            JxlSourceSemantics::ConfirmedLossless,
+            JxlSourceSemantics::Unknown,
+            JxlSourceSemantics::ModernLossy,
+            JxlSourceSemantics::JpegReconstruction,
+            JxlSourceSemantics::SingleFrameVideo,
+        ] {
+            assert_eq!(select(source, 0.01, &options), PixelAudit::RequiredAtCommit);
+        }
+        for flags in [
+            ConvertFlags::DELETE_ORIGINAL,
+            ConvertFlags::IN_PLACE,
+            ConvertFlags::ARCHIVE,
+            ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION,
+            ConvertFlags::REQUIRE_OUTPUT_DELIVERY,
+        ] {
+            let safe = ConvertOptions {
+                flags,
+                ..Default::default()
+            };
+            assert_eq!(
+                select(JxlSourceSemantics::ConfirmedLossy, 0.01, &safe),
+                PixelAudit::RequiredAtCommit
+            );
+        }
     }
 
     #[test]
@@ -7583,15 +7666,6 @@ mod tests {
             Ok(status) => status.success(),
             Err(_err) => false,
         }
-    }
-
-    #[test]
-    fn jxl_magic_accepts_codestream_and_container_headers() {
-        assert!(has_jxl_magic(&[0xFF, 0x0A, 0x00]));
-        assert!(has_jxl_magic(&[
-            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
-        ]));
-        assert!(!has_jxl_magic(b"not-jxl"));
     }
 
     #[test]
@@ -8086,35 +8160,6 @@ exit 1
         assert!(
             !source.contains(&needle),
             "intermediate depth must not be silently skipped by parse gate"
-        );
-    }
-
-    #[test]
-    fn jxl_output_preflight_rejects_missing_empty_and_wrong_magic() {
-        let tmp = tempdir().unwrap_or_else(|e| panic!("tempdir: {e:?}"));
-        let missing = tmp.path().join("missing.JXL");
-        let empty = tmp.path().join("empty.JXL");
-        let wrong = tmp.path().join("wrong.JXL");
-        fs::write(&empty, []).unwrap_or_else(|e| panic!("write empty: {e:?}"));
-        fs::write(&wrong, b"not-jxl").unwrap_or_else(|e| panic!("write wrong: {e:?}"));
-
-        assert!(
-            validate_jxl_output_preflight(&missing)
-                .unwrap_err()
-                .to_string()
-                .contains("output is missing")
-        );
-        assert!(
-            validate_jxl_output_preflight(&empty)
-                .unwrap_err()
-                .to_string()
-                .contains("output is empty")
-        );
-        assert!(
-            validate_jxl_output_preflight(&wrong)
-                .unwrap_err()
-                .to_string()
-                .contains("magic is not JXL")
         );
     }
 
@@ -9891,7 +9936,11 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
         let root = tempdir()?;
         let input = root.path().join("source.png");
         image::RgbImage::from_fn(32, 32, |x, y| {
-            image::Rgb([(x * 7) as u8, (y * 7) as u8, 127])
+            image::Rgb([
+                u8::try_from(x * 7).unwrap(),
+                u8::try_from(y * 7).unwrap(),
+                127,
+            ])
         })
         .save(&input)?;
         // Keep direct failure deterministic across codec versions.
@@ -9970,7 +10019,7 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
         if override_path.exists() {
             fs::remove_file(&override_path)?;
         }
-        let mut random = 0x8911a238_u32;
+        let mut random = 0x8911_a238_u32;
         image::RgbImage::from_fn(640, 640, |_, _| {
             random ^= random << 13;
             random ^= random >> 17;

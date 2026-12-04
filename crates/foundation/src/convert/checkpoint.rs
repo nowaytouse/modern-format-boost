@@ -1573,6 +1573,8 @@ pub fn verify_output_integrity(output: &Path, min_size: u64) -> Result<(), Strin
 /// Returns an error if the source file does not exist, is not a regular file,
 /// or is protected.
 pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -> io::Result<()> {
+    use crate::pipeline::verification::FinalInputObservation;
+
     if let Err(reason) = verify_output_integrity(output, min_output_size) {
         crate::media_conversion_gate::delivery_checkpoint_path_audit(
             "checkpoint_output_integrity",
@@ -1609,31 +1611,139 @@ pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -
         ));
     }
 
-    verify_strict_delete_proof(input, output)?;
-
-    let companion_xmp = crate::metadata::find_xmp_sidecar(input)?;
-    if let Some(xmp) = &companion_xmp
-        && crate::image::format_detect::detect_true_format(output)
-            .map_err(|error| io::Error::other(error.to_string()))?
-            == crate::image::format_detect::FormatKind::Jxl
-    {
-        crate::metadata::verify_jxl_xmp_sidecar_custody(xmp, output)?;
+    let source = FinalInputObservation::capture(input)?;
+    let delivery = FinalInputObservation::capture(output)?;
+    if let Some(proof) = verify_strict_delete_proof(input, output)? {
+        source.verify_unchanged()?;
+        delivery.verify_unchanged()?;
+        return crate::image::fast_img::safe_delete_jpeg_source(input, output, &proof)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
     }
 
-    fs::remove_file(input)?;
-
-    if let Some(xmp) = companion_xmp
-        && let Err(e) = fs::remove_file(&xmp)
+    let companions = crate::metadata::find_xmp_and_aae(input)?;
+    let xmp = companions
+        .xmp
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
+    let output_companions = crate::metadata::find_xmp_and_aae(output)?;
+    let destination = output_companions
+        .xmp
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
+    let embedded_jxl = if let Some(packet) = &xmp
+        && crate::image::format_detect::detect_true_format(output).map_err(io::Error::other)?
+            == crate::image::format_detect::FormatKind::Jxl
     {
-        crate::media_conversion_gate::delivery_checkpoint_batch_audit(
-            "checkpoint_fallback",
-            format!("XMP sidecar cleanup failed for {}: {}", xmp.display(), e),
-        );
+        crate::metadata::verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
+        true
+    } else {
+        false
+    };
+    let can_remove_packet = match (&xmp, &destination) {
+        (None, _) => false,
+        (Some(packet), Some(copy)) => {
+            if packet.blake3() != copy.blake3() {
+                return Err(io::Error::other(
+                    "output has a conflicting adjacent XMP; originals retained",
+                ));
+            }
+            !files_alias_same_inode(packet.path(), copy.path())?
+        }
+        (Some(packet), None) => {
+            if embedded_jxl {
+                true
+            } else {
+                crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
+                    input,
+                    packet.path(),
+                    output,
+                )?;
+                // A field-level merge does not prove recovery of the original XML packet.
+                false
+            }
+        }
+    };
+    let remove_xmp = match &xmp {
+        Some(packet) if can_remove_packet => {
+            !crate::metadata::xmp_has_other_source(input, packet.path())?
+        }
+        _ => false,
+    };
+    let adjustments = if let Some(aae) = &companions.aae {
+        let copied = crate::metadata::aae_sidecar_destination(aae, output)?;
+        if output_companions.aae.as_deref() != Some(copied.as_path()) {
+            return Err(io::Error::other(
+                "output has no unique delivered AAE; originals retained",
+            ));
+        }
+        let original = FinalInputObservation::capture(aae)?;
+        let delivered = FinalInputObservation::capture(&copied)?;
+        if original.blake3() != delivered.blake3() {
+            return Err(io::Error::other(
+                "delivered AAE differs from the source adjustment",
+            ));
+        }
+        Some((original, delivered))
+    } else {
+        None
+    };
+    source.verify_unchanged()?;
+    delivery.verify_unchanged()?;
+    if crate::metadata::find_xmp_and_aae(input)? != companions
+        || crate::metadata::find_xmp_and_aae(output)? != output_companions
+    {
+        return Err(io::Error::other(
+            "source or output companions changed before cleanup; originals retained",
+        ));
+    }
+    if let Some((original, copy)) = adjustments {
+        original.verify_unchanged()?;
+        copy.verify_unchanged()?;
+    }
+    if let Some(packet) = &xmp {
+        packet.verify_unchanged()?;
+    }
+    if let Some(copy) = &destination {
+        copy.verify_unchanged()?;
+    }
+    fs::remove_file(input)?;
+    if let Some(packet) = xmp {
+        if remove_xmp {
+            (|| {
+                delivery.verify_unchanged()?;
+                if crate::metadata::find_xmp_sidecar(output)? != output_companions.xmp {
+                    return Err(io::Error::other(
+                        "output XMP selection changed after media unlink",
+                    ));
+                }
+                if let Some(copy) = &destination {
+                    copy.verify_unchanged()?;
+                }
+                crate::metadata::unlink_selected_xmp(input, &packet)
+            })()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("source media removed; XMP cleanup unconfirmed: {error}"),
+                )
+            })?;
+        } else {
+            crate::media_conversion_gate::delivery_checkpoint_path_audit(
+                "checkpoint_xmp_retained",
+                packet.path(),
+                "Source media removed; the complete adjacent XMP was retained",
+            );
+        }
     }
     Ok(())
 }
 
-fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
+fn verify_strict_delete_proof(
+    input: &Path,
+    output: &Path,
+) -> io::Result<Option<crate::image::fast_img::IntegrityResult>> {
     let input_format = crate::image::format_detect::detect_true_format(input).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1656,8 +1766,9 @@ fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
     if input_format == crate::image::format_detect::FormatKind::Jpeg
         && output_format == crate::image::format_detect::FormatKind::Jxl
     {
-        crate::image::fast_img::verify_final_jxl_delivery_integrity(input, output).map_err(
-            |err| {
+        return crate::image::fast_img::verify_final_jxl_delivery_integrity(input, output)
+            .map(Some)
+            .map_err(|err| {
                 crate::media_conversion_gate::delivery_checkpoint_path_audit(
                     "checkpoint_strict_delete_proof",
                     input,
@@ -1674,11 +1785,10 @@ fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
                         output.display()
                     ),
                 )
-            },
-        )?;
+            });
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn files_alias_same_inode(input: &Path, output: &Path) -> io::Result<bool> {
@@ -1694,10 +1804,17 @@ pub(crate) fn files_alias_same_inode(input: &Path, output: &Path) -> io::Result<
         Ok(input_meta.dev() == output_meta.dev() && input_meta.ino() == output_meta.ino())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok(false)
+        use crate::io_utils::windows_file_identity;
+        Ok(windows_file_identity(&fs::metadata(input)?)?
+            == windows_file_identity(&fs::metadata(output)?)?)
     }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "native file identity is unavailable",
+    ))
 }
 
 #[cfg(test)]
@@ -2901,6 +3018,75 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_cleanup_distinguishes_shared_copied_and_conflicting_xmp() -> anyhow::Result<()> {
+        for case in ["shared", "copied", "conflict", "missing AAE"] {
+            let temp = TempDir::new()?;
+            let input = temp.path().join("capture.png");
+            let output = temp.path().join(if case == "shared" {
+                "capture.jpg"
+            } else {
+                "delivery.jpg"
+            });
+            image::RgbImage::from_pixel(16, 16, image::Rgb([35_u8, 68, 136])).save(&input)?;
+            image::RgbImage::from_pixel(16, 16, image::Rgb([35_u8, 68, 136])).save(&output)?;
+            let packet = input.with_extension("XmP");
+            let copy = output.with_extension("XmP");
+            fs::write(&packet, b"original packet")?;
+            if case != "shared" {
+                fs::write(
+                    &copy,
+                    if case == "conflict" {
+                        b"other packet".as_slice()
+                    } else {
+                        b"original packet"
+                    },
+                )?;
+            }
+            if case == "missing AAE" {
+                fs::write(input.with_extension("AaE"), b"new adjustment")?;
+            }
+            let result = safe_delete_original(&input, &output, 1);
+            if matches!(case, "shared" | "copied") {
+                result?;
+                assert!(!input.exists());
+                assert_eq!(packet.exists(), case == "shared");
+                assert_eq!(fs::read(copy)?, b"original packet");
+            } else {
+                assert!(result.is_err() && input.is_file() && packet.is_file() && copy.is_file());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_cleanup_protects_the_original_packet_after_a_field_level_merge()
+    -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let input = temp.path().join("source.jpg");
+        let output = temp.path().join("output.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10_u8, 45, 90])).save(&input)?;
+        fs::copy(&input, &output)?;
+        let xmp = input.with_extension("xmp");
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&xmp, packet)?;
+        assert!(safe_delete_original(&input, &output, 1).is_err());
+        assert!(input.exists() && xmp.exists());
+        let exiftool = crate::common_utils::resolve_tool_path("exiftool")
+            .ok_or_else(|| anyhow::anyhow!("exiftool is required for the embedded XMP fixture"))?;
+        let result = std::process::Command::new(exiftool)
+            .args(["-config", "", "-overwrite_original"])
+            .arg("-XMP<=source.xmp")
+            .arg("output.jpg")
+            .current_dir(temp.path())
+            .output()?;
+        anyhow::ensure!(result.status.success(), "write synthetic XMP fixture");
+        safe_delete_original(&input, &output, 1)?;
+        assert!(!input.exists() && output.exists());
+        assert_eq!(fs::read(&xmp)?, packet);
+        Ok(())
+    }
+
+    #[test]
     fn test_safe_delete_original_success() -> anyhow::Result<()> {
         let temp = TempDir::new()?;
         let input = temp.path().join("input.mp4");
@@ -2945,7 +3131,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn test_safe_delete_original_protects_on_hardlink_alias() -> anyhow::Result<()> {
         use std::fs::hard_link;

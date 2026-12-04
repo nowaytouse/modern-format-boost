@@ -7,7 +7,43 @@ use crate::pipeline::verification::{
 };
 use crate::unified_error::{ImgQualityError, Result};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Check the bound library's volume before a new submission gains a durable identity.
+pub(super) fn require_library_space(
+    library: Option<&Path>,
+    entries: &[PhotosImportPendingEntry],
+) -> anyhow::Result<()> {
+    let Some(library) = library else {
+        return Ok(());
+    };
+    // A disconnected library must never inherit its parent volume's free-space reading.
+    anyhow::ensure!(library.is_dir(), "selected Photos library is unavailable");
+    let available = crate::system_memory::available_disk_bytes_at(library).ok_or_else(|| {
+        anyhow::anyhow!("cannot measure available space on the Photos library volume")
+    })?;
+    require_import_bytes(available, entries)
+}
+
+fn require_import_bytes(
+    available: u64,
+    entries: &[PhotosImportPendingEntry],
+) -> anyhow::Result<()> {
+    let required = entries.iter().try_fold(
+        crate::constants::DISK_SAFETY_HEADROOM_BYTES,
+        |total, entry| {
+            total
+                .checked_add(std::fs::metadata(&entry.path)?.len())
+                .ok_or_else(|| std::io::Error::other("Photos import size overflow"))
+        },
+    )?;
+    if available < required {
+        return Err(crate::unified_error::PhotosDeliveryDeferred {
+            detail: format!("insufficient space on the Photos library volume ({available} bytes available, {required} required including working space). Free space and continue this task; this import group has not been sent"),
+        }.into());
+    }
+    Ok(())
+}
 
 pub(super) fn checkpoint_error(
     context: impl std::fmt::Display,
@@ -191,6 +227,7 @@ pub(super) fn prepare_applescript(
     kind: PhotosSubmissionKind,
     enriched: Option<&BTreeMap<String, (String, String, String)>>,
 ) -> Result<Vec<AppleScriptSubmissionPermit>> {
+    require_library_space(marker.photos_library_path.as_deref(), entries)?;
     prepare_applescript_with(marker, entries, kind, enriched, write_marker_atomic)
 }
 
@@ -336,6 +373,29 @@ fn prepare_applescript_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_space_includes_every_resource_and_accepts_the_exact_boundary() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let entries = [
+            synthetic_entry(root.path(), 0),
+            synthetic_entry(root.path(), 1),
+        ];
+        for entry in &entries {
+            std::fs::write(&entry.path, b"test")?;
+        }
+        let required = crate::constants::DISK_SAFETY_HEADROOM_BYTES + 8;
+        let shortage = require_import_bytes(required - 1, &entries).unwrap_err();
+        assert!(shortage.is::<crate::unified_error::PhotosDeliveryDeferred>());
+        require_import_bytes(required, &entries)?;
+        assert!(
+            require_library_space(Some(&root.path().join("absent.photoslibrary")), &entries)
+                .is_err()
+        );
+        std::fs::remove_file(&entries[0].path)?;
+        assert!(require_import_bytes(required, &entries).is_err());
+        Ok(())
+    }
 
     fn synthetic_entry(root: &std::path::Path, index: usize) -> PhotosImportPendingEntry {
         PhotosImportPendingEntry {

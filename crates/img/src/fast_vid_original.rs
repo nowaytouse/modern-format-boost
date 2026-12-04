@@ -224,7 +224,7 @@ pub(super) fn archive_animations(
                 return Ok(false);
             }
             let hash = source.content_blake3()?;
-            let stage = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            let stage = foundation::media_conversion_gate::private_media_tempdir("pemia-vid-")?;
             let output = stage
                 .path()
                 .join(path.file_name().context("missing VID filename")?)

@@ -259,32 +259,6 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
     Ok(None)
 }
 
-#[cfg(test)]
-#[test]
-fn quicktime_large_and_malformed_ftyp_match_shared_detection() {
-    let mut bytes = vec![0; 4100];
-    bytes[..4].copy_from_slice(&4100u32.to_be_bytes());
-    bytes[4..12].copy_from_slice(b"ftypqt  ");
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), &bytes).unwrap();
-    assert_eq!(
-        quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
-        Some(true)
-    );
-    assert_eq!(detect_true_format(file.path()).unwrap(), FormatKind::Mov);
-    bytes.push(0);
-    bytes[..4].copy_from_slice(&4101u32.to_be_bytes());
-    std::fs::write(file.path(), &bytes).unwrap();
-    assert_eq!(
-        quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        detect_true_format(file.path()).unwrap(),
-        FormatKind::Unknown
-    );
-}
-
 pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Result<FormatKind> {
     use std::io::Read;
 
@@ -301,8 +275,7 @@ pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
         }
     }
 
-    // JXL naked codestream: FF 0A
-    if n >= 2 && b[0] == 0xFF && b[1] == 0x0A {
+    if crate::image_formats::jxl::has_signature(b) {
         return Ok(FormatKind::Jxl);
     }
 
@@ -368,16 +341,6 @@ pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
     // GIF: GIF8
     if n >= 4 && b[..4] == [0x47, 0x49, 0x46, 0x38] {
         return Ok(FormatKind::Gif);
-    }
-
-    // JXL ISO box: 00 00 00 0C 4A 58 4C 20 0D 0A 87 0A
-    if n >= 12
-        && b[..12]
-            == [
-                0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-            ]
-    {
-        return Ok(FormatKind::Jxl);
     }
 
     if b.starts_with(&[0x49, 0x49, 0x2A, 0x00])
@@ -943,6 +906,30 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(bytes).unwrap();
         f
+    }
+
+    #[test]
+    fn quicktime_large_and_malformed_ftyp_match_shared_detection() {
+        let mut bytes = vec![0; 4100];
+        bytes[..4].copy_from_slice(&4100u32.to_be_bytes());
+        bytes[4..12].copy_from_slice(b"ftypqt  ");
+        let file = write_tmp(&bytes);
+        assert_eq!(
+            quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
+            Some(true)
+        );
+        assert_eq!(detect_true_format(file.path()).unwrap(), FormatKind::Mov);
+        bytes.push(0);
+        bytes[..4].copy_from_slice(&4101u32.to_be_bytes());
+        std::fs::write(file.path(), &bytes).unwrap();
+        assert_eq!(
+            quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            detect_true_format(file.path()).unwrap(),
+            FormatKind::Unknown
+        );
     }
 
     const ONE_BY_ONE_RGBA_PNG: &[u8] = &[

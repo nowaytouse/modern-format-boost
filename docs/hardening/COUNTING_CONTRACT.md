@@ -45,6 +45,9 @@ all entries ever stored in a checkpoint.
 
 ## Evidence And Reporting
 
+- Live image totals and the worker summary count each final file outcome once.
+  Completing JXL encoding adds no delivery success. An XMP sidecar contributes
+  one merge outcome after any permitted retry finishes.
 - Conversion success rate is `succeeded / (succeeded + failed)`, displayed with
   its numerator/denominator and two rounded decimal places. Skipped,
   ignored and unprocessed items are excluded. With no active outcomes the rate
@@ -135,6 +138,11 @@ all entries ever stored in a checkpoint.
   scoped review notice; invalid delivery receipts, safety conflicts, missing control
   evidence and abnormal termination cannot inherit a confirmed partial verdict.
   Neither display truncation nor matching inventory substitutes for complete proof.
+
+The launcher and the archived history compare input and output bytes for files
+converted in this run. Both measurements must be available to show a percentage,
+and a zero input size leaves the percentage undefined. Adjacent files, previous
+outputs and the size of an in-place input cannot supply a missing measurement.
 
 ## Regression Scope
 

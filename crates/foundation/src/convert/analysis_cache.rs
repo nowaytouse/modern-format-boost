@@ -201,6 +201,15 @@ fn image_analysis_is_positive_cache_entry(path: &Path, analysis: &ImageAnalysis)
         || analysis.is_animated
 }
 
+fn image_analysis_cache_version_compatible(path: &Path, analysis: &ImageAnalysis) -> bool {
+    let jxl = analysis.format.eq_ignore_ascii_case("jxl")
+        || (analysis.format.eq_ignore_ascii_case("unknown")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")));
+    !jxl || analysis.cache_version == crate::image_analyzer::IMAGE_ANALYSIS_CACHE_VERSION
+}
+
 fn video_analysis_canvas_trustworthy(analysis: &Detection) -> bool {
     analysis.width.is_some_and(|w| w > 0) && analysis.height.is_some_and(|h| h > 0)
 }
@@ -816,6 +825,10 @@ impl AnalysisCache {
                     return Ok(None);
                 };
                 analysis.file_path = path.display().to_string();
+                if !image_analysis_cache_version_compatible(path, &analysis) {
+                    tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (path hit)");
+                    return Ok(None);
+                }
                 if !image_analysis_is_positive_cache_entry(path, &analysis) {
                     log_negative_image_cache_rejected(path, &analysis, "path-hit");
                     purge_negative_image_cache(&mut client, path, content_hash.as_slice())?;
@@ -913,6 +926,10 @@ impl AnalysisCache {
                 return Ok(None);
             };
             analysis.file_path = path.display().to_string();
+            if !image_analysis_cache_version_compatible(path, &analysis) {
+                tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (hash hit)");
+                return Ok(None);
+            }
             if !image_analysis_is_positive_cache_entry(path, &analysis) {
                 log_negative_image_cache_rejected(path, &analysis, "hash-hit");
                 purge_negative_image_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
@@ -1202,6 +1219,9 @@ impl AnalysisCache {
     /// # Errors
     /// Returns an error if the database insertion fails.
     pub fn store_analysis(&self, path: &Path, analysis: &ImageAnalysis) -> Result<()> {
+        if !image_analysis_cache_version_compatible(path, analysis) {
+            return Ok(());
+        }
         if !image_analysis_is_positive_cache_entry(path, analysis) {
             log_negative_image_cache_rejected(path, analysis, "store");
             return Ok(());
@@ -2288,6 +2308,45 @@ mod tests {
 
         assert!(image_analysis_is_positive_cache_entry(
             Path::new("sample.jpg"),
+            &analysis
+        ));
+    }
+
+    #[test]
+    fn jxl_analysis_cache_version_is_format_scoped_and_rejects_future_values() {
+        let current = crate::image_analyzer::IMAGE_ANALYSIS_CACHE_VERSION;
+        let mut analysis = ImageAnalysis {
+            format: "JXL".into(),
+            cache_version: current - 1,
+            ..ImageAnalysis::default()
+        };
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.cache_version = current;
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.cache_version = current + 1;
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.format = "JPEG".into();
+        analysis.cache_version = current - 1;
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("normal.jpg"),
+            &analysis
+        ));
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("misnamed.jxl"),
+            &analysis
+        ));
+        analysis.format = "unknown".into();
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("unknown.jxl"),
             &analysis
         ));
     }

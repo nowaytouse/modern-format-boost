@@ -241,6 +241,7 @@ struct PlannedInvocation {
     invocation_id: String,
     arguments_sha256: String,
     planned_xmp: String,
+    planned_aae: String,
     queue_index: usize,
     queue_total: usize,
 }
@@ -331,6 +332,7 @@ pub fn record_undispatched_file_plans(
             &plan.invocation_id,
             &plan.arguments_sha256,
             &plan.planned_xmp,
+            &plan.planned_aae,
         ] {
             digest.update(field.as_bytes());
             digest.update([0]);
@@ -339,7 +341,7 @@ pub fn record_undispatched_file_plans(
     }
     anyhow::ensure!(next == total, "undispatched media suffix is incomplete");
     session.append_history_event("MFB_HISTORY_FILE_QUEUE_STOP", serde_json::json!({
-        "schema_version": 3, "scope": "undispatched_standard_media_tail", "run_id": session.run_id(),
+        "schema_version": 4, "scope": "undispatched_standard_media_tail", "run_id": session.run_id(),
         "first_index": first_index, "queue_total": total, "tail_sha256": sha256_hex(digest),
     }))
 }
@@ -718,7 +720,9 @@ impl LaunchCommand {
         queue_index: usize,
         queue_total: usize,
     ) -> Result<String> {
-        use foundation::batch::planned_source::PlannedSource;
+        use foundation::batch::planned_source::{
+            PlannedSource, SidecarKind, validate_sidecar_plan_argument,
+        };
         let run_id = session
             .run_id()
             .context("standard media plan has no run identity")?;
@@ -740,28 +744,29 @@ impl LaunchCommand {
             "invalid or repeated standard media plan"
         );
         // Use the exact witness sent to the worker. No media read or second scan here.
-        let encoded = self
-            .args
-            .windows(2)
-            .rfind(|pair| pair[0] == "--planned-source")
-            .context("standard media plan has no source evidence")?;
+        let argument = |flag: &str| {
+            let mut matches = self.args.iter().enumerate().filter(|(_, arg)| *arg == flag);
+            let (index, _) = matches
+                .next()
+                .with_context(|| format!("standard media plan missing {flag}"))?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "duplicate media plan argument {flag}"
+            );
+            self.args
+                .get(index + 1)
+                .with_context(|| format!("missing value for {flag}"))
+        };
+        let encoded = argument("--planned-source")?;
         anyhow::ensure!(
-            encoded[1] == PlannedSource::encode(source)?,
+            *encoded == PlannedSource::encode(source)?,
             "standard media worker argument differs from its scanned source"
         );
-        let proof: PlannedSource = serde_json::from_str(&encoded[1])?;
-        let mut xmp_arguments = self
-            .args
-            .windows(2)
-            .filter(|pair| pair[0] == "--planned-xmp");
-        let planned_xmp = &xmp_arguments
-            .next()
-            .context("standard media plan has no XMP observation")?[1];
-        anyhow::ensure!(
-            xmp_arguments.next().is_none(),
-            "duplicate planned XMP observation"
-        );
-        foundation::batch::planned_source::validate_xmp_plan_argument(planned_xmp, source.path())?;
+        let proof: PlannedSource = serde_json::from_str(encoded)?;
+        let planned_xmp = argument("--planned-xmp")?;
+        validate_sidecar_plan_argument(SidecarKind::Xmp, planned_xmp, source.path())?;
+        let planned_aae = argument("--planned-aae")?;
+        validate_sidecar_plan_argument(SidecarKind::Aae, planned_aae, source.path())?;
         let invocation_id = next_invocation_id(session.stamp())?;
         let arguments_sha256 = self.arguments_sha256();
         let relative = !source.path().is_absolute()
@@ -778,9 +783,9 @@ impl LaunchCommand {
             _ => bail!("standard media plan requires an image or video worker"),
         };
         let receipt = serde_json::json!({
-            "schema_version": 3, "run_id": run_id, "invocation_id": invocation_id,
+            "schema_version": 4, "run_id": run_id, "invocation_id": invocation_id,
             "pipeline": pipeline, "action": action,
-            "input_argument": input, "source": proof, "target": target, "planned_xmp": planned_xmp,
+            "input_argument": input, "source": proof, "target": target, "planned_xmp": planned_xmp, "planned_aae": planned_aae,
             "img_fidelity": if pipeline == "img" { crate::infra::preflight_plan::ImgFidelityPlan::from_scan(source) } else { None },
             "queue_index": queue_index, "queue_total": queue_total,
             "working_directory": relative.then(std::env::current_dir).transpose()?,
@@ -791,6 +796,7 @@ impl LaunchCommand {
             invocation_id,
             arguments_sha256,
             planned_xmp: planned_xmp.clone(),
+            planned_aae: planned_aae.clone(),
             queue_index,
             queue_total,
         });
@@ -936,8 +942,12 @@ impl LaunchCommand {
                         anyhow::anyhow!("{}", source.path().display()).context(SourceLeafSymlink)
                     );
                 }
-                foundation::batch::planned_source::verify_xmp_claim_before_launch(
+                foundation::batch::planned_source::verify_sidecars_before_launch(
                     &pair[1],
+                    self.args
+                        .windows(2)
+                        .rfind(|pair| pair[0] == "--planned-aae")
+                        .map(|pair| pair[1].as_str()),
                     source.path(),
                 )
             })();

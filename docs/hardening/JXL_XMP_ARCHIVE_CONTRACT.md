@@ -48,6 +48,18 @@ Only pre-existing unrecognized-MakerNotes or invalid-UserComment-encoding warnin
 may use identical complete EXIF payload evidence; retain the warning in logs.
 Unknown diagnostics, errors, missing payloads and changed duplicate counts fail.
 
+At source cleanup, IMG binds each source to its specific output and to the XMP
+selected on both sides. Local delivery and Photos delivery re-read the files
+and discover companions again before unlink. A new, missing, replaced or
+ambiguous packet invalidates that pair. On resume, an already absent source
+can still have a pending XMP. Its identity is checked before removing it.
+
+Ordinary conversion cleanup keeps an XMP that is also selected by the output
+or by another neighbouring source, including a file outside the batch. A separate, byte-identical delivered copy or a complete JXL overlay
+can establish custody of the original packet. When another format proves only
+the embedded fields, cleanup keeps the original XML. A cleanup error after
+the media unlink reports the outstanding companion.
+
 ## Archival source routing
 
 The default IMG route protects functional archive value, not only visible
@@ -317,7 +329,20 @@ same JPEG are not two independent proofs: this path retains the official and
 independent reconstructions while avoiding the two full-file proof copies.
 Existing output is still checked against a fresh strict reconstruction, not
 accepted from filenames or an old manifest. Source and final output are checked
-again at the deletion boundary.
+again at the deletion boundary. Cleanup rechecks both filesystem identities and
+elects the current XMP companions on both sides. New or ambiguous companions,
+unpreserved AAE edits and replaced files keep the source in place. An adjacent
+media file that also uses the source XMP keeps that packet after JPEG restoration.
+The manifest records primary removal before any companion unlink. A per-file
+restoration or cleanup failure follows the selected batch error policy. In
+fail-fast mode the untouched eligible files count as unprocessed. A failure to
+persist a required recovery record stops cleanup under either policy.
+Parallel keep-source workers commit each verified result as it finishes. After
+interruption, the existing proofs survive and each existing JPEG is checked
+against a fresh reconstruction before reuse.
+Before publication, restoration checks the destination against earlier receipts.
+A second source that maps to an already claimed JPEG requires a separate output
+directory, including when overwrite is requested.
 
 XMP is staged before the processing-stage JPEG reconstruction, so known metadata
 conflicts do not cause another full JPEG scratch output. The staged XMP remains
@@ -351,7 +376,8 @@ replace the output's byte-hash proof.
 The restoration manifest retains existing proof rows across runs. An exclusively
 locked writer appends and synchronizes one proof before source deletion, then
 appends a `MFB_RESTORE_JPEG_DELETED` receipt after the existing final source/output
-gate removes the source and its proved sidecar. The receipt binds source path,
+gate removes the source JXL. The optional sidecar is considered separately
+after the primary receipt. The receipt binds source path,
 output path and both complete hashes to one preceding proof. Identical retained
 proofs can be reused after fresh media verification; changed identities or a
 previously deleted source that has reappeared cannot reuse deletion authority.
@@ -460,9 +486,8 @@ any report is written.
 
 Manifest V3 records safe relative paths, source-JXL hash, fresh reconstruction
 hash, committed JPEG hash, optional XMP hash, verification time, MFB/djxl
-versions, optional Photos UUID, and source-deletion state. The manifest is
-written to a unique temporary file, flushed, atomically renamed, and followed
-by a parent-directory flush.
+versions and source-deletion state. The locked local manifest synchronizes each
+new proof and removal receipt. Photos audit records identify their assets separately.
 
 Deletion order is non-negotiable:
 
@@ -472,8 +497,8 @@ Deletion order is non-negotiable:
 4. optional XMP sidecar is valid and hash-matched;
 5. manifest with `source_deleted=false` is durably committed;
 6. the current source/output hashes still match the proof;
-7. source JXL and its matching XMP are removed;
-8. manifest is durably updated to `source_deleted=true`.
+7. the verified source JXL is removed and its removal receipt is synchronized;
+8. an exclusive source XMP is removed after its identity, associations and delivered copy are rechecked. Shared XMP stays beside the other media.
 
 Any failed or ambiguous gate retains the source. A verifier treats a manifest,
 filesystem, or Photos-state disagreement as an integrity warning rather than a

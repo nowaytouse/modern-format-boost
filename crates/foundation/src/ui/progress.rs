@@ -427,6 +427,7 @@ pub enum FileProgressStage {
     VideoProcessing,
     FastImgEncode,
     ModernSourceInspection,
+    StandardInputInventory,
     FastImgSourcePreparation,
     FastImgSourceHashing,
 }
@@ -439,9 +440,12 @@ struct FileProgressEvent<'a> {
     processed: u64,
     total: u64,
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspected_files: Option<u64>,
 }
 
 struct FileProgressState {
+    inspected_files: Option<u64>,
     processed: u64,
     total: u64,
     finished: bool,
@@ -484,6 +488,8 @@ impl FileStageProgress {
             stage,
             state: enabled.then(|| {
                 Mutex::new(FileProgressState {
+                    inspected_files: matches!(stage, FileProgressStage::StandardInputInventory)
+                        .then_some(0),
                     processed: 0,
                     total,
                     finished: false,
@@ -511,6 +517,7 @@ impl FileStageProgress {
             stage: self.stage,
             processed: state.processed,
             total: state.total,
+            inspected_files: state.inspected_files,
             state: if state.finished {
                 "finished"
             } else {
@@ -543,6 +550,23 @@ impl FileStageProgress {
             }
             if state.update(processed, false, Instant::now()) {
                 self.emit(&state);
+            }
+        }
+    }
+
+    /// Record one classified regular file for standard input inventory.
+    pub fn inspected_file(&self) {
+        if let Some(state) = &self.state {
+            let mut state = crate::media_conversion_gate::mutex_guard_or_recover(
+                "file_stage_progress_inspection",
+                state.lock(),
+            );
+            if let Some(inspected) = &mut state.inspected_files {
+                *inspected = inspected.saturating_add(1);
+                let processed = state.processed;
+                if state.update(processed, false, Instant::now()) {
+                    self.emit(&state);
+                }
             }
         }
     }
@@ -2656,6 +2680,7 @@ mod tests {
     fn file_stage_updates_are_monotonic_throttled_and_finish_at_actual_count() {
         let start = Instant::now();
         let mut state = FileProgressState {
+            inspected_files: None,
             processed: 0,
             total: 10,
             finished: false,
@@ -2681,6 +2706,10 @@ mod tests {
             (FileProgressStage::VideoProcessing, "video_processing"),
             (FileProgressStage::FastImgEncode, "fast_img_encode"),
             (
+                FileProgressStage::StandardInputInventory,
+                "standard_input_inventory",
+            ),
+            (
                 FileProgressStage::ModernSourceInspection,
                 "modern_source_inspection",
             ),
@@ -2696,6 +2725,7 @@ mod tests {
             let json = serde_json::to_value(FileProgressEvent {
                 schema_version: 1,
                 stage_id: "42-3",
+                inspected_files: None,
                 stage,
                 processed: 2,
                 total: 7,

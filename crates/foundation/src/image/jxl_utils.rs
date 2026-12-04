@@ -118,7 +118,7 @@ pub fn djxl_completed_exact_jpeg_reconstruction(output: &std::process::Output) -
         && djxl_reported_exact_jpeg_reconstruction(&diagnostic)
 }
 
-fn run_jxl_reconstruction_probe(
+fn run_jxl_inspection(
     command: &mut std::process::Command,
     context: &str,
 ) -> Result<std::process::Output, String> {
@@ -390,24 +390,17 @@ pub fn probe_jpeg_reconstruction_eligibility(
     if !JxlinfoBuilder::new().check_available() || !DjxlBuilder::new().check_available() {
         return Err("jxlinfo and djxl are required for exact JPEG reconstruction probing".into());
     }
-    let mut info_command = JxlinfoBuilder::new().input(path).build();
-    let info = run_jxl_reconstruction_probe(&mut info_command, "JXL structure probe")?;
-    let mut info_diagnostic = info.stdout;
-    info_diagnostic.extend_from_slice(&info.stderr);
-    if !info.status.success() {
-        return Err(format!(
-            "jxlinfo rejected the JXL: {}",
-            first_nonempty_tool_line(&info_diagnostic)
-        ));
-    }
-    let advertises_reconstruction = String::from_utf8_lossy(&info_diagnostic)
-        .lines()
-        .any(|line| {
-            let line = line.to_ascii_lowercase();
-            line.contains("jpeg bitstream reconstruction")
-                && line.contains("available")
-                && !line.contains("not available")
-        });
+    let info = inspect_jxlinfo(path, "JXL structure probe")?;
+    let info_diagnostic = crate::infra::logging::combined_tool_output(
+        &String::from_utf8_lossy(&info.stdout),
+        &String::from_utf8_lossy(&info.stderr),
+    );
+    let advertises_reconstruction = info_diagnostic.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("jpeg bitstream reconstruction")
+            && line.contains("available")
+            && !line.contains("not available")
+    });
 
     let strict_output = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "jxl_exact_reconstruction_probe",
@@ -463,7 +456,7 @@ pub fn probe_jpeg_reconstruction_eligibility(
     .map_err(|error| format!("pixel reconstruction temp allocation failed: {error}"))?;
     let pixel_output = pixel_temp_dir.path().join("decoded.png");
     let mut pixel_command = DjxlBuilder::new().input(path).output(&pixel_output).build();
-    let pixel = run_jxl_reconstruction_probe(&mut pixel_command, "JXL pixel health probe")?;
+    let pixel = run_jxl_inspection(&mut pixel_command, "JXL pixel health probe")?;
     if !pixel.status.success() {
         return Err(format!(
             "djxl rejected both exact reconstruction ({strict_diagnostic}) and pixel decode ({})",
@@ -686,70 +679,113 @@ pub fn extract_icc_with_d50_patch(src: &Path) -> anyhow::Result<Option<tempfile:
     Ok(Some(temp_icc))
 }
 
-/// Verify that a JXL file is valid by checking its signature and optionally
-/// running jxlinfo. Verify the health of a JXL file.
-///
+/// Some jxlinfo builds return status zero even after the decoder rejects the file.
+pub(crate) fn jxlinfo_reported_decode_error(diagnostic: &str) -> bool {
+    diagnostic.lines().any(|line| {
+        let line = line.trim();
+        line.eq_ignore_ascii_case("decoder error") || line.starts_with("Error reading file:")
+    })
+}
+
+pub(crate) fn check_jxlinfo_result(output: &std::process::Output) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = stderr
+        .lines()
+        .chain(stdout.lines())
+        .find(|line| jxlinfo_reported_decode_error(line));
+    if output.status.success() && diagnostic.is_none() {
+        return Ok(());
+    }
+    Err(format!(
+        "jxlinfo failed ({}): {}",
+        output.status,
+        diagnostic
+            .or_else(|| stderr.lines().find(|s| !s.trim().is_empty()))
+            .unwrap_or("no diagnostic")
+    ))
+}
+
+pub(crate) fn inspect_jxlinfo(path: &Path, context: &str) -> Result<std::process::Output, String> {
+    let mut command = crate::tool_builders::JxlinfoBuilder::new()
+        .input(path)
+        .build();
+    let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command)
+        .and_then(|child| {
+            child.wait_liveness_timeout_for_short_task(
+                Duration::from_secs(120),
+                crate::process_runner::image_process_hard_timeout(),
+                context,
+            )
+        })
+        .map_err(|error| format!("{context}: {error}"))?;
+    let output = std::process::Output {
+        status: output.status,
+        stdout: output.stdout.into_bytes(),
+        stderr: output.stderr.into_bytes(),
+    };
+    check_jxlinfo_result(&output)?;
+    Ok(output)
+}
+
+pub(crate) struct JxlinfoHeader<'a> {
+    pub dimensions: (u32, u32),
+    pub animation: bool,
+    pub description: &'a str,
+}
+
+/// Read only the image summary. Box names, profile descriptions and diagnostics can
+/// also contain dimensions or channel names.
+pub(crate) fn jxlinfo_header(report: &str) -> Option<JxlinfoHeader<'_>> {
+    let mut headers = report.lines().filter_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("JPEG XL image, ")
+            .map(|rest| (false, rest))
+            .or_else(|| {
+                line.strip_prefix("JPEG XL animation, ")
+                    .map(|rest| (true, rest))
+            })
+    });
+    let (animation, header) = headers.next()?;
+    if headers.next().is_some() {
+        return None;
+    }
+    let (size, description) = header.split_once(',')?;
+    let (width, height) = size.split_once('x')?;
+    let dimensions = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    if dimensions.0 == 0 || dimensions.1 == 0 {
+        return None;
+    }
+    Some(JxlinfoHeader {
+        dimensions,
+        animation,
+        description,
+    })
+}
+
+/// Check the structure of an encoder output before further pixel or reconstruction checks.
 /// # Errors
-/// Returns an error message if the file is corrupt.
+/// Returns an error if the output is unavailable, malformed or cannot be inspected.
 pub fn verify_jxl_health(path: &Path) -> Result<(), String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut sig = [0u8; 2];
-    file.read_exact(&mut sig).map_err(|e| e.to_string())?;
-
-    if sig != [0xFF, 0x0A] && sig != [0x00, 0x00] {
-        crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-            "delivery_jxl",
-            format!(
-                "JXL AUDIT: Invalid signature | Forensic: Found {:02X}{:02X}; expected FF0A or \
-                 0000; refusing to parse non-JXL data",
-                sig[0], sig[1]
-            ),
-        );
-        return Err("Invalid JXL file signature".to_string());
+    if !crate::image_formats::jxl::verify_signature(path)
+        .map_err(|err| format!("cannot read JXL output signature: {err}"))?
+    {
+        return Err("output magic is not JXL".into());
     }
-
-    if crate::tool_builders::JxlinfoBuilder::new().check_available() {
-        let result = crate::tool_builders::JxlinfoBuilder::new()
-            .input(path)
-            .build()
-            .output();
-
-        match result {
-            Ok(output) if !output.status.success() => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let trimmed = stderr.trim();
-                crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                    "delivery_jxl",
-                    format!(
-                        "JXL AUDIT: Health check failed | Forensic: jxlinfo returned non-zero \
-                         exit; stderr: '{trimmed}'; bitstream is likely corrupt"
-                    ),
-                );
-                return Err(format!("JXL health check failed (jxlinfo): {trimmed}"));
-            }
-            Ok(_) => {}
-            Err(err) => {
-                crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                    "delivery_jxl",
-                    format!(
-                        "JXL AUDIT: Health check failed | Forensic: failed to execute jxlinfo \
-                         after availability check: {err}"
-                    ),
-                );
-                return Err(format!("JXL health check failed (jxlinfo exec): {err}"));
-            }
-        }
-    } else {
-        crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-            "delivery_jxl",
-            format!(
-                "JXL AUDIT: jxlinfo unavailable; only the container signature was checked for {}",
-                path.display()
-            ),
-        );
+    if crate::tool_builders::JxlinfoBuilder::check_available() {
+        inspect_jxlinfo(path, "JXL output health")?;
     }
-
+    // jxlinfo can print a valid image header and exit zero on a truncated last frame.
+    let file = crate::io_utils::open_regular_nofollow(path).map_err(|err| err.to_string())?;
+    let limit = usize::try_from(crate::constants::MAX_IMAGE_DECODE_ALLOC_BYTES)
+        .map_err(|_| "JXL decoder allocation limit exceeds the platform address space")?;
+    let image = ::jxl_oxide::JxlImage::builder()
+        .alloc_tracker(::jxl_oxide::AllocTracker::with_limit(limit))
+        .read(file)
+        .map_err(|err| err.to_string())?;
+    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+        return Err("JXL health check found an incomplete codestream".into());
+    }
     Ok(())
 }
 
@@ -1967,12 +2003,25 @@ mod tests {
             blake3::hash(&original_jpeg).to_hex().as_str()
         );
 
-        let mut changed_jpeg = original_jpeg;
+        let mut changed_jpeg = original_jpeg.clone();
         changed_jpeg.extend_from_slice(b"changed-metadata-tail");
         std::fs::write(&source, changed_jpeg)?;
         let error = verify_reconstructed_jpeg_bytes(&jxl, &source)
             .expect_err("a byte-different JPEG must not pass original reconstruction proof");
         assert!(error.contains("do not match independent JBRD reconstruction"));
+
+        // An empty COM and a binary COM are two independent, byte-exact JPEG segments.
+        let mut commented = original_jpeg;
+        commented.splice(2..2, [0xff, 0xfe, 0, 2, 0xff, 0xfe, 0, 5, 0xfe, 0, 0xff]);
+        std::fs::write(&source, &commented)?;
+        std::fs::write(&jxl, encoder.encode_jpeg(&commented)?)?;
+        assert_eq!(
+            verify_reconstructed_jpeg_bytes(&jxl, &source).map_err(anyhow::Error::msg)?,
+            blake3::hash(&commented).to_hex().as_str()
+        );
+        commented[10] ^= 1;
+        std::fs::write(&source, commented)?;
+        assert!(verify_reconstructed_jpeg_bytes(&jxl, &source).is_err());
 
         let pixel_jxl = temp.path().join("pixel-only.jxl");
         let mut pixel_encoder = jpegxl_rs::encoder_builder()
@@ -2177,13 +2226,25 @@ mod tests {
 
     #[test]
     fn test_verify_jxl_health_basic() {
-        let mut temp = NamedTempFile::new().unwrap();
-        temp.write_all(&[0xFF, 0x0A]).unwrap();
-        assert!(verify_jxl_health(temp.path()).is_ok());
-
-        let mut invalid_temp = NamedTempFile::new().unwrap();
-        invalid_temp.write_all(&[0x00, 0x01]).unwrap();
-        assert!(verify_jxl_health(invalid_temp.path()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(verify_jxl_health(&dir.path().join("missing.jxl")).is_err());
+        let temp = NamedTempFile::new().unwrap();
+        for invalid in [
+            b"".as_slice(),
+            &[0xFF, 0x0A],
+            &[0; 12],
+            crate::constants::JXL_CONTAINER_MAGIC,
+            &include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture")[..442],
+        ] {
+            std::fs::write(temp.path(), invalid).unwrap();
+            assert!(verify_jxl_health(temp.path()).is_err());
+        }
+        std::fs::write(
+            temp.path(),
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture"),
+        )
+        .unwrap();
+        verify_jxl_health(temp.path()).unwrap();
     }
 
     #[test]

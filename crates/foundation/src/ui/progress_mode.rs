@@ -869,13 +869,10 @@ macro_rules! log_eprintln {
     }};
 }
 
-// ── XMP merge + JXL + Images live counter ────────────────────────────────────
-// Tracks XMP sidecar merge, JXL success, and image conversion success/failure;
-// same line.
+// Media outcomes and sidecar results have separate counters.
 
-static XMP_ATTEMPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static XMP_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 static XMP_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
-static JXL_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
 static IMAGE_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -889,9 +886,8 @@ static FALLBACK_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Use this when starting a new batch or session to ensure progress counters
 /// are accurate.
 pub fn reset_session_stats() {
-    XMP_ATTEMPT_COUNT.store(0, Ordering::Relaxed);
+    XMP_FAIL_COUNT.store(0, Ordering::Relaxed);
     XMP_SUCCESS_COUNT.store(0, Ordering::Relaxed);
-    JXL_SUCCESS_COUNT.store(0, Ordering::Relaxed);
     IMAGE_SUCCESS_COUNT.store(0, Ordering::Relaxed);
     IMAGE_FAIL_COUNT.store(0, Ordering::Relaxed);
     IMAGE_SKIP_COUNT.store(0, Ordering::Relaxed);
@@ -917,17 +913,12 @@ pub fn fallback_success() {
 /// Call when a JXL conversion completes successfully (e.g. from
 /// `finalize_task`).
 pub fn jxl_success() {
-    JXL_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(target: "mfb.algorithm", "JXL encoding stage completed");
 }
 
-/// Call on successful image conversion. Prints milestone line on EVERY success
-/// (persistent display). Same line shows XMP count and Images OK/failed (JXL
-/// merged into Images) when non-zero.
+/// Count the final worker outcome once, after delivery and checkpoint validation.
 pub fn image_processed_success() {
-    let img_ok = IMAGE_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let img_fail = IMAGE_FAIL_COUNT.load(Ordering::Relaxed);
-    // Always emit status line on every image success for persistent display
-    emit_combined_status_line(img_ok, img_fail);
+    IMAGE_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn image_processed_failure() {
@@ -960,10 +951,6 @@ pub fn image_skipped(path: &std::path::Path, reason: &str) {
         reason
     );
     log_eprintln!("{}", line);
-    emit_combined_status_line(
-        IMAGE_SUCCESS_COUNT.load(Ordering::Relaxed),
-        IMAGE_FAIL_COUNT.load(Ordering::Relaxed),
-    );
 }
 
 /// Call when an image is completely ignored (e.g. animated media in static-only
@@ -990,10 +977,6 @@ pub fn image_ignored(path: &std::path::Path, reason: &str, ignore_class: Option<
         reason
     );
     log_eprintln!("{}", line);
-    emit_combined_status_line(
-        IMAGE_SUCCESS_COUNT.load(Ordering::Relaxed),
-        IMAGE_FAIL_COUNT.load(Ordering::Relaxed),
-    );
 }
 
 pub fn video_processed_success() {
@@ -1090,6 +1073,7 @@ pub fn append_stats_to_line(line: &str) -> String {
     let vid_skip = VIDEO_SKIP_COUNT.load(Ordering::Relaxed);
 
     if xmp_ok == 0
+        && XMP_FAIL_COUNT.load(Ordering::Relaxed) == 0
         && img_ok == 0
         && img_fail == 0
         && img_skip == 0
@@ -1154,10 +1138,7 @@ pub fn get_current_stats_string() -> String {
     let img_fail = IMAGE_FAIL_COUNT.load(Ordering::Relaxed);
     let img_skip = IMAGE_SKIP_COUNT.load(Ordering::Relaxed);
     let xmp_ok = XMP_SUCCESS_COUNT.load(Ordering::Relaxed);
-    let xmp_total = XMP_ATTEMPT_COUNT.load(Ordering::Relaxed);
-    let xmp_done = false;
-    let xmp_failed = xmp_total.saturating_sub(xmp_ok);
-    let jxl_ok = JXL_SUCCESS_COUNT.load(Ordering::Relaxed);
+    let xmp_failed = XMP_FAIL_COUNT.load(Ordering::Relaxed);
     let preprocess_ok = PREPROCESSING_COUNT.load(Ordering::Relaxed);
     let fallback_ok = FALLBACK_SUCCESS_COUNT.load(Ordering::Relaxed);
     let vid_ok = VIDEO_SUCCESS_COUNT.load(Ordering::Relaxed);
@@ -1177,16 +1158,13 @@ pub fn get_current_stats_string() -> String {
             fallback_ok,
         )
     } else {
-        format_xmp_jxl_images_line(
+        format_image_stats_line(
             xmp_ok,
-            xmp_done,
             xmp_failed,
-            jxl_ok,
             img_ok,
             img_fail,
             img_skip,
             preprocess_ok,
-            fallback_ok,
         )
     };
 
@@ -1290,25 +1268,16 @@ fn format_video_stats_line(
     parts.join(&format!("{} ", colors::DIM))
 }
 
-const fn emit_combined_status_line(_img_ok: u64, _img_fail: u64) {
-    // Deprecated: UI now relies on inline stats via get_current_stats_string()
-    // in TaskResult
-}
-
-fn format_xmp_jxl_images_line(
+fn format_image_stats_line(
     xmp_ok: u64,
-    _xmp_done: bool,
     xmp_failed: u64,
-    jxl_ok: u64,
-    img_ok: u64,
+    images_ok: u64,
     img_fail: u64,
     img_skip: u64,
     preprocess_ok: u64,
-    _fallback_ok: u64,
 ) -> String {
     let ok_mark = crate::media_conversion_gate::ui_icon_pick("✓", "+");
     let fail_mark = crate::media_conversion_gate::ui_icon_pick("✗", "x");
-    let images_ok = img_ok + jxl_ok;
     let mut parts = Vec::new();
 
     // XMP Stats: X: 12✓
@@ -1388,18 +1357,12 @@ fn format_xmp_jxl_images_line(
 
 /// Call when an XMP sidecar is found and a merge is about to be attempted.
 pub fn xmp_merge_attempt() {
-    XMP_ATTEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(target: "mfb.algorithm", "XMP merge started");
 }
 
-/// Call on successful merge. Prints milestone line on EVERY merge (persistent
-/// display). Same line shows XMP count and Images OK/failed (JXL merged into
-/// Images) when non-zero.
+/// Count a sidecar once, after the selected merger or its fallback succeeds.
 pub fn xmp_merge_success() {
-    let _success = XMP_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    // Always emit status line on every XMP merge for persistent display
-    let img_ok = IMAGE_SUCCESS_COUNT.load(Ordering::Relaxed);
-    let img_fail = IMAGE_FAIL_COUNT.load(Ordering::Relaxed);
-    emit_combined_status_line(img_ok, img_fail);
+    XMP_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Format a statistics status line with the 📊 emoji prefix (for run log
@@ -1411,6 +1374,7 @@ pub fn format_status_line(msg: &str) -> String {
 
 /// Call on failed merge. Logs the error on its own line.
 pub fn xmp_merge_failure(msg: &str) {
+    XMP_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
     let stats = fmt_stats_line_final("");
     crate::ui_stderr::line(
         symbols::WARNING,
@@ -1424,8 +1388,9 @@ pub fn xmp_merge_failure(msg: &str) {
 /// non-zero.
 pub fn xmp_merge_finalize() {
     let is_video = IS_VIDEO_MODE.load(Ordering::Relaxed);
-    let xmp_total = XMP_ATTEMPT_COUNT.load(Ordering::Relaxed);
-    let jxl_ok = JXL_SUCCESS_COUNT.load(Ordering::Relaxed);
+    let xmp_ok = XMP_SUCCESS_COUNT.load(Ordering::Relaxed);
+    let xmp_failed = XMP_FAIL_COUNT.load(Ordering::Relaxed);
+    let has_xmp_result = xmp_ok > 0 || xmp_failed > 0;
     let img_ok = IMAGE_SUCCESS_COUNT.load(Ordering::Relaxed);
     let img_fail = IMAGE_FAIL_COUNT.load(Ordering::Relaxed);
     let img_skip = IMAGE_SKIP_COUNT.load(Ordering::Relaxed);
@@ -1436,15 +1401,19 @@ pub fn xmp_merge_finalize() {
     let vid_fail = VIDEO_FAIL_COUNT.load(Ordering::Relaxed);
 
     if is_video {
-        if vid_ok > 0 || vid_fail > 0 || xmp_total > 0 || preprocess_ok > 0 || fallback_ok > 0 {
+        if vid_ok > 0
+            || vid_fail > 0
+            || vid_skip > 0
+            || has_xmp_result
+            || preprocess_ok > 0
+            || fallback_ok > 0
+        {
             let mut parts = Vec::new();
-            if xmp_total > 0 {
-                let success = XMP_SUCCESS_COUNT.load(Ordering::Relaxed);
-                let failed = xmp_total.saturating_sub(success);
-                parts.push(if failed > 0 {
-                    format!("XMP: {success} OK, {failed} failed")
+            if has_xmp_result {
+                parts.push(if xmp_failed > 0 {
+                    format!("XMP: {xmp_ok} OK, {xmp_failed} failed")
                 } else {
-                    format!("XMP: {success} OK")
+                    format!("XMP: {xmp_ok} OK")
                 });
             }
             if vid_ok > 0 || vid_fail > 0 || vid_skip > 0 {
@@ -1470,36 +1439,24 @@ pub fn xmp_merge_finalize() {
         return;
     }
 
-    if xmp_total > 0 {
-        let success = XMP_SUCCESS_COUNT.load(Ordering::Relaxed);
-        let failed = xmp_total.saturating_sub(success);
-        let msg = format_xmp_jxl_images_line(
-            success,
-            true,
-            failed,
-            jxl_ok,
+    if has_xmp_result {
+        let msg = format_image_stats_line(
+            xmp_ok,
+            xmp_failed,
             img_ok,
             img_fail,
             img_skip,
             preprocess_ok,
-            fallback_ok,
         );
         let line = fmt_stats_line_final(&msg);
         emit_stderr(&line);
-    } else if jxl_ok > 0
-        || img_ok > 0
-        || img_fail > 0
-        || img_skip > 0
-        || preprocess_ok > 0
-        || fallback_ok > 0
-    {
+    } else if img_ok > 0 || img_fail > 0 || img_skip > 0 || preprocess_ok > 0 || fallback_ok > 0 {
         let mut parts = Vec::new();
-        let images_ok = img_ok + jxl_ok;
-        if images_ok > 0 || img_fail > 0 || img_skip > 0 {
+        if img_ok > 0 || img_fail > 0 || img_skip > 0 {
             let mut img_part = if img_fail > 0 {
-                format!("Images: {images_ok} OK, {img_fail} failed")
+                format!("Images: {img_ok} OK, {img_fail} failed")
             } else {
-                format!("Images: {images_ok} OK")
+                format!("Images: {img_ok} OK")
             };
             if img_skip > 0 {
                 let _ = write!(img_part, " ({img_skip} skipped)");
@@ -1520,6 +1477,34 @@ pub fn xmp_merge_finalize() {
 #[cfg(test)]
 mod terminal_ux_tests {
     use super::*;
+
+    #[test]
+    fn attempts_and_encoder_success_do_not_count_as_deliveries() {
+        // Counters are process-wide. Run this sequence with a fresh worker's initial state.
+        const CHILD: &str = "MFB_TEST_PROGRESS_OUTCOMES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        set_plain_mode(true);
+        let stats = || crate::logging::strip_ansi_str(&get_current_stats_string());
+        xmp_merge_attempt();
+        jxl_success();
+        assert!(stats().contains("X:0+ I:0+"));
+        xmp_merge_success();
+        image_processed_success();
+        image_processed_failure();
+        assert!(stats().contains("X:1+ I:1+1x"));
+        xmp_merge_attempt();
+        xmp_merge_failure("synthetic final failure");
+        assert!(stats().contains("X:1+1x I:1+1x"));
+    }
 
     #[test]
     #[serial_test::serial]

@@ -85,8 +85,9 @@ On exit, drag-and-drop moves worker `img_*` / `vid_*` logs and jsonl traces, `MF
 
 ## Native history inspection
 
-The GUI reads `session_audit_{stamp}.jsonl` in the resolved log root and its
-`Bundle_{stamp}` archives. Versioned `MFB_HISTORY_CONTEXT`,
+The GUI opens `history.sqlite3` in the resolved log root and can also read
+legacy `session_audit_{stamp}.jsonl` files and their archived bundles.
+Versioned `MFB_HISTORY_CONTEXT`,
 `MFB_HISTORY_SUMMARY`, `MFB_HISTORY_VERIFICATION` and `MFB_HISTORY_FINISHED`
 payloads live inside the existing `{ts,event}` records; no extra files are
 written into source media directories. Each context identifies one operation
@@ -97,8 +98,22 @@ source/output inventories and the exact verifier count-status label; neither
 is interpreted as a Photos asset count. A terminal error remains an error even
 after a clean verification. Missing terminal evidence, old summaries, malformed
 or unsupported records cannot become confirmed-success records merely because
-the files were archived. The history window is read-only and does not access
-Photos, rerun processing or delete logs.
+the files were archived. Opening a history entry reads its saved evidence.
+
+Onscreen diagnostics default to WARN and file diagnostics to DEBUG. The worker
+applies these thresholds separately. For example, DEBUG candidate-start events
+can be present in the structured file while hidden in the window. The live view
+also bounds its queue and visible tail. For a recorded batch, open its processing
+output in history to inspect the saved rows for that run. The output storage
+receipt reports observed rows, committed rows and committed UTF-8 bytes. An
+absent receipt leaves completeness unknown. A diagnostic group can contain
+several rows about the same file. The page count includes unreadable rows and
+rows hidden by the privacy filter. The displayed-content count excludes both.
+
+A selected-run diagnostic export includes the history display status key and the
+recorded terminal evidence for per-file failures, Photos quarantine and
+unavailable independent verification. Older terminal records leave those fields
+null. The export and the cleanup detail view read the same cleanup record.
 
 ## Training corpus thresholds
 

@@ -10,10 +10,10 @@ use dev::infra::drag_drop::{
     ScanRoute, acquire_global_lock, build_size_comparison_summary,
     delete_fast_img_shortest_path_output_dir, exact_fast_img_photos_cleanup_recovery,
     fast_img_cleanup_checkpoint_digest, fast_img_partial_cleanup_verified,
-    fast_img_partial_delivery_presentation, fast_img_reported_output_bytes,
-    fast_img_retained_file_names, fast_img_retained_only_verified, fast_img_session_size_metrics,
+    fast_img_partial_delivery_presentation, fast_img_retained_file_names,
+    fast_img_retained_only_verified, fast_img_session_size_metrics,
     observe_historical_fast_img_outputs, recover_fast_img_shortest_path_output_dir,
-    run_unified_verification, safety_check, scan_content, sync_non_media_files,
+    run_unified_verification, safety_check, scan_content_with_progress, sync_non_media_files,
 };
 use dev::infra::elapsed_spinner::{print_elapsed, update_terminal_title};
 use dev::infra::fastmode_paths::{
@@ -50,7 +50,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use walkdir::WalkDir;
 
 const DRAG_DROP_CHILD_ULTIMATE: bool = true;
 const DRAG_DROP_CHILD_VERBOSE: bool = true;
@@ -136,6 +135,10 @@ struct Args {
     /// Explicitly inspect this saved Photos task's originals from the manual preview.
     #[arg(long, hide = true, value_name = "SAVED_OUTPUT", requires_all = ["plan_json", "shortest_path"])]
     inspect_saved_photos: Option<PathBuf>,
+
+    /// Check current failed sources and companions without reserving their retry.
+    #[arg(long, hide = true, requires_all = ["plan_json", "retry_failed_parent"], conflicts_with = "inspect_saved_photos")]
+    inspect_failed_inputs: bool,
 
     /// Update old Fast IMG recovery records without processing media or opening Photos.
     #[arg(long, conflicts_with_all = [
@@ -370,31 +373,6 @@ fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
         // drag_and_drop_processor was compiled
         project_root.join("target").join("release").join(name)
     }
-}
-
-fn du_size_recursive(path: &Path) -> Result<u64> {
-    let mut total: u64 = 0;
-    if path.is_dir() {
-        for entry in WalkDir::new(path) {
-            match entry {
-                Ok(e) => {
-                    if e.path().is_file() {
-                        match e.metadata() {
-                            Ok(meta) => total += meta.len(),
-                            Err(err) => eprintln!(
-                                "[DRAG] du metadata failed ({}): {err}",
-                                e.path().display()
-                            ),
-                        }
-                    }
-                }
-                Err(err) => eprintln!("[DRAG] du walk failed under {}: {err}", path.display()),
-            }
-        }
-    } else if path.is_file() {
-        total = path.metadata()?.len();
-    }
-    Ok(total)
 }
 
 fn adjacent_output(input: &Path, suffix: &str) -> PathBuf {
@@ -1281,6 +1259,23 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
     Ok(bound)
 }
 
+// Entries already in the set are pairwise non-overlapping.
+fn overlapping_path<'a>(paths: &'a BTreeSet<PathBuf>, path: &Path) -> Option<&'a PathBuf> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let previous = paths
+        .range::<Path, _>((Unbounded, Included(path)))
+        .next_back();
+    if let Some(previous) = previous
+        && path.starts_with(previous)
+    {
+        return Some(previous);
+    }
+    paths
+        .range::<Path, _>((Excluded(path), Unbounded))
+        .next()
+        .filter(|next| next.starts_with(path))
+}
+
 fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
     if !mode_uses_standard_pipeline(&args.mode) || args.inputs.len() < 2 {
         let planned = bind_processing_output(args)?;
@@ -1319,26 +1314,29 @@ fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
             fs::canonicalize(input).with_context(|| format!("inspect input {}", input.display()))
         })
         .collect::<Result<Vec<_>>>()?;
-    for (index, input) in inputs.iter().enumerate() {
+    let mut input_paths = BTreeSet::new();
+    for input in &inputs {
         anyhow::ensure!(
             input.to_str().is_some(),
             "input path is not UTF-8: {}",
             input.display()
         );
-        for other in &inputs[..index] {
-            anyhow::ensure!(
-                !input.starts_with(other) && !other.starts_with(input),
+        if let Some(other) = overlapping_path(&input_paths, input) {
+            bail!(
                 "duplicate or overlapping inputs: {} and {}",
                 other.display(),
                 input.display()
             );
         }
+        input_paths.insert(input.clone());
     }
     let mut plans: Vec<Args> = Vec::new();
     let mut outputs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut template = args.clone();
+    template.inputs.clear();
     for (index, input) in args.inputs.iter().enumerate() {
-        let mut planned = args.clone();
-        planned.inputs = vec![std::path::absolute(input)?];
+        let mut planned = template.clone();
+        planned.inputs.push(std::path::absolute(input)?);
         if !args.in_place {
             let output = if let Some(root) = &args.output {
                 let name = input
@@ -1354,17 +1352,15 @@ fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
             };
             let output = std::path::absolute(output)?;
             let resolved = resolve_planned_output(&output)?;
-            for source in &inputs {
-                anyhow::ensure!(
-                    !resolved.starts_with(source) && !source.starts_with(&resolved),
+            if let Some(source) = overlapping_path(&input_paths, &resolved) {
+                bail!(
                     "output overlaps an input: {} and {}",
                     output.display(),
                     source.display()
                 );
             }
-            for previous in &outputs {
-                anyhow::ensure!(
-                    !resolved.starts_with(previous) && !previous.starts_with(&resolved),
+            if let Some(previous) = overlapping_path(&outputs, &resolved) {
+                bail!(
                     "overlapping outputs: {} and {}",
                     previous.display(),
                     resolved.display()
@@ -1400,18 +1396,55 @@ fn resolve_planned_output(output: &Path) -> Result<PathBuf> {
 }
 
 fn scan_standard_inputs(plans: &[Args], session: Option<&AppSession>) -> Result<Vec<ContentScan>> {
-    plans
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total = u64::try_from(plans.len()).context("input count overflow")?;
+    if let Some(session) = session {
+        session.append_line(
+            session.session_log(),
+            &format!("STANDARD_INPUT_INVENTORY start completed=0/{total} complete=false"),
+        )?;
+    }
+    let progress = foundation::progress::FileStageProgress::new(
+        total,
+        foundation::progress::FileProgressStage::StandardInputInventory,
+    );
+    let mut completed = 0u64;
+    let result: Result<Vec<ContentScan>> = plans
         .iter()
         .enumerate()
         .map(|(index, args)| {
             let scoped = input_audit_session(session, index, plans.len());
-            scan_content(
+            let scan = scan_content_with_progress(
                 args.inputs.first().context("input required")?,
                 processing_filter(args),
                 scoped.as_ref().map(|s| s.session_audit()),
-            )
+                || progress.inspected_file(),
+            )?;
+            completed += 1;
+            progress.set(completed);
+            Ok(scan)
         })
-        .collect()
+        .collect();
+    progress.finish();
+    let log_result = session.map_or(Ok(()), |session| {
+        session.append_line(
+            session.session_log(),
+            &format!(
+                "STANDARD_INPUT_INVENTORY end completed={completed}/{total} complete={}",
+                result.is_ok()
+            ),
+        )
+    });
+    match (result, log_result) {
+        (Ok(scans), Ok(())) => Ok(scans),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(log_error)) => {
+            Err(error.context(format!("inventory end log write failed: {log_error:#}")))
+        }
+    }
 }
 
 fn input_audit_session(
@@ -1519,15 +1552,25 @@ fn bind_scanned_sources(
     scan: &ContentScan,
 ) -> Result<Vec<LaunchCommand>> {
     use foundation::batch::planned_source::{
-        PlannedSource, PlannedXmpIndex, encode_single_source_xmp,
+        PlannedSidecarIndex, PlannedSource, SidecarKind, encode_single_source_sidecars,
     };
 
     let mut image_sources = std::collections::HashMap::new();
     let mut video_sources = std::collections::HashMap::new();
     let mut xmp_sources = std::collections::HashMap::new();
+    let mut aae_sources = std::collections::HashMap::new();
     for entry in &scan.entries {
         if entry.route == ScanRoute::Sidecar {
             xmp_sources.insert(entry.source.path(), &entry.source);
+        }
+        if entry.route == ScanRoute::CopyOnly
+            && entry
+                .source
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"))
+        {
+            aae_sources.insert(entry.source.path(), &entry.source);
         }
         if !entry.selected {
             continue;
@@ -1551,8 +1594,17 @@ fn bind_scanned_sources(
     if image_sources.is_empty() && video_sources.is_empty() {
         return Ok(Vec::new());
     }
-    let xmp_index = PlannedXmpIndex::new(
+    let xmp_index = PlannedSidecarIndex::new(
+        SidecarKind::Xmp,
         xmp_sources.keys().copied(),
+        scan.entries
+            .iter()
+            .filter(|entry| matches!(entry.route, ScanRoute::Image | ScanRoute::Video))
+            .map(|entry| entry.source.path()),
+    );
+    let aae_index = PlannedSidecarIndex::new(
+        SidecarKind::Aae,
+        aae_sources.keys().copied(),
         scan.entries
             .iter()
             .filter(|entry| matches!(entry.route, ScanRoute::Image | ScanRoute::Video))
@@ -1577,16 +1629,21 @@ fn bind_scanned_sources(
                     input.display()
                 )
             })?;
-            let xmp_claim = if scan.source_root.is_some() {
-                xmp_index.encode_for(input, &xmp_sources)?
+            let (xmp_claim, aae_claim) = if scan.source_root.is_some() {
+                (
+                    xmp_index.encode_for(input, &xmp_sources)?,
+                    aae_index.encode_for(input, &aae_sources)?,
+                )
             } else {
-                encode_single_source_xmp(input)?
+                encode_single_source_sidecars(input)?
             };
             command.args.extend([
                 "--planned-source".to_owned(),
                 PlannedSource::encode(source)?,
                 "--planned-xmp".to_owned(),
                 xmp_claim,
+                "--planned-aae".to_owned(),
+                aae_claim,
             ]);
             Ok(command.with_sources(vec![source.clone()]))
         })
@@ -1699,13 +1756,7 @@ fn run_post_adjacent_steps(
         )?;
     }
     finalize_handoff_preservation(target, &output, session)?;
-    sync_non_media_files(
-        target,
-        &output,
-        scan,
-        &cli_binary(project_root, "img"),
-        Some(session.session_audit()),
-    )?;
+    sync_non_media_files(target, &output, scan, Some(session.session_audit()))?;
     foundation::batch_control::checkpoint()?;
     draw_separator("Auto Verification");
     println!(
@@ -1884,18 +1935,6 @@ fn run_fast_img_post_success(
         && foundation::fast_img_store::failed_retry_context(output_dir)?.is_some();
     let cleanup_output_path =
         std::path::absolute(output_dir).context("resolve output cleanup receipt path")?;
-    if recovery.is_none() && args.mode != LaunchMode::FastVid {
-        match fast_img_reported_output_bytes(
-            summary.fast_img_session_output_bytes,
-            output_dir,
-            args.delivery_strategy().unwrap_or("jxl"),
-        ) {
-            Ok(bytes) => summary.fast_img_size_after_override = Some(bytes),
-            Err(error) => {
-                eprintln!("[WARN] Fast IMG output byte measurement unavailable: {error:#}")
-            }
-        }
-    }
 
     draw_separator("Auto Verification");
     println!(
@@ -3318,13 +3357,18 @@ fn run_drag_drop_inner(
     if mode_needs_img_vid_binaries(&args.mode) {
         ensure_tools_ready(&root, &args.mode)?;
     }
-    if args.mode == LaunchMode::FastVid && args.dry_run {
-        // Let the worker inspect GIF contents so preview and import use the same admission rule.
-        let mut command = plan_cli_invocations(args, &root, session)?
-            .pop()
-            .context("GIF preview requires a worker command")?;
-        command.args.insert(1, "--dry-run".into());
-        return command.run(false);
+    if args.dry_run
+        && (args.mode == LaunchMode::FastVid
+            || (args.mode == LaunchMode::FastImg
+                && (args.retry || args.resume || args.retry_failed)))
+    {
+        let commands = plan_cli_invocations(args, &root, session)?;
+        anyhow::ensure!(!commands.is_empty(), "media preview requires an input");
+        for mut command in commands {
+            command.args.insert(1, "--dry-run".into());
+            command.run(false)?;
+        }
+        return Ok(());
     }
     if !args.dry_run
         && mode_needs_db_health(&args.mode)
@@ -3749,10 +3793,6 @@ fn run_drag_drop_inner(
         }
     }
 
-    let compare_sizes = !mode_uses_standard_pipeline(&args.mode)
-        || summary
-            .total_count(0)
-            .is_some_and(|succeeded| succeeded > 0);
     let mut size_summary_block: Option<String> = None;
     if !args.dry_run && pipeline_summary_has_reportable_outcome(&summary) {
         if summary.integrity_state == Some("WARNINGS") {
@@ -3785,47 +3825,21 @@ fn run_drag_drop_inner(
             }
         }
         print_summary_report(&summary);
-        if let Some(ref scan) = scan
-            && first_error.is_none()
-            && compare_sizes
+        if (summary.total_count(0).is_some_and(|count| count > 0)
+            || summary
+                .fast_img_session_converted
+                .is_some_and(|count| count > 0))
+            && let Some((_, bytes)) = dev::app::session::converted_size_receipt(&summary)
+            && let Some((before, after)) = bytes.input_bytes.zip(bytes.output_bytes)
         {
-            let size_comparison = if args.uses_checkpoint() {
-                let before = summary
-                    .fast_img_session_source_bytes
-                    .unwrap_or(scan.media_total_size);
-                summary
-                    .fast_img_size_after_override
-                    .or(summary.fast_img_session_output_bytes)
-                    .map(|after| (before, after))
-            } else if args.in_place {
-                Some((scan.media_total_size, scan.media_total_size))
-            } else if plans.len() > 1 {
-                let after = plans.iter().try_fold(0u64, |total, plan| {
-                    let output = plan
-                        .output
-                        .as_ref()
-                        .context("multi-input output is not bound")?;
-                    total
-                        .checked_add(du_size_recursive(output)?)
-                        .context("batch output byte count overflow")
-                })?;
-                Some((scan.media_total_size, after))
-            } else {
-                Some((
-                    scan.media_total_size,
-                    du_size_recursive(&adjacent_output_dir(args))?,
-                ))
-            };
-            if let Some((before, after)) = size_comparison {
-                let block = build_size_comparison_summary(
-                    before,
-                    after,
-                    if args.in_place { "every" } else { "normal" },
-                    processing_filter(args).verify_mode_label(),
-                );
-                println!("\n{block}");
-                size_summary_block = Some(block);
-            }
+            let block = build_size_comparison_summary(
+                before,
+                after,
+                if args.in_place { "in-place" } else { "normal" },
+                processing_filter(args).verify_mode_label(),
+            );
+            println!("\n{block}");
+            size_summary_block = Some(block);
         }
     }
     if let Some(sess) = session
@@ -3848,40 +3862,6 @@ fn run_drag_drop_inner(
 
     if let Some(err) = first_error {
         return Err(err);
-    }
-
-    if plans.len() == 1
-        && compare_sizes
-        && session.is_some()
-        && let Some(output_dir) = &args.output
-    {
-        let sizes = if args.uses_checkpoint() {
-            summary
-                .fast_img_session_source_bytes
-                .zip(summary.fast_img_size_after_override)
-        } else if let Some(source_dir) = args.inputs.first() {
-            Some((
-                du_size_recursive(source_dir)?,
-                du_size_recursive(output_dir)?,
-            ))
-        } else {
-            None
-        };
-        if let Some((source_size, output_size)) = sizes {
-            let ratio = if source_size > 0 {
-                foundation::numeric_cast::u64_to_f64(output_size)
-                    / foundation::numeric_cast::u64_to_f64(source_size)
-            } else {
-                0.0
-            };
-            println!(
-                "{} Source: {} → Output: {} ({:.1}%)",
-                pick_symbol("📊", "[STATS]"),
-                format_bytes(source_size),
-                format_bytes(output_size),
-                ratio * 100.0
-            );
-        }
     }
 
     if !args.dry_run && pipeline_summary_has_reportable_outcome(&summary) {
@@ -4348,22 +4328,21 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         bail!("{reason}");
     }
     let previous_delivery_conflict = conflict.is_some();
-    let inspectable_receipts = if let Some(marker) = saved_previous
-        && args.shortest_path
-        && marker.is_terminal()
-        && marker.photos_library_path.is_some()
-        && (!marker.photos_imported_assets.is_empty() || !marker.tier2_imported_assets.is_empty())
-        && !previous_delivery_conflict
-    {
-        Some(marker.photos_imported_assets.len() + marker.tier2_imported_assets.len())
-    } else {
-        None
-    };
+    let recorded_receipts = saved_previous
+        .filter(|_| args.shortest_path)
+        .map(|marker| marker.photos_imported_assets.len() + marker.tier2_imported_assets.len())
+        .filter(|&count| count > 0);
+    let inspectable_receipts = recorded_receipts.filter(|_| {
+        !previous_delivery_conflict
+            && saved_previous
+                .is_some_and(|marker| marker.is_terminal() && marker.photos_library_path.is_some())
+    });
     let previous = saved_previous.map(|marker| serde_json::json!({
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
         "terminal": marker.is_terminal(),
         "recorded_failed_count": marker.failed_source_count(),
+        "recorded_photos_receipts": recorded_receipts,
         "inspectable_photos_receipts": inspectable_receipts,
         "failed_retry_parent_output": previous_context.as_ref().map(|context| &context.parent().working_copy),
         "delivery_conflict": previous_delivery_conflict,
@@ -4493,12 +4472,20 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     if args.shortest_path {
         unknown.push("photos_duplicate_count");
     }
+    let mut overlap = None;
     let saved_photos = args.inspect_saved_photos.as_deref().map(|selected| -> Result<_> {
         let marker = saved_previous.context("no saved task for the requested Photos inspection")?;
         anyhow::ensure!(selected.as_os_str() == marker.working_copy.as_os_str(), "saved Photos task changed before inspection");
         let recorded = inspectable_receipts.context("Photos inspection requires a completed task with matching library and recorded originals")?;
         let verified = if delivery_conflict(marker, previous_context.as_ref())?.is_none() {
-            foundation::fast_img::inspect_saved_photos_originals(marker).ok()
+            if decision == "fresh" {
+                foundation::fast_img::inspect_saved_photos_overlap(marker, input).ok().map(|(verified, count)| {
+                    overlap = count;
+                    verified
+                })
+            } else {
+                foundation::fast_img::inspect_saved_photos_originals(marker).ok()
+            }
         } else {
             None
         };
@@ -4521,11 +4508,80 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         "occupied_outputs": occupied.into_iter().map(|(path, ownership)| serde_json::json!({"path": path, "ownership": ownership})).collect::<Vec<_>>(),
         "currently_verified_completed": null,
         "currently_verified_reusable": null,
-        "potential_duplicate_photos": null,
+        "potential_duplicate_photos": overlap,
         "unknown": unknown,
     });
     if let Some(inspection) = saved_photos {
         report["saved_photos_originals"] = inspection;
+    }
+    if args.inspect_failed_inputs {
+        let parent = failed_parent
+            .as_ref()
+            .context("missing failed-only parent")?;
+        anyhow::ensure!(
+            args.retry_failed_parent.as_ref() == Some(&parent.marker().working_copy),
+            "failed-only input inspection requires the exact selected parent"
+        );
+        let child = parent.child_working_copy();
+        let selected = parent.marker().failed_source_count();
+        let inputs = match report["failed_only"]["state"].as_str() {
+            Some("available") => {
+                let blocked = match foundation::fast_img_store::capture_failed_retry_admissions(
+                    parent,
+                ) {
+                    Ok(admissions) => {
+                        anyhow::ensure!(
+                            admissions.len() == selected,
+                            "incomplete failed-only admission observation"
+                        );
+                        0
+                    }
+                    Err(error) => {
+                        let Some(evidence) = error.downcast_ref::<foundation::fast_img_store::FailedRetryAdmissionBlocked>() else { return Err(error); };
+                        evidence.issues.len()
+                    }
+                };
+                anyhow::ensure!(
+                    read_marker(child).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && fs::symlink_metadata(child)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                    "failed-only task changed during input inspection"
+                );
+                serde_json::json!({"selected": selected, "blocked": blocked})
+            }
+            Some("existing") => {
+                let marker = read_marker(child)?;
+                let context = failed_retry_context(child)?
+                    .context("missing failed-only admission manifest")?;
+                anyhow::ensure!(
+                    !marker.is_terminal()
+                        && context.parent() == parent.marker()
+                        && context.admissions().len() == selected
+                        && delivery_conflict(&marker, Some(&context))?.is_none(),
+                    "failed-only child does not match the selected task"
+                );
+                let plan =
+                    foundation::fast_img_store::inspect_failed_retry_inputs(&marker, &context)?;
+                anyhow::ensure!(
+                    read_marker(child)? == marker
+                        && failed_retry_context(child)?.as_ref() == Some(&context),
+                    "failed-only task changed during input inspection"
+                );
+                serde_json::json!({"selected": selected, "blocked": plan.blocked.len(),
+                    "absent_with_delivery_record": plan.absent_with_delivery_record})
+            }
+            _ => bail!("failed-only input inspection requires a new or unfinished retry"),
+        };
+        let current = inspect_failed_retry_parent_for_delivery(
+            &parent.marker().working_copy,
+            args.shortest_path,
+        )?;
+        anyhow::ensure!(
+            current.snapshot_blake3() == parent.snapshot_blake3()
+                && current.child_working_copy() == child,
+            "failed-only task changed during input inspection"
+        );
+        report["failed_inputs"] = inputs;
     }
     Ok(report)
 }
@@ -4618,8 +4674,8 @@ fn main() -> Result<std::process::ExitCode> {
             );
         } else {
             anyhow::ensure!(
-                args.inspect_saved_photos.is_none(),
-                "saved Photos inspection requires a checkpoint preview"
+                args.inspect_saved_photos.is_none() && !args.inspect_failed_inputs,
+                "saved task inspection requires a checkpoint preview"
             );
             load_local_env()?;
             let report = inspect_routing_plan(&args, || {
@@ -5793,6 +5849,21 @@ mod tests {
         assert_eq!(report["previous"]["output_path"].as_str(), output.to_str());
         assert_eq!(report["previous"]["recorded_failed_count"], 1);
         assert_eq!(report["failed_only"]["state"], "available");
+        assert!(report.get("failed_inputs").is_none());
+        args.retry_failed_parent = Some(output.clone());
+        args.retry_failed = true;
+        args.inspect_failed_inputs = true;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&args)?["failed_inputs"],
+            serde_json::json!({"selected":1,"blocked":1})
+        );
+        fs::write(input.join("missing.jpg"), b"synthetic source now available")?;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&args)?["failed_inputs"],
+            serde_json::json!({"selected":1,"blocked":0})
+        );
+        fs::remove_file(input.join("missing.jpg"))?;
+        args.inspect_failed_inputs = false;
         assert!(!child.exists());
         fs::write(child, b"preserve this unmanaged child path")?;
         fs::remove_dir(&input)?;
@@ -5857,6 +5928,8 @@ mod tests {
         write_marker_atomic(&marker)?;
 
         let same = inspect_fast_img_retry_plan(&args)?;
+        assert!(same["potential_duplicate_photos"].is_null());
+        assert!(same.get("saved_photos_originals").is_none());
         assert_eq!(same["previous"]["delivery_conflict"], false);
         assert_eq!(same["proposed_output"].as_str(), output.to_str());
         let conflict = |args: &Args, cause: &str| -> Result<()> {
@@ -6017,6 +6090,23 @@ mod tests {
             child.to_str()
         );
         let mut changed_config = args.clone();
+        let mut inspect = args.clone();
+        inspect.retry_failed = true;
+        inspect.retry_failed_parent = Some(parent.clone());
+        inspect.inspect_failed_inputs = true;
+        let file = inspect.inputs[0].join("sample.jpg");
+        for (observation, blocked) in [("original", 0), ("missing", 1), ("replaced", 1)] {
+            match observation {
+                "missing" => fs::remove_file(&file)?,
+                "replaced" => fs::write(&file, b"replacement synthetic bytes")?,
+                _ => {}
+            }
+            assert_eq!(
+                inspect_fast_img_retry_plan(&inspect)?["failed_inputs"],
+                serde_json::json!({"selected": 1, "blocked": blocked, "absent_with_delivery_record": 0}),
+                "{observation} failed-only input"
+            );
+        }
         changed_config.img_config = Some(other_config);
         assert_eq!(
             inspect_fast_img_retry_plan(&changed_config)?["failed_only"]["state"],
@@ -6292,7 +6382,10 @@ mod tests {
         for (commands, fail_fast) in plans.iter().zip([false, true]) {
             let error = plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast)
                 .expect_err("a changed directory must invalidate the earlier inventory");
-            assert!(format!("{error:#}").contains("source directory changed"));
+            assert!(
+                format!("{error:#}").contains("directory changed during content scan"),
+                "{error:#}"
+            );
             assert_eq!(commands.len(), 2);
             assert_eq!(
                 commands
@@ -6397,7 +6490,7 @@ mod tests {
                 .windows(2)
                 .find(|pair| pair[0] == "--planned-xmp")
                 .context("video worker must receive scanned XMP evidence")?[1];
-            foundation::batch::planned_source::verify_xmp_claim_before_launch(claim, &video)?;
+            foundation::batch::planned_source::verify_sidecars_before_launch(claim, None, &video)?;
             if sidecar_present {
                 fs::remove_file(&xmp)?;
             } else {
@@ -6409,6 +6502,69 @@ mod tests {
             assert!(format!("{error:#}").contains("XMP selection changed"));
             assert_eq!(fs::read(&video)?, bytes);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planned_aae_blocks_drift_and_shared_filtered_media_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("clip.jpg");
+        let other = temp.path().join("other.jpg");
+        let video = temp.path().join("CLIP.mp4");
+        let aae = temp.path().join("Clip.aae");
+        for path in [&image, &other] {
+            fs::write(path, b"\xff\xd8\xff\xe0synthetic")?;
+        }
+        fs::write(&video, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")?;
+        fs::write(&aae, b"synthetic edits")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        let mut bound = Vec::new();
+        for input in [&image, &other] {
+            let command = LaunchCommand::from_argv(vec![
+                "img".into(),
+                "run".into(),
+                input.to_str().unwrap().into(),
+            ])?;
+            bound.push(bind_scanned_sources(vec![command], &scan)?.remove(0));
+        }
+        let verify = |command: &LaunchCommand, input: &Path| {
+            let arg = |name: &str| {
+                command
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == name)
+                    .unwrap()[1]
+                    .as_str()
+            };
+            foundation::batch::planned_source::verify_sidecars_before_launch(
+                arg("--planned-xmp"),
+                Some(arg("--planned-aae")),
+                input,
+            )
+        };
+        assert!(verify(&bound[0], &image).is_err());
+        verify(&bound[1], &other)?;
+        let tools = tempfile::tempdir()?;
+        let worker = tools.path().join("img");
+        std::os::unix::fs::symlink("/usr/bin/true", &worker)?;
+        bound[1].program = worker;
+        bound[1].run_collecting(false, None, false)?;
+
+        fs::remove_file(&video)?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        let command = LaunchCommand::from_argv(vec![
+            "img".into(),
+            "run".into(),
+            image.to_str().unwrap().into(),
+        ])?;
+        let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+        verify(&bound, &image)?;
+        fs::write(&aae, b"changed edits")?;
+        assert!(verify(&bound, &image).is_err());
+        assert!(bound.run_collecting(false, None, false).is_err());
         Ok(())
     }
 
@@ -6438,8 +6594,9 @@ mod tests {
                 .windows(2)
                 .find(|pair| pair[0] == "--planned-xmp")
                 .context("missing XMP claim")?[1];
-            let result =
-                foundation::batch::planned_source::verify_xmp_claim_before_launch(claim, input);
+            let result = foundation::batch::planned_source::verify_sidecars_before_launch(
+                claim, None, input,
+            );
             if input == &image {
                 let error = result.expect_err("filtered media still share this XMP");
                 assert!(format!("{error:#}").contains("XMP selection changed"));
@@ -6560,6 +6717,7 @@ mod tests {
         )
         .unwrap();
         fs::write(input.join("SECOND.bin.XMP"), b"<xmp/>").unwrap();
+        fs::write(input.join("SECOND.AAE"), b"synthetic edits").unwrap();
         let worker = temp.path().join("img");
         let video_worker = temp.path().join("vid");
         std::os::unix::fs::symlink("/usr/bin/false", &video_worker).unwrap();
@@ -6622,13 +6780,19 @@ mod tests {
             assert_eq!(plan["queue_index"], index);
             assert_eq!(plan["queue_total"], 2);
             assert_eq!(plan["run_id"], session.run_id().unwrap());
-            assert_eq!(plan["schema_version"], 3);
+            assert_eq!(plan["schema_version"], 4);
             let xmp = command
                 .args
                 .windows(2)
                 .find(|args| args[0] == "--planned-xmp")
                 .unwrap();
             assert_eq!(plan["planned_xmp"], xmp[1]);
+            let aae = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--planned-aae")
+                .unwrap();
+            assert_eq!(plan["planned_aae"], aae[1]);
             assert_eq!(plan["pipeline"], ["img", "vid"][index]);
             assert_eq!(
                 plan["action"],
@@ -6649,6 +6813,12 @@ mod tests {
         assert_eq!(
             planned_xmp["present"]["source"],
             input.join("SECOND.bin.XMP").to_str().unwrap()
+        );
+        let planned_aae: serde_json::Value =
+            serde_json::from_str(plans[1]["planned_aae"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            planned_aae["present"]["source"],
+            input.join("SECOND.AAE").to_str().unwrap()
         );
         assert_ne!(plans[0]["invocation_id"], plans[1]["invocation_id"]);
         assert!(
@@ -6692,15 +6862,17 @@ mod tests {
         record_undispatched_file_plans(std::iter::empty(), &session, None).unwrap();
         let stops = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
         assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["schema_version"], 4);
         assert_eq!(stops[0]["first_index"], 1);
         assert_eq!(stops[0]["queue_total"], 2);
         assert_eq!(stops[0]["scope"], "undispatched_standard_media_tail");
         assert_eq!(stops[0]["run_id"], plans[0]["run_id"]);
         let suffix = format!(
-            "{}\0{}\0{}\0",
+            "{}\0{}\0{}\0{}\0",
             plans[1]["invocation_id"].as_str().unwrap(),
             plans[1]["arguments_sha256"].as_str().unwrap(),
-            plans[1]["planned_xmp"].as_str().unwrap()
+            plans[1]["planned_xmp"].as_str().unwrap(),
+            plans[1]["planned_aae"].as_str().unwrap()
         );
         use sha2::Digest as _;
         let recorded = stops[0]["tail_sha256"].as_str().unwrap();
@@ -7454,6 +7626,15 @@ mod tests {
         summary.fast_img_session_output_bytes = Some(1_200);
         let payload = history_summary_payload(&summary);
         assert_eq!(payload["size"]["output_bytes"], 1_200);
+        summary.img.converted_bytes = Some(ProcessorByteTotals {
+            input_bytes: Some(1_000),
+            output_bytes: None,
+        });
+        assert!(history_summary_payload(&summary)["size"]["output_bytes"].is_null());
+        summary.img.converted_bytes_invalid = true;
+        let invalid = history_summary_payload(&summary);
+        assert!(invalid["size"].is_null());
+        assert_eq!(invalid["size_invalid"], true);
         summary.integrity_state = Some("WARNINGS");
         summary.integrity_issue_count = 4;
         let payload = history_summary_payload(&summary);
@@ -10035,6 +10216,139 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_path_matches_exhaustive_component_comparison() {
+        let candidates: Vec<PathBuf> = [
+            "/fixture/a",
+            "/fixture/ab",
+            "/fixture/a/child",
+            "/fixture/a/child/deep",
+            "/fixture/b",
+            "/fixture/b/child",
+            "/fixture/middle",
+            "/fixture/z",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let queries: Vec<PathBuf> = [
+            "/fixture",
+            "/fixture/a",
+            "/fixture/ab",
+            "/fixture/a/child",
+            "/fixture/a/other",
+            "/fixture/b",
+            "/fixture/b/child/deep",
+            "/fixture/c",
+            "/fixture/y",
+            "/fixture/z",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        for mask in 0..(1usize << candidates.len()) {
+            let set: BTreeSet<PathBuf> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if set.iter().enumerate().any(|(i, path)| {
+                set.iter()
+                    .skip(i + 1)
+                    .any(|other| path.starts_with(other) || other.starts_with(path))
+            }) {
+                continue;
+            }
+            for query in &queries {
+                let expected = set
+                    .iter()
+                    .any(|path| path.starts_with(query) || query.starts_with(path));
+                assert_eq!(
+                    overlapping_path(&set, query).is_some(),
+                    expected,
+                    "{set:?} {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standard_inventory_reports_and_archives_completed_roots() -> Result<()> {
+        const CHILD: &str = "MFB_SYNTHETIC_INVENTORY_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::standard_inventory_reports_and_archives_completed_roots",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("MFB_SESSION_ID", "synthetic")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout)?;
+            let events: Vec<serde_json::Value> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("MFB_PROGRESS="))
+                .map(serde_json::from_str)
+                .collect::<std::result::Result<_, _>>()?;
+            let events: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event["stage"] == "standard_input_inventory"
+                        && (event["inspected_files"] == 0 || event["state"] == "finished")
+                })
+                .collect();
+            assert_eq!(events.len(), 6);
+            for (event, processed, total, inspected, state) in [
+                (events[0], 0, 1, 0, "running"),
+                (events[1], 1, 1, 3, "finished"),
+                (events[2], 0, 2, 0, "running"),
+                (events[3], 2, 2, 4, "finished"),
+                (events[4], 0, 2, 0, "running"),
+                (events[5], 1, 2, 3, "finished"),
+            ] {
+                assert_eq!(event["processed"], processed);
+                assert_eq!(event["total"], total);
+                assert_eq!(event["inspected_files"], inspected);
+                assert_eq!(event["state"], state);
+            }
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("synthetic.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(
+            source.join("synthetic.mp4"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )?;
+        fs::write(source.join("synthetic.xmp"), b"<xmp/>")?;
+        let second = temp.path().join("second");
+        fs::create_dir(&second)?;
+        fs::write(second.join("other.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+        args.inputs = vec![source];
+        let session = AppSession::start_in(&temp.path().join("logs"))?;
+        scan_standard_inputs(std::slice::from_ref(&args), Some(&session))?;
+        let mut second_args = args.clone();
+        second_args.inputs = vec![second];
+        scan_standard_inputs(&[args.clone(), second_args], Some(&session))?;
+        let mut missing = args.clone();
+        missing.inputs = vec![temp.path().join("missing")];
+        assert!(scan_standard_inputs(&[args, missing], Some(&session)).is_err());
+        let bundle = session.archive()?.context("session archive missing")?;
+        let log = fs::read_to_string(bundle.join(format!("MFB_Session_{}.log", session.stamp())))?;
+        assert!(log.contains("STANDARD_INPUT_INVENTORY end completed=1/1 complete=true"));
+        assert!(log.contains("STANDARD_INPUT_INVENTORY end completed=1/2 complete=false"));
+        Ok(())
+    }
+
+    #[test]
     fn standard_multi_input_rejects_overlaps_and_late_scan_failure() {
         let temp = tempfile::tempdir().unwrap();
         let first = temp.path().join("Album");
@@ -10897,6 +11211,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             plan_json: false,
             inspector_view: false,
             inspect_saved_photos: None,
+            inspect_failed_inputs: false,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
@@ -11021,6 +11336,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 plan_json: false,
                 inspector_view: false,
                 inspect_saved_photos: None,
+                inspect_failed_inputs: false,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
@@ -11086,6 +11402,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             plan_json: false,
             inspector_view: false,
             inspect_saved_photos: None,
+            inspect_failed_inputs: false,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
@@ -11173,6 +11490,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 plan_json: false,
                 inspector_view: false,
                 inspect_saved_photos: None,
+                inspect_failed_inputs: false,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,

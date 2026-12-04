@@ -588,7 +588,7 @@ fn validate_history_event(event: &str) -> Result<()> {
     let payload: serde_json::Value = serde_json::from_str(payload)?;
     ensure!(
         payload["schema_version"] == 1
-            || (matches!(payload["schema_version"].as_u64(), Some(2 | 3))
+            || (matches!(payload["schema_version"].as_u64(), Some(2..=4))
                 && matches!(
                     name,
                     "MFB_HISTORY_FILE_PLAN" | "MFB_HISTORY_FILE_QUEUE_STOP"

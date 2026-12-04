@@ -309,7 +309,7 @@ pub struct ImageAnalysis {
     pub analysis_error: Option<String>,
 }
 
-const IMAGE_ANALYSIS_CACHE_VERSION: u16 = 3;
+pub(crate) const IMAGE_ANALYSIS_CACHE_VERSION: u16 = 4;
 
 impl Default for ImageAnalysis {
     fn default() -> Self {
@@ -2441,37 +2441,15 @@ fn resolve_jxl_canvas_from_ffprobe(path: &Path) -> Result<JxlCanvas> {
 }
 
 fn resolve_jxl_canvas(path: &Path) -> Result<JxlCanvas> {
-    use crate::builder_base::ToolBuilder;
-
-    if crate::tool_builders::JxlinfoBuilder::new().check_available() {
-        let output = crate::tool_builders::JxlinfoBuilder::new()
-            .input(path)
-            .build()
-            .output();
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                match parse_jxlinfo_output(&stdout) {
-                    Ok(v) => return Ok(v),
-                    Err(e) => {
-                        let _ = crate::media_conversion_gate::probe_jxlinfo_dimensions_optional(
-                            path, e,
-                        );
-                    }
-                }
-            }
-            Ok(_) => {
-                let _ = crate::media_conversion_gate::probe_jxlinfo_dimensions_optional(
-                    path,
-                    "jxlinfo command failed",
-                );
-            }
-            Err(_) => {
-                let _ = crate::media_conversion_gate::probe_jxlinfo_dimensions_optional(
-                    path,
-                    "jxlinfo command spawn failed",
-                );
+    if crate::tool_builders::JxlinfoBuilder::check_available() {
+        let inspected = crate::jxl_utils::inspect_jxlinfo(path, "JXL canvas inspection")
+            .map_err(ImgQualityError::AnalysisError)
+            .and_then(|output| parse_jxlinfo_output(&String::from_utf8_lossy(&output.stdout)));
+        match inspected {
+            Ok(canvas) => return Ok(canvas),
+            Err(error) => {
+                let _ =
+                    crate::media_conversion_gate::probe_jxlinfo_dimensions_optional(path, error);
             }
         }
     }
@@ -2828,48 +2806,22 @@ fn analyze_avif_image(path: &Path, file_size: u64) -> ImageAnalysis {
 fn parse_jxlinfo_output(
     output: &str,
 ) -> crate::unified_error::Result<(u32, u32, bool, Option<u8>)> {
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut has_alpha = false;
-    let mut color_depth = None;
-
-    for line in output.lines() {
-        let line = line.trim();
-
-        if let Some(dims) = line
-            .split(',')
-            .find(|s| s.contains('x') && s.chars().any(|c| c.is_ascii_digit()))
-        {
-            let dims = dims.trim();
-            let parts: Vec<&str> = dims.split('x').collect();
-            if let (Some(w_part), Some(h_part)) = (parts.first(), parts.get(1)) {
-                let w_str: String = w_part.chars().filter(char::is_ascii_digit).collect();
-                let h_str: String = h_part.chars().filter(char::is_ascii_digit).collect();
-                width = crate::numeric_cast::parse_strict::<u32>(&w_str, "jxlinfo_width")
-                    .ok_or_else(|| {
-                        crate::unified_error::UnifiedError::NumericError(format!(
-                            "Failed to parse width from jxlinfo output: {w_str}"
-                        ))
-                    })?;
-                height = crate::numeric_cast::parse_strict::<u32>(&h_str, "jxlinfo_height")
-                    .ok_or_else(|| {
-                        crate::unified_error::UnifiedError::NumericError(format!(
-                            "Failed to parse height from jxlinfo output: {h_str}"
-                        ))
-                    })?;
-            }
-        }
-
-        if line.contains("alpha") && !line.contains("no alpha") {
-            has_alpha = true;
-        }
-
-        if let Some(bit_depth) = parse_jxlinfo_bit_depth(line) {
-            color_depth = Some(bit_depth);
-        }
-    }
-
-    Ok((width, height, has_alpha, color_depth))
+    let header = crate::jxl_utils::jxlinfo_header(output).ok_or_else(|| {
+        ImgQualityError::AnalysisError("missing or invalid JXL image dimensions".into())
+    })?;
+    let channels = header.description.to_ascii_lowercase();
+    let has_alpha = channels.split(',').any(|field| {
+        field.trim() != "no alpha"
+            && field
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| word == "alpha")
+    });
+    Ok((
+        header.dimensions.0,
+        header.dimensions.1,
+        has_alpha,
+        parse_jxlinfo_bit_depth(header.description),
+    ))
 }
 
 fn parse_jxlinfo_bit_depth(line: &str) -> Option<u8> {
@@ -3466,6 +3418,18 @@ mod tests {
             .unwrap_or_else(|e| panic!("parse_jxlinfo_output failed: {e:?}"));
 
         assert_eq!(parsed, (3840, 2160, true, Some(12)));
+        // Native jxlinfo prints "+Alpha", and unrelated box text can contain dimensions.
+        let report = "JPEG XL image, 31x23, (possibly) lossless, 8-bit RGB+Alpha\nBox: 4x5, 16-bit";
+        assert_eq!(
+            parse_jxlinfo_output(report).unwrap(),
+            (31, 23, true, Some(8))
+        );
+        let report = "JPEG XL image, 31x23, lossy, 8-bit RGB\nProfile: alpha 4x5, 16-bit";
+        assert_eq!(
+            parse_jxlinfo_output(report).unwrap(),
+            (31, 23, false, Some(8))
+        );
+        assert!(parse_jxlinfo_output("Box: 4x5, 16-bit").is_err());
     }
 
     #[test]

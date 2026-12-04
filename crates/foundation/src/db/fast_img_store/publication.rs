@@ -23,7 +23,41 @@ pub struct PendingPublication {
 /// Prefix for private directories that hold media pending publication.
 pub const PUBLICATION_STAGE_PREFIX: &str = ".mfb-fast-img-publish-";
 
+/// Recorded base directory for a pending output. Both the publisher and the
+/// read-only inventory resolve the same persisted location.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum PublicationStageLocation {
+    Scratch,
+    OutputParent,
+}
+
+impl PublicationStageLocation {
+    /// Resolve the publication base for the selected output.
+    /// # Errors
+    /// Returns an error when the base is unavailable.
+    pub fn base(self, working_copy: &std::path::Path) -> Result<std::path::PathBuf> {
+        match self {
+            Self::Scratch => {
+                Ok(crate::media_conversion_gate::delivery_managed_scratch_dir()?.canonicalize()?)
+            }
+            Self::OutputParent => Ok(working_copy
+                .parent()
+                .context("working copy has no parent")?
+                .canonicalize()?),
+        }
+    }
+}
+
 impl PendingPublication {
+    /// Read the stage location without decoding the encoder-specific evidence.
+    /// # Errors
+    /// Rejects missing or unrecognized locations.
+    pub fn stage_location(&self) -> Result<PublicationStageLocation> {
+        Ok(PublicationStageLocation::deserialize(
+            &self.proof["location"],
+        )?)
+    }
+
     /// Check the stage naming contract without asserting ownership of its contents.
     #[must_use]
     pub fn matches_stage_name(name: &str) -> bool {

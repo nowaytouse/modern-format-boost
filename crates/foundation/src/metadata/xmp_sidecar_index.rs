@@ -48,9 +48,9 @@ impl XmpSidecarIndex {
     /// # Errors
     /// Rejects changed directory evidence, ambiguous names and non-regular candidates.
     pub fn find(&self, src: &Path) -> io::Result<Option<PathBuf>> {
-        let (stem, full_name) = super::xmp_source_names(src)?;
         let parent = crate::media_conversion_gate::path_parent_or_dot(src);
         let view = self.checked_directory(parent, false)?;
+        let (stem, full_name) = super::xmp_source_names(src)?;
         let mut selected: Option<PathBuf> = None;
         for name in [&stem, &full_name] {
             for candidate in view.candidates.get(name).into_iter().flatten() {
@@ -76,6 +76,31 @@ impl XmpSidecarIndex {
             }
         }
         Ok(selected)
+    }
+
+    /// Other verified pairs may already have been removed from this directory.
+    pub(crate) fn scan_for_unlink<T>(
+        &self,
+        src: &Path,
+        scan: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let parent = crate::media_conversion_gate::path_parent_or_dot(src);
+        let view = self.lock_directory(parent)?;
+        let current = fs::metadata(parent)?;
+        if !same_directory(&view.metadata, &current) {
+            return Err(io::Error::other(
+                "XMP parent identity changed before unlink",
+            ));
+        }
+        drop(view);
+        let found = scan(src)?;
+        let after = fs::metadata(parent)?;
+        if !same_directory(&current, &after) || !same_change_stamp(&current, &after) {
+            return Err(io::Error::other(
+                "XMP directory changed during unlink verification",
+            ));
+        }
+        Ok(found)
     }
 
     /// Find the unique regular AAE candidate selected by the same naming rules as delivery.
@@ -124,20 +149,24 @@ impl XmpSidecarIndex {
         Ok(())
     }
 
-    fn checked_directory(
-        &self,
-        parent: &Path,
-        full_scan: bool,
-    ) -> io::Result<MutexGuard<'_, DirectoryView>> {
+    fn lock_directory(&self, parent: &Path) -> io::Result<MutexGuard<'_, DirectoryView>> {
         let directory = self.directories.get(parent).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "XMP directory is outside this phase snapshot",
             )
         })?;
-        let mut view = directory
+        directory
             .lock()
-            .map_err(|_| io::Error::other("XMP directory snapshot lock is poisoned"))?;
+            .map_err(|_| io::Error::other("XMP directory snapshot lock is poisoned"))
+    }
+
+    fn checked_directory(
+        &self,
+        parent: &Path,
+        full_scan: bool,
+    ) -> io::Result<MutexGuard<'_, DirectoryView>> {
+        let mut view = self.lock_directory(parent)?;
         let current = fs::metadata(parent)?;
         if !same_directory(&view.metadata, &current) {
             return Err(io::Error::other(format!(
@@ -328,6 +357,45 @@ mod tests {
     }
 
     #[test]
+    fn fresh_companion_scan_matches_separate_xmp_and_aae_lookups() -> io::Result<()> {
+        use crate::metadata::{find_aae_sidecar, find_xmp_and_aae, find_xmp_sidecar};
+        let root = tempfile::tempdir()?;
+        let mut paths = Vec::new();
+        for n in 0..256 {
+            let media = root.path().join(format!("synthetic-{n}.jpg"));
+            fs::write(&media, b"source")?;
+            if n % 4 == 0 {
+                fs::write(media.with_added_extension("XmP"), b"XMP")?;
+            }
+            if n % 5 == 0 {
+                fs::write(media.with_extension("AaE"), b"AAE")?;
+            }
+            paths.push(media);
+        }
+        let start = std::time::Instant::now();
+        let separate = paths
+            .iter()
+            .map(|path| Ok((find_xmp_sidecar(path)?, find_aae_sidecar(path)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let separate_time = start.elapsed();
+        let start = std::time::Instant::now();
+        for (path, expected) in paths.iter().zip(separate) {
+            let both = find_xmp_and_aae(path)?;
+            assert_eq!((both.xmp, both.aae), expected);
+        }
+        println!(
+            "256 live source checks: separate={separate_time:?}, combined={:?}",
+            start.elapsed()
+        );
+        fs::write(paths[0].with_extension("xmp"), b"ambiguous")?;
+        assert!(find_xmp_and_aae(&paths[0]).is_err());
+        let pair = crate::metadata::inspect_adjacent_sidecars(&paths[0])?;
+        assert_eq!(pair.xmp.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(pair.aae?, Some(paths[0].with_extension("AaE")));
+        Ok(())
+    }
+
+    #[test]
     fn unrelated_entries_refresh_the_hint_but_new_xmp_invalidates_the_phase() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("synthetic.jpg");
@@ -360,6 +428,10 @@ mod tests {
         let mut view = index.directories[root.path()].lock().unwrap();
         view.metadata = fs::metadata(root.path())?;
         drop(view);
+        assert_eq!(
+            index.scan_for_unlink(&source, super::super::find_xmp_sidecar)?,
+            Some(root.path().join("synthetic.xmp"))
+        );
         assert!(index.verify_unchanged().is_err());
         Ok(())
     }

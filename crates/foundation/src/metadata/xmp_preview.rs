@@ -114,11 +114,11 @@ pub(super) fn validate(reader: &mut impl BufRead, path: &Path) -> io::Result<()>
     ) {
         return Err(unsupported());
     }
-    let detected = detect_encoding(prefix);
-    let bom_len = detected.as_ref().map_or(0, DetectedEncoding::bom_len);
+    let detected = detect_encoding(prefix).unwrap_or(DetectedEncoding::AsciiCompatible);
+    let bom_len = detected.bom_len();
     let little_endian = match detected {
-        Some(DetectedEncoding::Utf16LeBom | DetectedEncoding::Utf16LeLike) => true,
-        Some(DetectedEncoding::Utf16BeBom | DetectedEncoding::Utf16BeLike) => false,
+        DetectedEncoding::Utf16LeBom | DetectedEncoding::Utf16LeLike => true,
+        DetectedEncoding::Utf16BeBom | DetectedEncoding::Utf16BeLike => false,
         _ => {
             return super::validate_xmp_events(
                 reader,

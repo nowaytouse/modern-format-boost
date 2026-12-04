@@ -313,7 +313,12 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
 /// # Errors
 /// Returns an error when the file cannot be read or its PNG header is invalid.
 pub fn is_apng_file(path: &Path) -> Result<bool> {
-    let file = std::fs::File::open(path)?;
+    is_apng_on_open_file(path, &mut std::fs::File::open(path)?)
+}
+
+pub(crate) fn is_apng_on_open_file(path: &Path, file: &mut std::fs::File) -> Result<bool> {
+    use std::io::Seek;
+    file.rewind()?;
     let mut decoder = image::codecs::png::PngDecoder::new(BufReader::new(file));
     decoder.is_apng().map_err(|error| {
         invalid_png(format!(

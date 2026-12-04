@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHORTEN_NEXT_IMPORT_DEADLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct Client {
     stream: BufReader<UnixStream>,
     socket_dir: Option<tempfile::TempDir>,
@@ -127,6 +132,8 @@ impl Client {
     }
 
     fn retain_log(&mut self, failure: Option<&[u8]>) -> String {
+        // A late reply belongs to the failed request. This connection cannot serve another batch.
+        let _ = self.stream.get_mut().shutdown(Shutdown::Both);
         self.socket_dir.take().map_or_else(
             || "private diagnostics unavailable".into(),
             |directory| retain_worker_log(directory, failure),
@@ -139,10 +146,20 @@ impl Client {
     }
 
     pub(super) fn begin_request(&mut self, request: &Value) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.socket_dir.is_some(),
+            "PhotoKit session closed; reconcile durable journals"
+        );
         anyhow::ensure!(self.pending.is_none(), "PhotoKit request already in flight");
         let mut bytes = serde_json::to_vec(request)?;
         anyhow::ensure!(bytes.len() <= 4 * 1024 * 1024, "PhotoKit request too large");
         bytes.push(b'\n');
+        #[cfg(test)]
+        if request["operation"] == "import" && SHORTEN_NEXT_IMPORT_DEADLINE.take() {
+            self.stream
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_millis(1)))?;
+        }
         let timing = crate::image::photos_import_metrics::timer("native_request_wall");
         if let Err(error) = self.stream.get_mut().write_all(&bytes) {
             anyhow::bail!(
@@ -166,8 +183,14 @@ impl Client {
             .take(8 * 1024 * 1024 + 1)
             .read_until(b'\n', &mut line)
         {
+            let reason = match error.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    "PhotoKit reply timed out"
+                }
+                _ => "PhotoKit reply read failed",
+            };
             anyhow::bail!(
-                "PhotoKit reply read failed: {error}; {}; reconcile durable journals",
+                "{reason}: {error}; {}; reconcile durable journals",
                 self.retain_log(None)
             );
         }
@@ -264,6 +287,32 @@ mod tests {
         assert!(failure.contains(filename) && failure.contains(uuid));
         assert_eq!(failure.len(), 64 * 1024);
         assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o077, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn timed_out_import_closes_the_connection_before_a_late_reply() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (stream, peer) = UnixStream::pair()?;
+        let mut peer = BufReader::new(peer);
+        let mut client = Client {
+            stream: BufReader::new(stream),
+            socket_dir: Some(tempfile::tempdir_in(root.path())?),
+            pending: None,
+        };
+        let request = serde_json::json!({"version":1,"operation":"import","batchID":"synthetic"});
+        SHORTEN_NEXT_IMPORT_DEADLINE.set(true);
+        client.begin_request(&request)?;
+        let mut line = String::new();
+        peer.read_line(&mut line)?;
+        assert_eq!(serde_json::from_str::<Value>(&line)?, request);
+        let error = client.finish_request().unwrap_err();
+        assert!(
+            error.to_string().contains("PhotoKit reply timed out"),
+            "{error}"
+        );
+        assert!(client.begin_request(&request).is_err());
+        assert_eq!(peer.read_line(&mut String::new())?, 0);
         Ok(())
     }
 

@@ -360,7 +360,10 @@ fn corrected_copy_destination(source: &Path, destination: &Path) -> Result<PathB
 /// A fallback copy must never target the source itself (including a hard link
 /// or symlink alias), because the metadata/XMP preservation pass would then
 /// mutate the only source copy. Missing destinations are not aliases.
-fn paths_alias(source: &Path, destination: &Path) -> Result<bool> {
+///
+/// # Errors
+/// Returns an error when an object's identity cannot be read.
+pub fn paths_alias(source: &Path, destination: &Path) -> Result<bool> {
     if source == destination {
         return Ok(true);
     }

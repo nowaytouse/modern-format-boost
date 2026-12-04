@@ -18,6 +18,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod delivery_policy;
+mod scanned_copy;
+pub use scanned_copy::ScannedCopyRoot;
 mod exif;
 mod gif_xmp;
 #[cfg(target_os = "linux")]
@@ -2300,49 +2302,7 @@ fn require_regular_sidecar(path: PathBuf, label: &str) -> io::Result<PathBuf> {
 /// # Errors
 /// Returns an error for ambiguous/non-regular matches or incomplete discovery.
 pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
-    let parent = crate::media_conversion_gate::path_parent_or_dot(src);
-    let stem_lower = aae_source_stem(src)?;
-    let mut matches = Vec::new();
-    for entry in std::fs::read_dir(parent).map_err(|e| {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_sidecar",
-            parent,
-            format!(
-                "Metadata Audit: Failed to scan source parent for AAE sidecars {}: {e}",
-                parent.display()
-            ),
-        );
-        io::Error::new(
-            e.kind(),
-            format!(
-                "failed to scan source parent for AAE sidecars {}: {e}",
-                parent.display()
-            ),
-        )
-    })? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.file_name() != src.file_name()
-            && aae_candidate_key(&path).is_some_and(|candidate| candidate == stem_lower)
-        {
-            matches.push(path);
-        }
-    }
-    matches.sort_by_key(|path| path.file_name().map(std::ffi::OsStr::to_ascii_lowercase));
-    if matches.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "ambiguous AAE sidecars for {}; originals retained",
-                src.display()
-            ),
-        ));
-    }
-    if let Some(path) = matches.into_iter().next() {
-        require_regular_sidecar(path, "AAE").map(Some)
-    } else {
-        Ok(None)
-    }
+    scan_adjacent_sidecars(src, false, true)?.aae
 }
 
 fn aae_source_stem(src: &Path) -> io::Result<String> {
@@ -2357,7 +2317,7 @@ fn aae_source_stem(src: &Path) -> io::Result<String> {
         })
 }
 
-fn aae_candidate_key(path: &Path) -> Option<String> {
+pub(crate) fn aae_candidate_key(path: &Path) -> Option<String> {
     path.extension()
         .filter(|ext| ext.eq_ignore_ascii_case("aae"))
         .and_then(|_| path.file_stem())
@@ -2412,35 +2372,87 @@ pub fn verify_aae_sidecar_copy(source: &Path, destination: &Path) -> io::Result<
     destination.verify_unchanged()
 }
 
-fn regular_files_have_same_contents(left: &Path, right: &Path) -> io::Result<bool> {
-    let left_metadata = std::fs::symlink_metadata(left)?;
+fn matches_observed_aae(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    right: &Path,
+) -> io::Result<bool> {
     let right_metadata = std::fs::symlink_metadata(right)?;
-    if !left_metadata.is_file()
-        || left_metadata.file_type().is_symlink()
-        || !right_metadata.is_file()
-        || right_metadata.file_type().is_symlink()
-        || left_metadata.len() != right_metadata.len()
-    {
+    if !right_metadata.is_file() || source.metadata().len() != right_metadata.len() {
         return Ok(false);
     }
+    Ok(
+        crate::pipeline::verification::FinalInputObservation::capture(right)?.blake3()
+            == source.blake3(),
+    )
+}
 
-    let mut left = BufReader::new(std::fs::File::open(left)?);
-    let mut right = BufReader::new(std::fs::File::open(right)?);
-    let mut left_buffer = [0_u8; 16 * 1024];
-    let mut right_buffer = [0_u8; 16 * 1024];
-    loop {
-        let left_read = left.read(&mut left_buffer)?;
-        let right_read = right.read(&mut right_buffer)?;
-        if left_read != right_read {
-            return Ok(false);
-        }
-        if left_buffer[..left_read] != right_buffer[..left_read] {
-            return Ok(false);
-        }
-        if left_read == 0 {
-            return Ok(true);
+/// Copy an observed regular file and its native filesystem metadata into a staging file.
+/// The source is opened without following its leaf link and checked against the observation.
+pub fn copy_observed_file_to_stage(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    staged: &mut tempfile::NamedTempFile,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let reader = crate::io_utils::open_regular_input_leaf(source.path())?;
+    #[cfg(unix)]
+    source.verify_open_file(&reader)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both handles are owned regular files. A null state uses copyfile's default state.
+        let result = unsafe {
+            libc::fcopyfile(
+                reader.as_raw_fd(),
+                staged.as_file().as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_DATA | libc::COPYFILE_METADATA,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use xattr::FileExt;
+        io::copy(&mut &reader, staged.as_file_mut())?;
+        match reader.list_xattr() {
+            Ok(names) => {
+                for name in names {
+                    if let Some(value) = reader.get_xattr(&name)? {
+                        staged.as_file().set_xattr(&name, &value)?;
+                    }
+                }
+            }
+            Err(e) if delivery_policy::is_xattr_api_absence(&e) => {}
+            Err(e) => return Err(e),
+        }
+        staged
+            .as_file()
+            .set_permissions(reader.metadata()?.permissions())?;
+        staged
+            .as_file()
+            .set_modified(reader.metadata()?.modified()?)?;
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        let _read_lease = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Retain native stream copying while excluding replacement and writes to this source.
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(source.path())?;
+            source.verify_open_file(&handle)?;
+            handle
+        };
+        std::fs::copy(source.path(), staged.path())?;
+    }
+    Ok(())
 }
 
 /// Copy an Apple AAE sidecar beside a converted asset.
@@ -2463,20 +2475,25 @@ pub fn handle_aae_sidecar_with_proof(
     expected: Option<(&Path, &str)>,
 ) -> io::Result<AaeSidecarAction> {
     let selected = find_aae_sidecar(input)?;
-    if let Some((path, digest)) = expected {
-        if selected
+    if let Some((path, _)) = expected
+        && selected
             .as_ref()
             .is_none_or(|current| current.as_os_str() != path.as_os_str())
-        {
-            return Err(io::Error::other(
-                "admitted AAE selection changed before publication",
-            ));
-        }
-        crate::pipeline::verification::verify_regular_file_blake3(path, digest)?;
+    {
+        return Err(io::Error::other(
+            "admitted AAE selection changed before publication",
+        ));
     }
     let Some(aae) = selected else {
         return Ok(AaeSidecarAction::Missing);
     };
+    let observation = crate::pipeline::verification::FinalInputObservation::capture(&aae)?;
+    if expected.is_some_and(|(_, digest)| digest != observation.blake3()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AAE differs from its admitted digest",
+        ));
+    }
     {
         let destination = aae_sidecar_destination(&aae, output)?;
         if destination == aae {
@@ -2486,7 +2503,8 @@ pub fn handle_aae_sidecar_with_proof(
             });
         }
         match std::fs::symlink_metadata(&destination) {
-            Ok(_) if regular_files_have_same_contents(&aae, &destination)? => {
+            Ok(_) if matches_observed_aae(&observation, &destination)? => {
+                observation.verify_unchanged()?;
                 return Ok(AaeSidecarAction::AlreadyAdjacent {
                     source: aae,
                     destination,
@@ -2532,13 +2550,13 @@ pub fn handle_aae_sidecar_with_proof(
             ));
         }
         let parent = crate::media_conversion_gate::path_parent_or_dot(&destination);
-        let staged = crate::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
+        let mut staged = crate::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
             "aae_sidecar",
             parent,
             ".mfb-aae-",
             ".tmp",
         )?;
-        std::fs::copy(&aae, staged.path()).map_err(|e| {
+        copy_observed_file_to_stage(&observation, &mut staged).map_err(|e| {
             crate::media_conversion_gate::delivery_api_path_fallback_audit(
                 "aae_migrate_failed",
                 &destination,
@@ -2583,13 +2601,16 @@ pub fn handle_aae_sidecar_with_proof(
                 ),
             ));
         }
-        if let Some((_, digest)) = expected {
-            crate::pipeline::verification::verify_regular_file_blake3(staged.path(), digest)?;
-        }
+        crate::pipeline::verification::verify_regular_file_blake3(
+            staged.path(),
+            observation.blake3(),
+        )?;
+        observation.verify_unchanged()?;
         if let Err(error) = staged.persist_noclobber(&destination) {
             if error.error.kind() == io::ErrorKind::AlreadyExists
-                && regular_files_have_same_contents(&aae, &destination)?
+                && matches_observed_aae(&observation, &destination)?
             {
+                observation.verify_unchanged()?;
                 return Ok(AaeSidecarAction::AlreadyAdjacent {
                     source: aae,
                     destination,
@@ -3781,59 +3802,51 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
         let merger = crate::xmp_merger::XmpMerger::new(config);
 
         crate::progress_mode::xmp_merge_attempt();
-        match merger.merge_xmp(&xmp, dst) {
-            Ok(()) => {
-                crate::progress_mode::xmp_merge_success();
-                Ok(true)
+        let result = merger.merge_xmp(&xmp, dst).or_else(|e| -> io::Result<()> {
+            let err_str = e.to_string();
+            let fallback_allowed = exiv2_xmp_fallback_allowed(dst)?;
+            if !fallback_allowed {
+                return Err(io::Error::other(format!(
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; refusing Exiv2 fallback because it cannot prove preservation of protected modern-container bytes and relationships",
+                    xmp.display(),
+                    dst.display()
+                )));
             }
-            Err(e) => {
-                let err_str = e.to_string();
-                let fallback_allowed = exiv2_xmp_fallback_allowed(dst)?;
-                if !fallback_allowed {
-                    crate::progress_mode::xmp_merge_failure(&err_str);
-                    return Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; refusing Exiv2 fallback because it cannot prove preservation of protected modern-container bytes and relationships",
-                        xmp.display(),
-                        dst.display()
-                    )));
-                }
-                let format_unsupported = err_str.to_lowercase().contains("format error in file");
-                if format_unsupported {
-                    crate::ui_stderr::line(
-                        crate::modern_ui::symbols::WARNING,
-                        crate::modern_ui::symbols::plain::WARNING,
-                        "XMP merge skipped (ExifTool does not support writing to this file format)",
-                    );
-                } else {
-                    crate::progress_mode::xmp_merge_failure(&err_str);
-                }
-                let fallback_ok = try_merge_xmp_exiv2(&xmp, dst);
-                if fallback_ok {
-                    crate::progress_mode::xmp_merge_success();
-                    crate::log_info!(
-                        crate::infra::static_logs::messages::LABEL_METADATA,
-                        crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
-                    );
-                    Ok(true)
-                } else if crate::progress_mode::has_log_file() && !format_unsupported {
+            let format_unsupported = err_str.to_lowercase().contains("format error in file");
+            if format_unsupported {
+                crate::ui_stderr::line(
+                    crate::modern_ui::symbols::WARNING,
+                    crate::modern_ui::symbols::plain::WARNING,
+                    "ExifTool cannot write XMP in this format; trying Exiv2",
+                );
+            } else {
+                tracing::warn!(error = %err_str, "ExifTool XMP merge failed; trying Exiv2");
+            }
+            let fallback_ok = try_merge_xmp_exiv2(&xmp, dst);
+            if fallback_ok {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_METADATA,
+                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
+                );
+                Ok(())
+            } else {
+                if crate::progress_mode::has_log_file() && !format_unsupported {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_METADATA,
                         crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_FAIL
                     );
-                    Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
-                        xmp.display(),
-                        dst.display()
-                    )))
-                } else {
-                    Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
-                        xmp.display(),
-                        dst.display()
-                    )))
                 }
+                Err(io::Error::other(format!(
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
+                    xmp.display(),
+                    dst.display()
+                )))
             }
-        }
+        });
+        result
+            .inspect(|()| crate::progress_mode::xmp_merge_success())
+            .inspect_err(|err| crate::progress_mode::xmp_merge_failure(&err.to_string()))
+            .map(|()| true)
     } else {
         Ok(false)
     }
@@ -3889,36 +3902,184 @@ pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
 /// Refuses ambiguous matches, non-regular sidecars and incomplete directory reads.
 /// A failed discovery must never be interpreted as proof that no sidecar exists.
 pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
+    scan_adjacent_sidecars(src, true, false)?.xmp
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct AdjacentSidecars {
+    pub xmp: Option<PathBuf>,
+    pub aae: Option<PathBuf>,
+}
+
+pub struct AdjacentSidecarObservations {
+    pub xmp: io::Result<Option<PathBuf>>,
+    pub aae: io::Result<Option<PathBuf>>,
+}
+
+/// Observe both namespaces in one read, retaining per-kind selection errors.
+/// # Errors
+/// A directory read failure prevents any claim of absence.
+pub fn inspect_adjacent_sidecars(src: &Path) -> io::Result<AdjacentSidecarObservations> {
+    scan_adjacent_sidecars(src, true, true)
+}
+
+/// Discover both supported sidecars in one fresh directory read.
+/// # Errors
+/// Rejects ambiguous names, non-regular sidecars and incomplete reads.
+pub fn find_xmp_and_aae(src: &Path) -> io::Result<AdjacentSidecars> {
+    let observed = inspect_adjacent_sidecars(src)?;
+    Ok(AdjacentSidecars {
+        xmp: observed.xmp?,
+        aae: observed.aae?,
+    })
+}
+
+/// Select the XMP covered by a standalone delivery before cleanup.
+/// # Errors
+/// Rejects incomplete discovery, ambiguous sidecars and unpreserved paired resources.
+pub fn standalone_delivery_xmp(src: &Path) -> io::Result<Option<PathBuf>> {
+    let selected = find_xmp_and_aae(src)?;
+    if selected.aae.is_some() {
+        return Err(io::Error::other(
+            "standalone delivery does not cover the adjacent AAE",
+        ));
+    }
+    if !crate::live_photo::find_live_companions(src)?.is_empty() {
+        return Err(io::Error::other(
+            "standalone delivery does not cover the Live Photo companion",
+        ));
+    }
+    Ok(selected.xmp)
+}
+
+fn scan_adjacent_sidecars(
+    src: &Path,
+    xmp: bool,
+    aae: bool,
+) -> io::Result<AdjacentSidecarObservations> {
     let parent = crate::media_conversion_gate::path_parent_or_dot(src);
-    let (stem, full_name) = xmp_source_names(src)?;
-    let mut selected: Option<PathBuf> = None;
-    for entry in std::fs::read_dir(parent).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("scan XMP candidates under {}: {error}", parent.display()),
-        )
-    })? {
-        let path = entry?.path();
-        if path.file_name() == src.file_name()
-            || !xmp_candidate_matches_source(&path, &stem, &full_name)
+    let xmp_names = xmp.then(|| xmp_source_names(src)).transpose()?;
+    let aae_stem = aae.then(|| aae_source_stem(src)).transpose()?;
+    let mut selected = AdjacentSidecarObservations {
+        xmp: Ok(None),
+        aae: Ok(None),
+    };
+    let entries = std::fs::read_dir(parent).map_err(|error| {
+        let detail = format!(
+            "Failed to scan sidecars under {}: {error}",
+            parent.display()
+        );
+        if aae {
+            crate::media_conversion_gate::delivery_metadata_path_audit(
+                "delivery_metadata_sidecar",
+                parent,
+                format!("Metadata Audit: {detail}"),
+            );
+        }
+        io::Error::new(error.kind(), detail)
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == src.file_name() {
+            continue;
+        }
+        let name = Path::new(&name);
+        let (slot, label) = if xmp_names
+            .as_ref()
+            .is_some_and(|(stem, full)| xmp_candidate_matches_source(name, stem, full))
+        {
+            (&mut selected.xmp, "XMP")
+        } else if aae_stem
+            .as_ref()
+            .is_some_and(|stem| aae_candidate_key(name).as_ref() == Some(stem))
+        {
+            (&mut selected.aae, "AAE")
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        match slot {
+            Ok(Some(previous)) => {
+                *slot = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ambiguous {label} sidecars for {}: {} and {}; originals retained",
+                        src.display(),
+                        previous.display(),
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(None) => *slot = Ok(Some(path)),
+            Err(_) => {}
+        }
+    }
+    let check = |selection: io::Result<Option<PathBuf>>, label| {
+        selection?
+            .map(|path| require_regular_sidecar(path, label))
+            .transpose()
+    };
+    Ok(AdjacentSidecarObservations {
+        xmp: check(selected.xmp, "XMP"),
+        aae: check(selected.aae, "AAE"),
+    })
+}
+
+/// A sidecar can still belong to a neighbouring input outside the selected batch.
+/// # Errors
+/// Returns an error if ownership cannot be checked completely.
+pub fn xmp_has_other_source(source: &Path, xmp: &Path) -> io::Result<bool> {
+    let key = xmp_candidate_key(xmp).ok_or_else(|| io::Error::other("invalid XMP filename"))?;
+    for entry in std::fs::read_dir(crate::media_conversion_gate::path_parent_or_dot(source))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        if source.file_name() == Some(&name)
+            || path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xmp") || ext.eq_ignore_ascii_case("aae")
+            })
         {
             continue;
         }
-        let path = require_regular_sidecar(path, "XMP")?;
-        if let Some(previous) = selected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "ambiguous XMP sidecars for {}: {} and {}; originals retained",
-                    src.display(),
-                    previous.display(),
-                    path.display()
-                ),
+        if xmp_source_names(path).is_ok_and(|(stem, full)| stem == key || full == key)
+            && !entry.file_type()?.is_dir()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Re-elect the exact observed companion after its primary media unlink.
+/// # Errors
+/// Refuses removal if the primary reappears or selection, ownership or bytes change.
+pub fn unlink_selected_xmp(
+    source: &Path,
+    observed: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<()> {
+    let xmp = observed.path();
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return Err(io::Error::other(
+                "primary source reappeared before companion unlink",
             ));
         }
-        selected = Some(path);
     }
-    Ok(selected)
+    if find_xmp_sidecar(source)?.as_deref() != Some(xmp) {
+        return Err(io::Error::other(
+            "XMP selection changed before companion unlink",
+        ));
+    }
+    if xmp_has_other_source(source, xmp)? {
+        return Err(io::Error::other(
+            "another adjacent source uses this XMP; companion retained",
+        ));
+    }
+    observed.verify_unchanged()?;
+    std::fs::remove_file(xmp)
 }
 
 /// CONTRACT: ordered Pro metadata delivery layers (`preserve_pro`); timestamps

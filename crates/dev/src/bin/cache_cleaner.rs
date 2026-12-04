@@ -58,7 +58,7 @@ const ANIMATION_CACHE_EXTENSIONS: &[&str] =
     about = "Modern Format Boost Cache Cleaner",
     group(clap::ArgGroup::new("inspection").args(["stats", "history_stats"])),
     group(clap::ArgGroup::new("history_operation").args(["history_stats", "history_backup", "history_cleanup_preview", "history_cleanup", "history_prepare_readonly"])),
-    group(clap::ArgGroup::new("core_recovery").args(["preview_core_recovery", "export_core_recovery"])
+    group(clap::ArgGroup::new("core_recovery").args(["preview_core_recovery", "export_core_recovery", "recover_core_state"])
         .conflicts_with_all(["migrate_core_state", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])),
     group(clap::ArgGroup::new("pruning_action").args(["prune", "preview_prune"]))
 )]
@@ -94,9 +94,12 @@ struct Args {
     #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["expected_snapshot_blake3", "yes"], help = "Export the verified historical Core snapshot to a new inspection directory; requires explicit digest and --yes")]
     export_core_recovery: Option<PathBuf>,
 
+    #[arg(long, requires_all = ["expected_snapshot_blake3", "yes"], help = "Restore the acknowledged historical snapshot to the missing active Core database; later changes will be lost")]
+    recover_core_state: bool,
+
     #[arg(
         long,
-        requires = "export_core_recovery",
+        requires = "core_recovery",
         value_name = "DIGEST",
         help = "Expected BLAKE3 from the Core recovery preview"
     )]
@@ -1913,6 +1916,22 @@ fn run(args: Args) -> Result<()> {
         io::stdout().flush()?;
         return Ok(());
     }
+    if args.recover_core_state {
+        let expected = args
+            .expected_snapshot_blake3
+            .as_deref()
+            .context("Core recovery requires the preview digest")?;
+        foundation::mfb_sqlite_store::recover_formal_state(expected)?;
+        if args.json {
+            println!("{{\"schema_version\":1,\"restored\":true}}");
+        } else {
+            println!(
+                "Historical Core state restored. Changes after the snapshot are not recovered; the original snapshot was retained."
+            );
+        }
+        io::stdout().flush()?;
+        return Ok(());
+    }
     if args.migrate_core_state {
         let receipt = foundation::mfb_sqlite_store::migrate_formal_state_location()?;
         if args.json {
@@ -3645,6 +3664,16 @@ mod tests {
         let preview = ["cache_cleaner", "--preview-core-recovery", "--json"];
         assert!(Args::try_parse_from(preview).unwrap().preview_core_recovery);
         assert!(Args::try_parse_from(preview.into_iter().chain(["--yes"])).is_err());
+        let restore = [
+            "cache_cleaner",
+            "--recover-core-state",
+            "--expected-snapshot-blake3",
+            "synthetic-digest",
+            "--yes",
+        ];
+        assert!(Args::try_parse_from(restore).unwrap().recover_core_state);
+        assert!(Args::try_parse_from(&restore[..4]).is_err());
+        assert!(Args::try_parse_from(["cache_cleaner", "--recover-core-state", "--yes"]).is_err());
         let export = [
             "cache_cleaner",
             "--export-core-recovery",

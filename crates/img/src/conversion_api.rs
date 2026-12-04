@@ -4,6 +4,7 @@
 
 use crate::Rational;
 use crate::detection_api::{CompressionType, DetectedFormat, DetectionResult, ImageType};
+use crate::lossless_converter::{JxlSourceSemantics, PixelAudit, classify_jxl_source_semantics};
 use crate::{ImgQualityError, Result};
 use bitflags::bitflags;
 use foundation::ToolBuilder;
@@ -423,12 +424,19 @@ pub fn execute_conversion(
         }
     };
 
-    if let Err(e) = result {
+    let audit = result.map_err(|e| {
         cleanup_output_file(&temp_path, "temporary output after conversion failure");
-        return Err(ImgQualityError::ConversionError(e.to_string()));
-    }
+        ImgQualityError::ConversionError(e.to_string())
+    })?;
 
-    finalize_conversion_output(detection, config, input_path, &output_path, &temp_path)
+    finalize_conversion_output(
+        detection,
+        config,
+        input_path,
+        &output_path,
+        &temp_path,
+        audit,
+    )
 }
 
 fn finalize_conversion_output(
@@ -437,6 +445,7 @@ fn finalize_conversion_output(
     input_path: &Path,
     output_path: &Path,
     temp_path: &Path,
+    audit: PixelAudit,
 ) -> Result<ConversionOutput> {
     let mut size_rejection = None;
     let mut jpeg_integrity = None;
@@ -445,9 +454,10 @@ fn finalize_conversion_output(
         output_path,
         config.force(),
         Some(input_path),
-        detection.format == DetectedFormat::JPEG,
+        audit.caller_supplies_proof(),
         detection.format == DetectedFormat::JPEG,
         |candidate| {
+            audit.verify_final_candidate(input_path, candidate, output_path)?;
             if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
                 size_rejection = Some("final image does not save at least one byte");
             } else if config.compress() {
@@ -626,24 +636,11 @@ fn convert_to_jxl(
     format: &DetectedFormat,
     compression: CompressionType,
     config: &ConversionConfig,
-) -> Result<()> {
+) -> Result<PixelAudit> {
     let input_abs = canonicalize_input(input);
     let output_abs = resolve_output_absolute(output);
-    let distance = if compression == CompressionType::Lossy
-        && !matches!(
-            format,
-            DetectedFormat::JPEG
-                | DetectedFormat::WebP
-                | DetectedFormat::JXL
-                | DetectedFormat::AVIF
-                | DetectedFormat::HEIC
-                | DetectedFormat::HEIF
-                | DetectedFormat::MP4
-                | DetectedFormat::MOV
-                | DetectedFormat::MKV
-                | DetectedFormat::WEBM
-                | DetectedFormat::Unknown(_)
-        ) {
+    let semantics = classify_jxl_source_semantics(format, Some(compression));
+    let distance = if semantics == JxlSourceSemantics::ConfirmedLossy {
         foundation::constants::JXL_ULTIMATE_DISTANCE
             .min(crate::lossless_converter::jxl_lossy_distance_limit())
     } else {
@@ -776,7 +773,15 @@ fn convert_to_jxl(
         }
     }
 
-    Ok(())
+    Ok(if *format == DetectedFormat::JPEG {
+        PixelAudit::VerifiedByCaller
+    } else {
+        PixelAudit::for_jxl(
+            semantics,
+            distance,
+            !(config.delete_original() || config.in_place() || config.archive_mode()),
+        )
+    })
 }
 
 fn jpeg_lossless_options(config: &ConversionConfig) -> foundation::ConvertOptions {
@@ -1041,7 +1046,14 @@ mod tests {
         config
             .flags
             .insert(ConfigFlags::FORCE | ConfigFlags::COMPRESS);
-        let result = finalize_conversion_output(&detection, &config, &input, &output, &candidate)?;
+        let result = finalize_conversion_output(
+            &detection,
+            &config,
+            &input,
+            &output,
+            &candidate,
+            PixelAudit::RequiredAtCommit,
+        )?;
         assert!(result.skipped);
         assert!(result.message.contains("one byte"));
         assert_eq!(std::fs::read(&output)?, b"previous delivery");

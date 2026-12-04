@@ -123,7 +123,7 @@ impl FailedRetryParent {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedRetryContext {
     ancestors: Vec<WorkingCopyMarker>,
     admissions: BTreeMap<String, FailedRetryAdmission>,

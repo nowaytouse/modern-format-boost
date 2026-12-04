@@ -258,8 +258,12 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
     let mut scratch =
         scratch::ActiveSearch::new(input, output, reserved_output, &identity, attempt)?;
     // The generated scratch basename identifies concurrent searches without logging source identity.
+    let search_id = scratch
+        .path()
+        .file_name()
+        .context("JPEG search scratch has no directory name")?;
     let _span = tracing::debug_span!(target: "mfb.algorithm", "jpeg_full_effort_search",
-        search_id = %scratch.path().file_name().unwrap_or_default().to_string_lossy()
+        search_id = %search_id.to_string_lossy()
     )
     .entered();
     let result = (|| {

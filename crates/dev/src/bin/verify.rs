@@ -206,13 +206,11 @@ fn record_media_candidate(
     directory: &Path,
     path: &Path,
     read_path: &Path,
+    source_leaf_link: bool,
     processing_mode: &str,
     result: &mut MediaFilesByStem,
 ) -> Result<()> {
-    if path
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-    {
+    if foundation::is_hidden_file(path) {
         return Ok(());
     }
     if let Some(ext) = path.extension().and_then(|ext| ext.to_str())
@@ -229,6 +227,11 @@ fn record_media_candidate(
     }
     let relative = path.strip_prefix(directory)?;
     anyhow::ensure!(
+        !source_leaf_link,
+        "selected media is a symbolic link: {}",
+        relative.display()
+    );
+    anyhow::ensure!(
         relative.to_str().is_some(),
         "media path cannot be represented in verification report"
     );
@@ -244,16 +247,46 @@ fn collect_source_media_files(
     processing_mode: &str,
 ) -> Result<(MediaFilesByStem, Vec<ScannedDirectory>)> {
     let mut result = BTreeMap::new();
-    let directories = visit_source_entries(directory, |path, approved_parent, metadata| {
-        if metadata.is_file() {
-            let parent = approved_parent.context(IntegrityUnavailableReason::DirectoryPair)?;
-            // Read the leaf without following it, even inside an approved directory alias.
-            let read_path =
-                parent.join(path.file_name().context("verification entry has no name")?);
-            record_media_candidate(directory, path, &read_path, processing_mode, &mut result)?;
-        }
-        Ok(())
-    })?;
+    let directories = visit_source_entries(
+        directory,
+        |path, approved_parent, approved_link, metadata| {
+            if metadata.is_file() {
+                let parent = approved_parent.context(IntegrityUnavailableReason::DirectoryPair)?;
+                // Read the leaf without following it, even inside an approved directory alias.
+                let read_path =
+                    parent.join(path.file_name().context("verification entry has no name")?);
+                if let Some(target) = approved_link {
+                    // Classify a retained link through the target approved by the scanner.
+                    let observed =
+                        foundation::batch::AdmittedMediaFile::from_metadata(target, metadata)?;
+                    observed.verify_regular_file_unchanged()?;
+                    record_media_candidate(
+                        directory,
+                        path,
+                        target,
+                        true,
+                        processing_mode,
+                        &mut result,
+                    )?;
+                    observed.verify_regular_file_unchanged()?;
+                    anyhow::ensure!(
+                        fs::canonicalize(&read_path)? == target,
+                        "source link changed during verification"
+                    );
+                } else {
+                    record_media_candidate(
+                        directory,
+                        path,
+                        &read_path,
+                        false,
+                        processing_mode,
+                        &mut result,
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    )?;
     anyhow::ensure!(
         !directories.is_empty(),
         IntegrityUnavailableReason::DirectoryPair
@@ -270,7 +303,10 @@ fn collect_media_files(
         .context(IntegrityUnavailableReason::DirectoryPair)?;
     let canonical = root.resolved().to_path_buf();
     let mut directories = vec![root];
-    for entry in WalkDir::new(&canonical) {
+    for entry in WalkDir::new(&canonical)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !foundation::is_hidden_file(entry.path()))
+    {
         foundation::batch_control::checkpoint()?;
         let entry = entry.context("walk verification output directory")?;
         if entry.file_type().is_dir() && entry.depth() > 0 {
@@ -280,6 +316,7 @@ fn collect_media_files(
                 &canonical,
                 entry.path(),
                 entry.path(),
+                false,
                 processing_mode,
                 &mut result,
             )?;
@@ -4897,6 +4934,12 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         symlink(&source, &selection)?;
         symlink(&target, source.join("album"))?;
         fs::copy(&picture, output.join("album/picture.jpg"))?;
+        fs::write(target.join("notes.txt"), b"ordinary text")?;
+        symlink(target.join("notes.txt"), source.join("retained-link"))?;
+        for dir in [&source, &output] {
+            fs::create_dir(dir.join(".unselected"))?;
+            fs::copy(&picture, dir.join(".unselected/private.jpg"))?;
+        }
         let check_pair = |src: &Path, out: &Path| {
             run_integrity_check(src, out, &mut String::new(), "images_only", &[], None, None)
         };

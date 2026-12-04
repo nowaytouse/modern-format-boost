@@ -471,17 +471,18 @@ against the ordered per-file plans for both workers. Version 1 plans cover
 only IMG, even when the run also invoked VID. If dispatch stops, a receipt binds the untouched suffix by
 run, position, invocation IDs and argument digests. A cancellation observed before
 the current worker's launch request includes that file in the unstarted suffix,
-even if the scheduler already took it from the queue. Version 3 also records the
-exact XMP argument for every planned file, including the undispatched suffix.
-History checks its source relationship and compares it with the requested
-worker arguments or the recorded suffix digest. The selected run's local
+even if the scheduler already took it from the queue. Version 3 records the
+exact XMP argument for every planned file. Version 4 also binds the AAE
+argument, including on the undispatched suffix. History checks each sidecar's
+relationship to the input and compares the claim with the requested worker
+arguments or the recorded suffix digest. The selected run's local
 diagnostic export includes these historical sidecar observations. Version 1
 and 2 plans did not record the sidecar. A request without a
 process observation stays unknown. Each valid per-file request consumes
 its own plan once. The reader separately limits unplanned requests to 1,000
 per run and retains its per-session byte and event limits.
 
-For standard IMG, the detailed routing preview (schema 12) and new version 3
+For standard IMG, the detailed routing preview (schema 12) and version 3 or later
 History plans can include a source format and its JXL fidelity constraint.
 Discovery reads the header and hashes the full file using the same open file.
 For JPEG the JXL route requires byte-exact JPEG reconstruction. For PNG it
@@ -987,6 +988,9 @@ already absent, the same activity counts the combined output and original
 receipts after their UUIDs resolve. A resource advances the count after both
 its full hash and quarantine check pass. The separate finalization transaction
 must still succeed before the task is reported as complete.
+For each encoded output, finalization compares the current artifact size with
+the source byte count bound to its original admission path and digest. The
+saved size tolerance also applies when the source directory is gone.
 
 ### Local Gate 1 File-check Activity
 
@@ -1116,6 +1120,11 @@ rechecks this conditional output at sync time. This threshold counts selected
 media and headroom. Actual output, filesystem overhead, scratch and Photos
 space requirements remain unknown. An unresolved active volume leaves the
 affected minimums unknown in the preview and blocks execution.
+Advanced IMG and VID directory workers also check the output volume before
+opening their resume checkpoint. They reuse file lengths from discovery and
+compare the sum plus 1 GiB with available space. An unavailable reading is
+logged as unknown. A dangling destination link cannot borrow its parent's
+free-space reading.
 An adjacent input with zero worker tasks and no output contributes no
 verification result. A verified sibling retains its measured integrity.
 A missing expected output, a failed worker or an unreadable output still
@@ -1319,13 +1328,26 @@ checks the exact private directory and observes the number and logical bytes of
 candidate files. Candidate content stays unverified, and the observation
 grants no deletion authority.
 
+Opening a saved task’s cleanup details also measures directories beside its output
+whose names match the publication stage convention and have no matching adjacent
+reservation for this task. The read-only measurement skips the source, output,
+links and unrelated siblings. It reports regular-file entries and logical bytes
+without collecting names. The parent and its matching trees share a budget of
+4,096 entries. An unreadable or changing tree, volume boundary or exhausted budget
+leaves that measurement unknown. If the output has already been removed, its saved
+checkpoint can still identify which parent to inspect. A missing checkpoint leaves
+the adjacent measurement unknown. Other tasks can own these files.
+
 Use `verify --fast-img-jpeg-scratch-list` to find reservations without
 supplying their paths. It checks up to 4,096 direct names under the formal
 temporary directory and validates up to 128 matching names with the same
 ownership check as the exact query. The two limit flags identify partial
 observations. Counts cover examined entries, and observed logical bytes cover
 only validated reservations. Unknown entries are counted without printing their
-names. This inventory does not verify candidates, decide whether a task is
+names. Settings shows the protected JPEG reservation count and its measured
+candidate bytes, as well as the counts of unverified reservations and other
+unclassified entries. Their unmeasured sizes remain unknown. This inventory
+does not verify candidates, decide whether a task is
 active, or authorize deletion.
 The same listing counts direct entries that match the publication stage name.
 `publication_directories` counts observed directories. `publication_other_entries`
@@ -1342,7 +1364,15 @@ If entries in the global temporary root change during measurement, the completed
 stage subtotal is partial. Replacing that root invalidates the subtotal.
 The state is `complete`, `partial` for a verified subtotal, or `unmeasured`
 with null counts. Older reports keep their directory count and show size as
-unmeasured. Task ownership and staging on other volumes require separate evidence.
+unmeasured.
+
+For a saved IMG task, the native local reuse preview also checks pending
+publication records that place a candidate beside the output on its volume.
+It checks the recorded directory chain and file identity and reports current
+file lengths, absent candidates and unresolved observations. It reads no
+sibling directory listing or candidate content. These logical bytes do not
+establish that a candidate can be published or removed. Continue separately
+checks the recorded hash and identity before carrying out either operation.
 
 New Fast IMG JPEG-to-JXL encodes record the winning `cjxl` command when the
 published output is committed to the task checkpoint. The receipt records the
@@ -1447,6 +1477,12 @@ entries also reference the exact journal path and complete request BLAKE3;
 AppleScript entries retain a task-scoped request identity. XMP-enriched original
 imports distinguish the original source bytes from the enriched delivery bytes.
 
+Before reserving a new import group for a bound Photos library, Pemia measures
+available space on that library's volume. The group must fit together with the
+shared 1 GiB disk working-space allowance. A low-space result defers delivery
+and keeps the original and checkpoint available for Continue. Previously
+submitted requests still undergo reconciliation before a new import.
+
 Both native import and prefetch, plus checkpointed AppleScript encoded/original
 submission, persist before their actual send. AppleScript reserves requests in
 the existing bounded groups, then consumes one matching in-memory permit per
@@ -1528,7 +1564,13 @@ In the manual preview, **Check previously imported originals** is available for
 completed Photos tasks with recorded originals. It looks up only their recorded
 UUIDs and rereads the original bytes in the bound, currently open library. The
 result reports the count when every original matches or shows that the group
-could not be confirmed. The ordinary preview skips this extra read. A successful
+could not be confirmed. The ordinary preview shows the historical receipt count
+without opening Photos. On a fresh-start inspection, sources from both converted
+and original-format deliveries are matched by current path and original byte
+hash. A saved admission manifest, when present, must agree on route and hash.
+Older checkpoints can use the source hashes attached to proven deliveries.
+Unavailable source evidence leaves overlap unknown while preserving the
+separate result for the library originals. A successful
 check describes those saved receipts only. Current source completion, reusable
 encodings and possible duplicate imports elsewhere in the library remain separate
 quantities.
@@ -1563,7 +1605,10 @@ unknown output files do not disappear from verification. Parent and sibling
 outputs are not swept by the child's post-processing cleanup.
 
 For a primary file with an admitted AAE adjustment, publication and resumed
-publication use the saved relative path and BLAKE3. Before Photos submission
+publication use the saved relative path and BLAKE3. For both ordinary and
+resumed copies, the publisher checks the staged bytes and rechecks the source
+before committing the companion. Existing destination files must match the
+observed source, and a conflicting destination stays in place. Before Photos submission
 and again before source removal, both the source adjustment and its working
 copy must match those saved bytes. Replacing both copies with identical new
 bytes, or removing both, blocks delivery or removal at the next check. After a
@@ -1866,28 +1911,41 @@ its working copy. Verified cleanup can remove original entries and restore
 timestamps on surviving source directories when observed changes match that
 cleanup. Read-only inspection creates neither output nor media recovery state.
 AVIF probes and pre-publication normalization use private scratch and leave
-unneeded output subdirectories uncreated. Standard adjacent output timestamp
-sync writes to the destination tree and skips symbolic-link files. On Unix,
-directory and file updates use descriptors opened relative to the output root
-without following links inside that tree. The file pass refuses a hard-linked
-destination and checks the entry still refers to the file that was updated.
-On macOS the same open file binds creation, Finder-added, and access/modified
-timestamps.
+unneeded output subdirectories uncreated. In standard adjacent mode the worker
+sets a media file’s dates when it publishes that file. Non-media copies verify
+their own bytes and filesystem metadata. At the end, the launcher restores
+scan-time dates on existing output directories that mirror selected media or
+verified copies. It does not infer a timestamp source for an old output from
+a matching basename. The standalone timestamp restoration tool remains available.
 
 ## Standard Worker Preflight Admission
 
 The native routing inspector shows per-file details when a complete snapshot
 fits within 2,000 rows and 1 MiB. Larger reports show totals from the full
-scan, including media excluded by the current selection. Select a single file
+scan, including media excluded by the current selection. The overview retains
+the total bytes of conditional non-media copies and the largest identified
+reversible JPEG verification copy. These estimates use the complete inventory
+before the inspector drops file details. Copy-size overflow is reported as
+unknown. Select a single file
 or a smaller directory to see individual routing decisions. The standard
 `--plan-json` output still contains the full inventory.
 On systems with special filesystem entries such as sockets and named pipes,
 the inspector reports their excluded count separately from ordinary files.
 The scan reads their file type and leaves them out of processing.
 
+WebP routing reads top-level RIFF chunk headers through the declared container end.
+It skips compressed pixels and metadata by length, so embedded text cannot turn a
+static image into a video. Incomplete or conflicting declarations require review.
+Large metadata chunks do not hide later animation frames. The shared directory
+cache drops earlier routing decisions on its next lookup. Encoding and delivery
+still require their own decode and fidelity checks.
+
 Standard IMG and VID retain a selected symbolic-link media file and record
 its rejection before starting its worker. A file reached through a directory
-alias still undergoes ordinary source identity and content checks. Workers use
+alias still undergoes ordinary source identity and content checks. VID reads
+the format and its PNG or WebP routing evidence from the same open file.
+The directory VID worker rechecks each queued input against its discovery identity
+at inspection and before encoding, including runs with resume disabled. Workers use
 the original relative directory to place deliveries under the selected output.
 They reject paths outside the input root and links within the output layout.
 Before adjacent writes or source removal, the resolved source must be within
@@ -1924,11 +1982,16 @@ directory to a worker for a second recursive media scan. Files added after the
 inventory are therefore outside those invocations. An empty selected inventory
 does not fall back to an unplanned directory run.
 
+During this scan the native progress indicator counts fully scanned selections
+and files already classified, including files excluded by the selected filter.
+A selection can contain any number of files. The session log records the start,
+the number completed and whether the scan finished. An interrupted scan retains
+the count reached before the failure.
+
 The standard launcher checks pause and cancellation before starting adjacent
 post-processing and after the final verification. Handoff copying, non-media
-sync and timestamp restoration acknowledge pause at transaction boundaries.
-The timestamp subprocess inherits the active launcher's production lease so it
-can restore the selected output within the same authorized task.
+sync and directory timestamp restoration acknowledge pause at transaction
+boundaries within the active launcher lease.
 If the run stops after media workers have finished, their counts and any
 completed verification remain recorded with the cancelled outcome. A failed-only
 Fast IMG recovery that runs before the normal media scan also persists usable
@@ -1960,18 +2023,40 @@ persistent preference or an authorization to convert, import or delete media.
 
 This adds a full source read at worker admission, in addition to discovery and
 the launcher's pre-spawn check. No intermediate media or manifest file is written
-for transport. Standard IMG also carries an adjacent XMP observation. Directory
-runs derive it from the same preflight inventory. Single-file runs observe the
-actual adjacent dependency. The launcher checks the selected path before spawn.
-The IMG worker then rechecks the selection and, when present, its complete
-content. Absence and ambiguity are explicitly represented. Standard VID keeps
-the media observation for the standard encoding path. Fail-fast still stops
+for transport. Standard IMG and VID carry the adjacent XMP and AAE observations.
+Directory runs use the original inventory, including media excluded by the
+chosen filter when checking whether a sidecar has multiple candidates.
+Single-file runs inspect both kinds in one directory read.
+The launcher checks the selected paths before spawn.
+Each worker then rechecks the selection and, when present, its complete
+content. Absence and ambiguity are explicitly represented. Fail-fast still stops
 subsequent invocations after failure, but
 uses the same per-file launch boundary as record mode; it no longer obtains
 directory-worker batching throughput. No general throughput improvement is claimed.
 
 Inputs can still change after admission. Conversion, associated metadata,
 final-artifact and deletion checks remain required.
+
+When the standard routing inspector previews a single selected media file,
+schema 18 reports adjacent XMP and Apple AAE candidates separately. AAE matches
+the media stem in the same directory. A compound name such as `photo.jpg.AAE`
+does not match `photo.jpg`. An ambiguous or unreadable XMP can coexist with an
+observable AAE. Schema 19 shows directory AAE candidates in the details of both
+the adjustment file and the matching media. The inventory counts the adjustment
+file once and preserves its existing copy action. These filename observations
+grant no ownership or cleanup authority.
+
+When the copy list contains a leaf link, schema 20 identifies whether each
+selection is a file or directory and marks the link for retention. Standard
+directory selection skips dot-prefixed descendants, including hidden directories.
+The adjacent-output copy pass consumes the original scan list. Filtered media,
+XMP routed separately, and files added after the scan are outside this pass.
+The final directory verifier checks the approved target of a retained input
+link to distinguish non-media from selected media. A selected media link
+cannot supply a verified media pair. A changed or unreadable link makes the
+result unavailable.
+An existing destination must match the observed contents and filesystem metadata
+before it counts as an existing copy. A conflicting file is preserved and reported.
 
 For Apate-style wrappers the input check compares evidence from the outer
 container and a bounded tail read. A matching file is retained for review.
@@ -2006,6 +2091,24 @@ without a media worker, Photos query or execution session. SQLite can update its
 shared-memory reader coordination file during this read. Saved failure counts
 describe the previous attempt. Verified completion, reusable items and possible
 Photos duplicates stay unknown until their respective evidence is checked.
+For an unreserved failed-only retry, the manual preview can check the current
+failed source set and its XMP/AAE companions using the same admission rules
+as execution. It reports the count actually checked and the number blocked.
+One blocked input prevents starting the group. Inspection creates no child
+task and the worker repeats admission when the retry starts.
+For an unfinished failed-only child, the same action instead checks the source
+and companion identities saved when the child was created. It shows matching
+inputs, blocked inputs and absent sources with an existing delivery record as
+separate counts. Delivery and output reuse require their own verification.
+In the native app, open the saved-task review and choose the local reuse preview.
+It checks the selected unfinished task, including an existing failed-only child,
+against its own saved inputs, output directory and processing settings. For an unfinished
+encoding task it reports the number of recorded local outputs that can be
+reused, require a metadata refresh, or need encoding again. A changed source or
+companion can block the preview. The preview leaves the outputs and checkpoint
+in place. Photos custody and source deletion are checked during execution.
+If the selected checkpoint disappears, explicit Continue stops before scanning
+or encoding. Starting from scratch requires selecting a new task.
 When there is a proposed output, the version 2 plan can include a storage
 snapshot for that exact path. It uses the same filesystem location as the
 launch capacity check and reports unknown when it cannot read the available
@@ -2376,9 +2479,23 @@ NEW_DIRECTORY --expected-snapshot-blake3 DIGEST --yes --json`. Choose a new
 directory under a canonical, user-writable parent outside the selected MFB root
 and Git worktrees. The operation creates a read-only SQLite file and its
 provenance receipt. The app refuses to use this directory as an MFB state root.
-The snapshot captures state before relocation. Later Photos transactions and
-source cleanup still require their own evidence, and the original root remains
-blocked. Existing active databases and orphaned SQLite sidecars are preserved
+The snapshot captures state before relocation. After reviewing the preview, Settings
+or `cache_cleaner --recover-core-state --expected-snapshot-blake3 DIGEST --yes`
+can explicitly restore it to a missing activated database. The original snapshot
+and relocation records remain in place. Any changes after that snapshot are lost;
+later Photos transactions and source cleanup still require their own evidence.
+
+Closing Settings during a read-only cache or history inspection cancels its
+remaining probes and discards the draft. During a backup, restore or cache
+write, Settings keeps the window open until the operation finishes.
+Applying a media settings draft checks that explicitly selected configuration
+files are readable regular files. Settings compares their filesystem identities,
+sizes and modification/change timestamps before validation and again before saving.
+If a file changed, the draft stays open for review.
+An interrupted prepared recovery can be retried with the same digest.
+Unrecognized candidates or SQLite journals are retained and block recovery for
+inspection; no unknown file is deleted to make a retry possible.
+Existing active databases and orphaned SQLite sidecars are preserved
 for separate recovery. Core and History backups both exclude the managed
 `cache/` and `state/` directories.
 

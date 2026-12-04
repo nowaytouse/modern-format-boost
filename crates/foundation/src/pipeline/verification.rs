@@ -1,6 +1,6 @@
 //! Shared verification gate model for fast/full media pipelines.
 
-pub(crate) use super::gate1_resume::FinalInputObservation;
+pub use super::gate1_resume::FinalInputObservation;
 use super::gate1_resume::Gate1ProofCache;
 pub use super::gate1_resume::{FinalVerificationInputs, Gate1WorkProofs, retained_source_blake3};
 use crate::common_utils::{calculate_blake3_hash, is_command_available, resolve_tool_path};

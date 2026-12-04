@@ -1,10 +1,10 @@
 //! Current failed-source observations, separate from historical custody evidence.
 
-use super::{FailedRetryAdmission, FailedRetryParent, FailedRetrySidecar};
-use crate::batch::{DiscoveredSource, planned_source::PlannedSource};
+use super::{FailedRetryAdmission, FailedRetryContext, FailedRetryParent, FailedRetrySidecar};
+use crate::batch::{AdmittedImageFile, DiscoveredSource, planned_source::PlannedSource};
 use crate::pipeline::verification::{FastImgEncodingParameters, WorkingCopyMarker};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -100,13 +100,14 @@ fn sidecar_observation(root: &Path, path: Option<PathBuf>) -> Result<FailedRetry
 fn capture(root: &Path, rel: &str, parent_hash: &str) -> Result<FailedRetryAdmission> {
     let (admitted_source_blake3, claim) = observe(root, rel)?;
     let source = root.join(relative(rel)?);
+    let companions = crate::metadata::find_xmp_and_aae(&source)?;
     let admission = FailedRetryAdmission {
         source_rel: rel.to_owned(),
         parent_source_blake3: parent_hash.to_owned(),
         admitted_source_blake3,
         claim,
-        xmp: sidecar_observation(root, crate::metadata::find_xmp_sidecar(&source)?)?,
-        aae: sidecar_observation(root, crate::metadata::find_aae_sidecar(&source)?)?,
+        xmp: sidecar_observation(root, companions.xmp)?,
+        aae: sidecar_observation(root, companions.aae)?,
         route: None,
     };
     // Bind all observations to the same admission, rather than letting sidecar
@@ -218,17 +219,67 @@ pub fn verify_failed_retry_admission(root: &Path, admission: &FailedRetryAdmissi
     let source = require_regular_path(root, relative(&admission.source_rel)?)?;
     PlannedSource::validate_identity(&admission.claim, &source, &admission.admitted_source_blake3)?;
     PlannedSource::verify(&admission.claim, &source)?;
-    verify_companion(
-        root,
-        &admission.xmp,
-        crate::metadata::find_xmp_sidecar(&source)?,
-    )?;
-    verify_companion(
-        root,
-        &admission.aae,
-        crate::metadata::find_aae_sidecar(&source)?,
-    )?;
+    let companions = crate::metadata::find_xmp_and_aae(&source)?;
+    verify_companion(root, &admission.xmp, companions.xmp)?;
+    verify_companion(root, &admission.aae, companions.aae)?;
     PlannedSource::verify(&admission.claim, &source)
+}
+
+pub struct FailedRetryInputPlan {
+    pub present: Vec<AdmittedImageFile>,
+    pub blocked: BTreeMap<String, String>,
+    pub absent_with_delivery_record: usize,
+}
+
+/// Read current inputs against an established child's immutable admissions.
+/// Missing inputs with a delivery record still need separate final custody verification.
+///
+/// # Errors
+/// Returns errors for an invalid cleanup journal, unsafe manifest paths, or cancellation.
+pub fn inspect_failed_retry_inputs(
+    marker: &WorkingCopyMarker,
+    context: &FailedRetryContext,
+) -> Result<FailedRetryInputPlan> {
+    let mut plan = FailedRetryInputPlan {
+        present: Vec::new(),
+        blocked: BTreeMap::new(),
+        absent_with_delivery_record: 0,
+    };
+    let originals: BTreeSet<_> = marker
+        .tier2_imported_assets
+        .iter()
+        .map(|asset| &asset.rel_path)
+        .collect();
+    let tier2_absent = super::validate_tier2_cleanup_resume(marker)?;
+    for (rel, admission) in context.admissions() {
+        crate::batch_control::checkpoint()?;
+        let source = marker.src_dir.join(relative(rel)?);
+        let observed = match std::fs::symlink_metadata(&source) {
+            Ok(metadata) => verify_failed_retry_admission(&marker.src_dir, admission)
+                .and_then(|()| Ok(Some(AdmittedImageFile::from_metadata(&source, &metadata)?))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if marker.blake3_log.contains_key(rel) || originals.contains(rel) {
+                    verify_failed_retry_retained_companions(
+                        marker,
+                        admission,
+                        tier2_absent.contains(rel),
+                    )
+                    .map(|()| None)
+                } else {
+                    Err(error).context("admitted source is missing without a recorded delivery")
+                }
+            }
+            Err(error) => Err(error).context("inspect admitted failed-only source"),
+        };
+        match observed {
+            Ok(Some(candidate)) => plan.present.push(candidate),
+            Ok(None) => plan.absent_with_delivery_record += 1,
+            Err(error) => {
+                plan.blocked.insert(rel.clone(), format!("{error:#}"));
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// For a source whose recorded cleanup is separately checked by the caller,

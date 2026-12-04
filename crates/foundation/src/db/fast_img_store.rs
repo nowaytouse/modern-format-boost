@@ -66,8 +66,8 @@ pub use primary_result::{
     PrimaryResultEvidence, PrimaryResultObservation, write_marker_with_primary_result,
 };
 pub use publication::{
-    PUBLICATION_STAGE_PREFIX, PendingPublication, forget_publication, pending_publications,
-    prepare_publication,
+    PUBLICATION_STAGE_PREFIX, PendingPublication, PublicationStageLocation, forget_publication,
+    pending_publications, prepare_publication,
 };
 pub use retry::{
     FailedRetryAdmission, FailedRetryContext, FailedRetryDeliveryIntent, FailedRetryParent,
@@ -76,7 +76,8 @@ pub use retry::{
     inspect_failed_retry_parent, inspect_failed_retry_parent_for_delivery,
 };
 pub use retry_admission::{
-    FailedRetryAdmissionBlocked, capture_failed_retry_admissions, verify_failed_retry_admission,
+    FailedRetryAdmissionBlocked, FailedRetryInputPlan, capture_failed_retry_admissions,
+    inspect_failed_retry_inputs, verify_failed_retry_admission,
     verify_failed_retry_retained_companions,
 };
 pub use source_evidence::{SourceEvidence, read_source_evidence};

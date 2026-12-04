@@ -230,6 +230,83 @@ pub mod webp {
         })
     }
 
+    /// Route a WebP by its top-level declarations without reading compressed pixels or metadata payloads.
+    /// Frame decoding and static-lossless admission are separate checks.
+    /// # Errors
+    /// Returns an error for missing, conflicting, truncated or over-budget chunk declarations.
+    pub fn declares_animation(
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> std::io::Result<bool> {
+        use std::io::{self, SeekFrom};
+        let invalid = |reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(reason),
+            )
+        };
+        let length = file.seek(SeekFrom::End(0))?;
+        file.rewind()?;
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
+            return Err(invalid("invalid WebP RIFF header"));
+        }
+        let end = 8 + u64::from(u32::from_le_bytes([
+            header[4], header[5], header[6], header[7],
+        ]));
+        if end < 12 || end > length {
+            return Err(invalid("invalid WebP RIFF length"));
+        }
+        let mut position = 12;
+        let mut flag = false;
+        let mut animation = false;
+        let mut frame = false;
+        let mut still = false;
+        // Bound header work even for a container full of empty chunks.
+        let max_chunks = crate::constants::QUALITY_MATCHER_SCAN_LIMIT / 8;
+        for _ in 0..max_chunks {
+            if position == end {
+                break;
+            }
+            if end - position < 8 {
+                return Err(invalid("truncated WebP chunk header"));
+            }
+            file.seek(SeekFrom::Start(position))?;
+            let mut chunk = [0; 8];
+            file.read_exact(&mut chunk)?;
+            let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            position += 8 + size + (size & 1);
+            if position > end {
+                return Err(invalid("WebP chunk exceeds declared RIFF length"));
+            }
+            match &chunk[..4] {
+                b"VP8X" if size == 10 => {
+                    let mut flags = [0];
+                    file.read_exact(&mut flags)?;
+                    flag |= flags[0] & 2 != 0;
+                }
+                b"ANIM" if size >= 6 => animation = true,
+                b"ANMF" if size >= 24 => frame = true,
+                b"VP8 " if size >= 10 => still = true,
+                b"VP8L" if size >= 5 => still = true,
+                b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" => {
+                    return Err(invalid("invalid WebP chunk size"));
+                }
+                _ => {}
+            }
+        }
+        if position != end {
+            return Err(invalid("WebP header scan limit exceeded"));
+        }
+        match (animation, frame, still) {
+            (true, true, false) => Ok(true),
+            (false, false, true) if !flag => Ok(false),
+            _ => Err(invalid(
+                "incomplete or conflicting WebP animation declarations",
+            )),
+        }
+    }
+
     fn animation_timing_ms(data: &[u8]) -> Result<Option<(u32, u64)>> {
         let end = validated_webp_end(data)?;
         let mut pos = 12;
@@ -1108,7 +1185,6 @@ pub mod avif {
 
 pub mod jxl {
     use crate::unified_error::{ImgQualityError, Result};
-    use std::fs;
     use std::path::Path;
 
     /// Require one complete display frame and only ordinary straight-alpha channels.
@@ -1116,6 +1192,11 @@ pub mod jxl {
     /// # Errors
     /// Rejects incomplete, animated, XYB, non-modular or auxiliary-channel codestreams.
     pub fn static_pixel_color_encoding(path: &Path) -> Result<Option<[u8; 4]>> {
+        let image = open_static_pixel_image(path, true)?;
+        Ok(image.image_header().metadata.colour_encoding.cicp())
+    }
+
+    fn open_static_pixel_image(path: &Path, modular_only: bool) -> Result<::jxl_oxide::JxlImage> {
         let image = ::jxl_oxide::JxlImage::builder().open(path).map_err(|e| {
             ImgQualityError::AnalysisError(format!("invalid pixel JXL codestream: {e}"))
         })?;
@@ -1124,23 +1205,83 @@ pub mod jxl {
             || image.num_loaded_keyframes() != 1
             || metadata.animation.is_some()
             || metadata.preview.is_some()
-            || metadata.xyb_encoded
+            || (modular_only && metadata.xyb_encoded)
             || metadata.ec_info.len() > 1
             || metadata
                 .ec_info
                 .iter()
                 .any(|channel| channel.alpha_associated() != Some(false))
-            || (0..image.num_loaded_frames()).any(|i| {
-                image
-                    .frame(i)
-                    .is_none_or(|f| f.header().encoding != ::jxl_oxide::frame::Encoding::Modular)
-            })
+            || (modular_only
+                && (0..image.num_loaded_frames()).any(|i| {
+                    image.frame(i).is_none_or(|f| {
+                        f.header().encoding != ::jxl_oxide::frame::Encoding::Modular
+                    })
+                }))
         {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "JXL does not satisfy the single-image pixel contract (modular_only={modular_only})"
+            )));
+        }
+        Ok(image)
+    }
+
+    /// A bounded difference in code values is meaningful only in a proved color domain.
+    /// Other source domains continue to require exact displayed samples.
+    pub(crate) fn bounded_lossy_color_domain(source: &Path, candidate: &Path) -> Result<bool> {
+        use crate::image::format_detect::{FormatKind, detect_true_format};
+        use crate::image_detection::{CompressionType, DetectedFormat, detect_compression};
+        use ::jxl_oxide::color::{ColourEncoding, ColourSpace, TransferFunction, WhitePoint};
+        use image::ImageDecoder;
+        use std::io::BufReader;
+
+        let image = open_static_pixel_image(candidate, false)?;
+        let metadata = &image.image_header().metadata;
+        if metadata.bit_depth.bits_per_sample() != 8
+            || metadata.ec_info.iter().any(|alpha| alpha.bit_depth.bits_per_sample() != 8 || alpha.dim_shift != 0)
+            || detect_true_format(source)? != FormatKind::Tiff
+            || super::original_archive_reason(source)?.is_some()
+            || detect_compression(&DetectedFormat::TIFF, source)? != CompressionType::Lossy
+            // Additional colorimetry or an ExifIFD needs its own interpretation.
+            || super::tiff_family::contains_any_ifd_tag(source, &[318, 319, 34665])?
+        {
+            return Ok(false);
+        }
+        let mut decoder =
+            image::codecs::tiff::TiffDecoder::new(BufReader::new(std::fs::File::open(source)?))
+                .map_err(|e| {
+                    ImgQualityError::AnalysisError(format!("cannot read TIFF color domain: {e}"))
+                })?;
+        let layout = decoder.prepare_image()?.layout;
+        if !matches!(
+            layout.color,
+            image::ColorType::L8
+                | image::ColorType::La8
+                | image::ColorType::Rgb8
+                | image::ColorType::Rgba8
+        ) {
+            return Ok(false);
+        }
+        let matches = if super::tiff_family::contains_ifd_tag(source, 34675)? {
+            let profile = decoder
+                .icc_profile()
+                .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
+            profile
+                .as_deref()
+                .is_some_and(|icc| !icc.is_empty() && image.original_icc() == Some(icc))
+        } else {
+            let color = &metadata.colour_encoding;
+            if layout.color.has_color() {
+                color.is_srgb()
+            } else {
+                matches!(color, ColourEncoding::Enum(c) if c.colour_space == ColourSpace::Grey && c.white_point == WhitePoint::D65 && c.tf == TransferFunction::Srgb)
+            }
+        };
+        if !matches {
             return Err(ImgQualityError::AnalysisError(
-                "JXL is not a complete single-image modular pixel encoding".into(),
+                "JXL original color declaration differs from the TIFF source".into(),
             ));
         }
-        Ok(metadata.colour_encoding.cicp())
+        Ok(true)
     }
 
     /// Classify JXL compression from codestream evidence.
@@ -1226,17 +1367,23 @@ pub mod jxl {
         }
     }
 
-    /// Verifies if a file starts with a valid JXL codestream signature.
-    ///
+    pub(crate) fn has_signature(bytes: &[u8]) -> bool {
+        bytes.starts_with(crate::constants::JXL_CODESTREAM_MAGIC)
+            || bytes.starts_with(crate::constants::JXL_CONTAINER_MAGIC)
+    }
+
+    /// Recognizes the codestream marker or the complete container signature box.
     /// # Errors
-    ///
-    /// Returns an error if the file cannot be opened or read.
+    /// Returns the I/O error when the file or its signature cannot be read.
     pub fn verify_signature(path: &Path) -> std::io::Result<bool> {
         use std::io::Read;
-        let mut file = fs::File::open(path)?;
-        let mut sig = [0u8; 2];
-        file.read_exact(&mut sig)?;
-        Ok(sig == [0xFF, 0x0A] || sig == [0x00, 0x00])
+        let mut file = crate::io_utils::open_regular_nofollow(path)?;
+        let mut header = [0; 12];
+        file.read_exact(&mut header[..2])?;
+        if header[..2] == [0, 0] {
+            file.read_exact(&mut header[2..])?;
+        }
+        Ok(has_signature(&header))
     }
 
     /// Verifies if a file starts with a valid JXL codestream signature.
@@ -1251,7 +1398,7 @@ pub mod jxl {
 
 pub mod tiff_family {
     mod payload;
-    pub use payload::measure_encoded_bytes;
+    pub use payload::{measure_encoded_bytes, primary_jpeg_strip_digest};
 
     use crate::unified_error::{ImgQualityError, Result};
     use serde_json::Value;
@@ -1304,7 +1451,11 @@ pub mod tiff_family {
     /// Traverse the classic TIFF or `BigTIFF` main-IFD chain and report whether
     /// it contains `wanted_tag`.
     pub(crate) fn contains_ifd_tag(path: &Path, wanted_tag: u16) -> Result<bool> {
-        probe_ifds(&mut std::fs::File::open(path)?, Some(wanted_tag), None)
+        contains_any_ifd_tag(path, &[wanted_tag])
+    }
+
+    pub(super) fn contains_any_ifd_tag(path: &Path, tags: &[u16]) -> Result<bool> {
+        probe_ifds(&mut std::fs::File::open(path)?, Some(tags), None)
     }
 
     /// Whether TIFF requires original-container archival.
@@ -1319,7 +1470,7 @@ pub mod tiff_family {
     // primary raster contract using the same bounded TIFF/BigTIFF traversal.
     fn probe_ifds(
         file: &mut std::fs::File,
-        wanted_tag: Option<u16>,
+        wanted_tag: Option<&[u16]>,
         mut payload: Option<&mut payload::Layout>,
     ) -> Result<bool> {
         let file_len = file.metadata()?.len();
@@ -1427,7 +1578,7 @@ pub mod tiff_family {
                 file.seek(SeekFrom::Start(entry_offset))?;
                 let tag = read_tiff_u16(file, little_endian)?;
                 if let Some(wanted) = wanted_tag {
-                    if tag == wanted {
+                    if wanted.contains(&tag) {
                         return Ok(true);
                     }
                     continue;

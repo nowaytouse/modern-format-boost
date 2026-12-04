@@ -772,11 +772,21 @@ impl JpegBitstreamReconstructor<'_, '_, '_> {
 
             // COM
             0xfe => {
-                let length = *self.com_length.next().unwrap();
-                let (com_data, next) = self.com_data.split_at(length as usize);
+                let length = *self.com_length.next().ok_or(Error::InvalidData)? as usize;
+                let (com_data, next) = self
+                    .com_data
+                    .split_at_checked(length)
+                    .ok_or(Error::InvalidData)?;
+                // JBRD stores the marker code, JPEG length and payload together.
+                let [0xfe, hi, lo, ..] = com_data else {
+                    return Err(Error::InvalidData);
+                };
+                if usize::from(u16::from_be_bytes([*hi, *lo])) + 1 != length {
+                    return Err(Error::InvalidData);
+                }
                 self.com_data = next;
                 writer
-                    .write_all(&[0xff, 0xfe])
+                    .write_all(&[0xff])
                     .map_err(Error::ReconstructionWrite)?;
                 writer
                     .write_all(com_data)

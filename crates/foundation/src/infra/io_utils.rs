@@ -93,6 +93,15 @@ pub(crate) fn check_open_file_identity(
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(metadata: &fs::Metadata) -> std::io::Result<(u32, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    metadata
+        .volume_serial_number()
+        .zip(metadata.file_index())
+        .ok_or_else(|| std::io::Error::other("native file identity is unavailable"))
+}
+
 /// Remove an observed empty directory through its parent handle.
 ///
 /// # Errors
@@ -635,17 +644,36 @@ pub(crate) fn darwin_nofollow_path(path: &Path) -> std::io::Result<std::borrow::
 /// Returns an error for nonregular files, refused links, or open failures.
 pub fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(target_os = "macos")]
-    let path = darwin_nofollow_path(path)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = darwin_nofollow_path(path)?;
+        open_regular_with(
+            &path,
+            fs::OpenOptions::new().custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_regular_input_leaf(path)
+}
+
+/// Conversion accepts directory aliases but requires the selected leaf to be a regular file.
+pub(crate) fn open_regular_input_leaf(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-        #[cfg(not(target_os = "macos"))]
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    open_regular_with(path, &mut options)
+}
+
+fn open_regular_with(path: &Path, options: &mut fs::OpenOptions) -> std::io::Result<fs::File> {
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::new(
@@ -653,7 +681,7 @@ pub fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
             "Expected a regular file",
         ));
     }
-    let file = options.open(path)?;
+    let file = options.read(true).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

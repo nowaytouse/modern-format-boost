@@ -242,6 +242,7 @@ pub enum UnifiedError {
         operation: Option<String>,
     },
     IoError(std::io::Error),
+    CleanupInputChanged(std::io::Error),
     NotImplemented(String),
     SkipFile(String),
     ResultAnomaly(String),
@@ -276,6 +277,7 @@ impl UnifiedError {
             | Self::DirectoryNotFound { .. }
             | Self::FileWriteError { .. }
             | Self::IoError(_)
+            | Self::CleanupInputChanged(_)
             | Self::ToolNotFound { .. }
             | Self::NotImplemented(_)
             | Self::Other(_) => ErrorCategory::Fatal,
@@ -491,6 +493,9 @@ impl UnifiedError {
                 crate::modern_ui::symbols::pick("⏭️", "[SKIP]")
             ),
             Self::ResultAnomaly(msg) => user_err(format!("Result anomaly: {msg}")),
+            Self::CleanupInputChanged(e) => {
+                user_err(format!("Final cleanup input could not be confirmed: {e}"))
+            }
             Self::GeneralError(err) => user_err(format!("Error: {err}")),
             Self::Other(e) => user_err(format!("Error: {e}")),
             _ => user_err(format!("Unknown error: {self}")),
@@ -821,6 +826,9 @@ impl UnifiedError {
             Self::NotImplemented(msg) => write!(f, "Not implemented: {msg}"),
             Self::SkipFile(msg) => write!(f, "Skip file: {msg}"),
             Self::ResultAnomaly(msg) => write!(f, "Result anomaly: {msg}"),
+            Self::CleanupInputChanged(e) => {
+                write!(f, "Final cleanup input could not be confirmed: {e}")
+            }
             Self::VideoFormatNotSupported(fmt) => write!(f, "Video format not supported: {fmt}"),
             Self::VideoReadError(err) => write!(f, "Failed to read video: {err}"),
             Self::ConversionError(err) => write!(f, "Conversion error: {err}"),
@@ -858,7 +866,7 @@ impl std::error::Error for UnifiedError {
             Self::FileReadError { source, .. } | Self::FileWriteError { source, .. } => {
                 Some(source)
             }
-            Self::IoError(e) => Some(e),
+            Self::IoError(e) | Self::CleanupInputChanged(e) => Some(e),
             Self::ImageProcessingError(e) => Some(e),
             Self::Other(error) => Some(error.as_ref()),
             _ => None,
@@ -1075,10 +1083,10 @@ mod tests {
 
     #[test]
     fn test_unified_error_from_io() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
+        use std::io::{Error, ErrorKind};
+        let io_err = Error::new(ErrorKind::NotFound, "test");
         let err: UnifiedError = io_err.into();
         assert!(matches!(err, UnifiedError::IoError(_)));
-        use std::io::{Error, ErrorKind};
         let mismatch = Error::new(
             ErrorKind::InvalidData,
             UnifiedError::analysis_error("metadata differs"),

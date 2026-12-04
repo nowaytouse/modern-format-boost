@@ -96,16 +96,8 @@ fn media_format_name(kind: FormatKind) -> String {
 }
 
 pub fn is_animated_webp(path: &Path) -> Result<bool> {
-    let data = read_prefix(path, 1024 * 1024)?;
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
-        return Err(anyhow!(
-            "WebP animation probe failed for {}: missing RIFF/WEBP header",
-            path.display()
-        ));
-    }
-    // Check for ANIM or ANMF chunks in the prefix data
-    let has_anim = data.windows(4).any(|w| w == b"ANIM" || w == b"ANMF");
-    Ok(has_anim)
+    foundation::image_formats::webp::declares_animation(&mut File::open(path)?)
+        .with_context(|| format!("WebP animation probe failed for {}", path.display()))
 }
 
 pub fn is_animated_png(path: &Path) -> Result<bool> {
@@ -1755,9 +1747,9 @@ mod tests {
         fs::write(&still_jpeg, b"\xff\xd8\xff\xe0jpeg").unwrap();
         fs::write(&fake_jpg, b"not media").unwrap();
 
-        assert_eq!(
-            classify_media_owner(&webp).unwrap(),
-            Some(PIPELINE_VIDEO.to_string())
+        assert!(
+            classify_media_owner(&webp).is_err(),
+            "truncated WebP has no proven owner"
         );
         assert_eq!(
             classify_media_owner(&apng).unwrap(),

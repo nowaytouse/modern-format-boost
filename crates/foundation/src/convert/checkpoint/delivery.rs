@@ -12,12 +12,12 @@ struct FileEvidence {
 }
 
 fn relative(root: &Path, path: &Path) -> io::Result<PathBuf> {
-    let absolute = |value: &Path| -> io::Result<PathBuf> {
-        Ok(if value.is_absolute() {
-            value.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(value)
-        })
+    let absolute = |value: &Path| {
+        crate::media_conversion_gate::delivery_join_relative_to_cwd_or_err(
+            value,
+            "checkpoint evidence",
+        )
+        .map_err(io::Error::other)
     };
     let root_abs = absolute(root)?;
     let canonical_root = std::fs::canonicalize(root)?;

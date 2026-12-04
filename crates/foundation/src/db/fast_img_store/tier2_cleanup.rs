@@ -355,7 +355,7 @@ fn inspect_absence(root: &Path, source: &str, entries: &SourceEntries) -> Result
     let path = root.join(source);
     let parent = path.parent().context("Tier-2 source has no parent")?;
     let current_xmp = match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.is_dir() => crate::metadata::find_xmp_sidecar(&path)?,
+        Ok(meta) if meta.is_dir() => crate::metadata::standalone_delivery_xmp(&path)?,
         Ok(_) => bail!("Tier-2 source parent changed or is not a directory"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -883,6 +883,11 @@ mod tests {
         }
         let saved = read_marker(&marker.working_copy)?;
         assert_eq!(count_recorded_tier2_unlinks(&saved)?, 0);
+        let adjustment = media.with_extension("AAE");
+        fs::write(&adjustment, b"late synthetic adjustment")?;
+        assert!(validate_tier2_cleanup_resume(&saved).is_err());
+        assert!(sidecar.is_file() && adjustment.is_file());
+        fs::remove_file(adjustment)?;
         assert_eq!(
             validate_tier2_cleanup_resume(&saved)?,
             BTreeSet::from([rel.to_owned()])
@@ -905,6 +910,10 @@ mod tests {
         assert!(finish_digest(&conn, &key, &saved)?.unwrap().1);
         write_marker(&terminal)?;
         assert_eq!(verify_tier2_cleanup_completion_count(&terminal)?, 0);
+        let adjustment = media.with_extension("aae");
+        fs::write(&adjustment, b"unrecorded edit")?;
+        assert!(verify_tier2_cleanup_complete(&terminal).is_err());
+        fs::remove_file(adjustment)?;
         fs::write(&sidecar, b"<xmp/>")?;
         assert!(validate_tier2_cleanup_resume(&terminal).is_err());
         assert!(verify_tier2_cleanup_complete(&terminal).is_err());

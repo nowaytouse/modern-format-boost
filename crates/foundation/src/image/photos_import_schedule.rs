@@ -93,11 +93,49 @@ impl Schedule {
         };
         (old != self.batch).then_some((old, self.batch, reason))
     }
+
+    /// After a failed import, only earlier acknowledged entries can be verified in this run.
+    pub(super) const fn stop_importing_before(&mut self, failed_batch_start: usize) {
+        self.total = failed_batch_start;
+        self.submitted = failed_batch_start;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_import_drains_only_acknowledged_entries() -> anyhow::Result<()> {
+        for verify_size in [1, 2, 5] {
+            let policy = PhotosPolicy {
+                native_batch_size: 2,
+                verification_batch_size: verify_size,
+                ..Default::default()
+            };
+            let mut schedule = Schedule::new(20, &policy)?;
+            let mut verified = 0;
+            while let Some(step) = schedule.next() {
+                match step {
+                    Step::Import(range) if range.start == 4 => {
+                        schedule.stop_importing_before(range.start);
+                        break;
+                    }
+                    Step::Import(_) => {}
+                    Step::Verify(range) => verified = range.end,
+                }
+            }
+            while let Some(step) = schedule.next() {
+                let Step::Verify(range) = step else {
+                    panic!("wrote after refusal")
+                };
+                assert_eq!(range.start, verified);
+                verified = range.end;
+            }
+            assert_eq!(verified, 4);
+        }
+        Ok(())
+    }
 
     #[test]
     fn ten_thousand_assets_have_independent_bounded_windows() -> anyhow::Result<()> {

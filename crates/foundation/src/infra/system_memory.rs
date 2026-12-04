@@ -500,39 +500,77 @@ fn get_memory_linux() -> (Option<u64>, Option<u64>) {
     (available, total)
 }
 
-/// Returns available bytes on the filesystem containing `path`. None if
-/// detection fails.
+/// Compare the advanced worker's admitted file lengths and existing headroom with
+/// free space on the destination filesystem before opening the task checkpoint.
+///
+/// # Errors
+/// Returns an error when the observed volume is too small or the sum overflows.
+pub fn check_batch_output_space(
+    destination: &std::path::Path,
+    mut sizes: impl Iterator<Item = u64>,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    if std::env::var(crate::constants::ENV_MFB_SKIP_DISK_PRECHECK).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let required = sizes
+        .try_fold(
+            crate::constants::DISK_SAFETY_HEADROOM_BYTES,
+            u64::checked_add,
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!("batch output space requirement exceeds representable bytes")
+        })?;
+    let Some(available) = get_available_disk_bytes(destination) else {
+        tracing::warn!(
+            required_bytes = required,
+            "Output volume free space is unknown; capacity check unavailable"
+        );
+        return Ok(());
+    };
+    anyhow::ensure!(
+        available >= required,
+        "Insufficient disk space on output volume: {available} bytes available, {required} required (selected input bytes plus 1 GiB working space). Free space or choose another output volume."
+    );
+    if verbose {
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_DISK,
+            &format!(
+                "Output volume: {available} bytes available, {required} required (selected inputs plus 1 GiB)"
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Returns available bytes on the filesystem containing a path or its nearest
+/// existing ancestor. An inaccessible path or dangling link has unknown capacity.
 #[must_use]
 pub fn get_available_disk_bytes(path: &std::path::Path) -> Option<u64> {
-    // Resolve to an existing ancestor (the path itself may not exist yet, e.g.
-    // output dir).
-    let existing = {
-        let mut p = path;
-        loop {
-            if p.exists() {
-                break p.to_path_buf();
-            }
-            if let Some(parent) = p.parent() {
-                p = parent;
-            } else {
-                crate::media_conversion_gate::delivery_runtime_path_audit(
-                    "delivery_system",
-                    path,
-                    format!(
-                        "SYSTEM AUDIT: No existing ancestor found for disk-space probe | \
-                         Forensic: Path '{}'",
-                        path.display()
-                    ),
-                );
-                return None;
-            }
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            let cwd = crate::media_conversion_gate::delivery_cwd_or_audit("output capacity")?;
+            return available_disk_bytes_at(&cwd);
         }
-    };
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return available_disk_bytes_at(ancestor),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
+/// Probe this exact path. A missing mount must not silently select its parent.
+pub(crate) fn available_disk_bytes_at(existing: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
-        let c_path = match CString::new(existing.to_string_lossy().as_bytes()) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = match CString::new(existing.as_os_str().as_bytes()) {
             Ok(c_path) => c_path,
             Err(err) => {
                 crate::media_conversion_gate::delivery_runtime_batch_audit(
@@ -581,6 +619,34 @@ pub fn get_available_disk_bytes(path: &std::path::Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn output_space_uses_the_observed_volume_and_rejects_unrepresentable_sizes()
+    -> anyhow::Result<()> {
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let _check =
+            crate::common_utils::EnvGuard::set(crate::constants::ENV_MFB_SKIP_DISK_PRECHECK, "0");
+        let scratch = tempfile::tempdir()?;
+        let output = scratch.path().join("new").join("child");
+        assert!(get_available_disk_bytes(&output).is_some());
+        assert!(get_available_disk_bytes(std::path::Path::new("")).is_none());
+        std::os::unix::fs::symlink(
+            scratch.path().join("absent-volume"),
+            scratch.path().join("link"),
+        )?;
+        assert!(get_available_disk_bytes(&scratch.path().join("link/child")).is_none());
+        let overflow =
+            check_batch_output_space(&output, [u64::MAX].into_iter(), false).unwrap_err();
+        assert!(overflow.to_string().contains("exceeds representable bytes"));
+        let oversized = u64::MAX - crate::constants::DISK_SAFETY_HEADROOM_BYTES;
+        let error = check_batch_output_space(&output, [oversized].into_iter(), false).unwrap_err();
+        assert!(error.to_string().contains("Insufficient disk space"));
+        assert!(!output.exists());
+        Ok(())
+    }
 
     #[test]
     fn native_vm_counters_keep_the_existing_vm_stat_available_definition() {

@@ -530,7 +530,8 @@ pub fn detect_animation(
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
             let data = std::fs::read(path)?;
-            let is_animated = crate::image_formats::webp::is_animated_from_bytes(&data);
+            let is_animated =
+                crate::image_formats::webp::declares_animation(&mut std::io::Cursor::new(&data))?;
             let frame_count = if is_animated {
                 Some(crate::image_formats::webp::count_frames_from_bytes(&data)?)
             } else {
@@ -649,6 +650,12 @@ pub fn detect_animation(
             let data = std::fs::read(path)?;
             match ::jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&data)) {
                 Ok(image) => {
+                    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "JXL image is incomplete during animation detection: {}",
+                            path.display()
+                        )));
+                    }
                     let metadata = &image.image_header().metadata;
                     let is_animated = metadata.animation.is_some();
 
@@ -683,26 +690,19 @@ pub fn detect_animation(
                     return Ok((true, frame_count, fps));
                 }
                 Err(err) => {
-                    use crate::ToolBuilder;
                     tracing::debug!(
                         target: "jxl_oxide_probe",
                         path = %path.display(),
                         error = %err,
-                        "jxl-oxide failed to parse JXL for animation detection; treating as static"
+                        "jxl-oxide failed to parse JXL for animation detection; checking external tools"
                     );
-                    // jxl-oxide failed; fall back to jxlinfo for full check.
-                    if JxlinfoBuilder::new().check_available()
-                        && let Some(is_anim) =
-                            detect_jxl_animation_via_jxlinfo(path).unwrap_or(None)
-                    {
-                        let (frame_count, fps) = if is_anim {
-                            jxlinfo_refine_jxl_animation(path, None)
-                        } else {
-                            (None, None)
-                        };
-                        return Ok((is_anim, frame_count, fps));
-                    }
-                    return Ok((false, None, None));
+                    let is_anim = is_jxl_animated_via_ffprobe(path)?;
+                    let (frame_count, fps) = if is_anim {
+                        jxlinfo_refine_jxl_animation(path, None)
+                    } else {
+                        (None, None)
+                    };
+                    return Ok((is_anim, frame_count, fps));
                 }
             }
         }
@@ -858,7 +858,11 @@ pub fn animatable_format_confirmed_static_only(
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
             let data = std::fs::read(path)?;
-            Ok(!crate::image_formats::webp::is_animated_from_bytes(&data))
+            Ok(
+                !crate::image_formats::webp::declares_animation(&mut std::io::Cursor::new(&data))?
+                    && ::webp::BitstreamFeatures::new(&data)
+                        .is_some_and(|features| !features.has_animation()),
+            )
         }
         DetectedFormat::GIF => gif_confirmed_static_only(path),
         DetectedFormat::PNG => {
@@ -884,6 +888,12 @@ pub fn animatable_format_confirmed_static_only(
 
             match ::jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&data)) {
                 Ok(image) => {
+                    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "JXL image is incomplete during static confirmation: {}",
+                            path.display()
+                        )));
+                    }
                     let is_anim = image.image_header().metadata.animation.is_some();
                     if is_anim {
                         return Ok(false);
@@ -1178,9 +1188,9 @@ fn detect_jxl_animation_via_jxlinfo(path: &Path) -> Result<Option<bool>> {
     );
     let parsed = parse_jxlinfo_animation_hint(&combined);
 
-    if !output.status.success() && parsed.is_none() {
+    if let Err(error) = crate::image::jxl_utils::check_jxlinfo_result(&output) {
         return Err(ImgQualityError::AnalysisError(format!(
-            "jxlinfo did not complete successfully for {} during JXL animation detection",
+            "jxlinfo did not complete successfully for {} during JXL animation detection: {error}",
             path.display()
         )));
     }
@@ -1210,7 +1220,7 @@ fn jxlinfo_refine_jxl_animation(path: &Path, oxide_fps: Option<f32>) -> (Option<
         }
     };
 
-    if !output.status.success() {
+    if crate::image::jxl_utils::check_jxlinfo_result(&output).is_err() {
         tracing::debug!(
             target: "jxlinfo_probe",
             path = %path.display(),
@@ -1304,6 +1314,12 @@ fn parse_jxlinfo_full_info(output: &str) -> (Option<u32>, Option<f32>) {
 }
 
 fn parse_jxlinfo_animation_hint(output: &str) -> Option<bool> {
+    if crate::image::jxl_utils::jxlinfo_reported_decode_error(output) {
+        return None;
+    }
+    if let Some(header) = crate::image::jxl_utils::jxlinfo_header(output) {
+        return Some(header.animation);
+    }
     let normalized = output.to_lowercase();
 
     for line in normalized.lines() {
@@ -1324,17 +1340,6 @@ fn parse_jxlinfo_animation_hint(output: &str) -> Option<bool> {
         }
     }
 
-    if normalized
-        .lines()
-        .any(|line| line.starts_with("jpeg xl image"))
-    {
-        return Some(false);
-    }
-
-    if normalized.contains("decoder error") || normalized.contains("error reading file") {
-        return Some(false);
-    }
-
     None
 }
 
@@ -1345,20 +1350,13 @@ fn is_jxl_animated_via_ffprobe(path: &Path) -> Result<bool> {
     // animation. We need to convert to APNG first, then check frame count.
 
     use crate::ToolBuilder;
-    if let Some(is_animated) = detect_jxl_animation_via_jxlinfo(path)? {
-        return Ok(is_animated);
-    }
+    let hint = detect_jxl_animation_via_jxlinfo(path)?;
 
     if !DjxlBuilder::check_available() {
-        crate::media_conversion_gate::probe_detection_recovery_audit(
-            "jxl_animation_tools_missing",
-            format!(
-                "djxl/jxlinfo unavailable for {}; treating animation as unverified static (no \
-                 fabricated frame count)",
-                path.display()
-            ),
-        );
-        return Ok(false);
+        return Err(ImgQualityError::AnalysisError(format!(
+            "JXL animation cannot be determined for {}: jxlinfo and djxl are unavailable",
+            path.display()
+        )));
     }
 
     // Create temporary APNG file
@@ -1458,7 +1456,22 @@ fn is_jxl_animated_via_ffprobe(path: &Path) -> Result<bool> {
         ))
     })?;
 
-    Ok(nb_frames > 1)
+    let multiple_frames = classify_jxl_decoded_frame_count(nb_frames)?;
+    if hint == Some(false) && multiple_frames {
+        return Err(ImgQualityError::AnalysisError(
+            "JXL animation evidence conflicts with decoded frame count".into(),
+        ));
+    }
+    Ok(hint == Some(true) || multiple_frames)
+}
+
+fn classify_jxl_decoded_frame_count(count: u32) -> Result<bool> {
+    if count == 0 {
+        return Err(ImgQualityError::AnalysisError(
+            "ffprobe found no decoded frames while checking JXL animation".into(),
+        ));
+    }
+    Ok(count > 1)
 }
 
 /// Detect if an image is lossy or lossless based on its format and internal

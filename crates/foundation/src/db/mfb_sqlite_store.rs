@@ -16,7 +16,7 @@ pub use state_location::{
     CoreBackupOrigin, FormalStateMigrationReceipt, FormalStateRecoveryPreview,
     FormalStateRecoveryReceipt, MissingCoreDatabase, check_core_backup_origin,
     formal_store_path_at, inspect_formal_state_recovery, is_core_root_receipt_name,
-    migrate_formal_state_location, restore_formal_state_snapshot_to,
+    migrate_formal_state_location, recover_formal_state, restore_formal_state_snapshot_to,
     verify_formal_store_connection,
 };
 
@@ -1999,16 +1999,7 @@ fn preview_path_tree_at(
     let now = clock()?;
     anyhow::ensure!(now >= 0, "cache pruning preview clock is before UNIX epoch");
     let cutoff = now.saturating_sub(i64::try_from(policy.path_tree_ttl_seconds)?);
-    let invalid: i64 = snapshot.query_row(
-        "SELECT COUNT(*) FROM blob_store WHERE namespace = ?1 AND
-         (typeof(cache_key) != 'text' OR typeof(updated_at) != 'integer' OR typeof(payload) != 'blob')",
-        [NS_PATH_TREE],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        invalid == 0,
-        "cache pruning preview found malformed path-tree rows; database retained"
-    );
+    validate_path_tree_pruning_rows(snapshot)?;
     let counts = snapshot.query_row(
         "WITH records AS (
              SELECT cache_key, updated_at, length(payload) AS payload_bytes,
@@ -2118,7 +2109,10 @@ fn prune_path_tree_at(
     policy.validate()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     cache_pruning_schema(&tx, true)?;
-    let expired_rows = expire_path_trees(&tx, policy, clock()?)?;
+    validate_path_tree_pruning_rows(&tx)?;
+    let now = clock()?;
+    anyhow::ensure!(now >= 0, "cache pruning clock is before UNIX epoch");
+    let expired_rows = expire_path_trees(&tx, policy, now)?;
     let evicted_rows = evict_path_trees(&tx, None, i64::try_from(policy.path_tree_max_bytes)?)?;
     tx.commit()?;
     Ok(CachePruneResult {
@@ -2127,16 +2121,33 @@ fn prune_path_tree_at(
     })
 }
 
+fn validate_path_tree_pruning_rows(conn: &Connection) -> Result<()> {
+    let invalid: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blob_store WHERE namespace = ?1 AND
+         (typeof(cache_key) != 'text' OR typeof(updated_at) != 'integer' OR typeof(payload) != 'blob')",
+        [NS_PATH_TREE],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        invalid == 0,
+        "cache pruning found malformed path-tree rows; database retained"
+    );
+    Ok(())
+}
+
 fn expire_path_trees(conn: &Connection, policy: CachePolicy, now: i64) -> Result<u64> {
     let cutoff = now.saturating_sub(i64::try_from(policy.path_tree_ttl_seconds)?);
     rows_affected_u64(conn.execute(
-        "DELETE FROM blob_store WHERE namespace = ?1 AND (updated_at <= ?2 OR updated_at > ?3)",
+        "DELETE FROM blob_store WHERE namespace = ?1
+         AND typeof(cache_key)='text' AND typeof(updated_at)='integer' AND typeof(payload)='blob'
+         AND (updated_at <= ?2 OR updated_at > ?3)",
         params![NS_PATH_TREE, cutoff, now],
     )?)
 }
 
 fn evict_path_trees(conn: &Connection, reserved_key: Option<&str>, budget: i64) -> Result<u64> {
     // Retain the newest prefix using lengths only; an admitted payload can reserve space.
+    // Malformed rows stay outside the eviction budget until maintenance can report them.
     rows_affected_u64(conn.execute(
         "DELETE FROM blob_store WHERE namespace = ?1 AND cache_key IN (
              SELECT cache_key FROM (
@@ -2144,6 +2155,7 @@ fn evict_path_trees(conn: &Connection, reserved_key: Option<&str>, budget: i64) 
                      ORDER BY updated_at DESC, cache_key DESC ROWS UNBOUNDED PRECEDING
                  ) AS retained_bytes
                  FROM blob_store WHERE namespace = ?1 AND (?2 IS NULL OR cache_key != ?2)
+                   AND typeof(cache_key)='text' AND typeof(updated_at)='integer' AND typeof(payload)='blob'
              ) WHERE retained_bytes > ?3
          )",
         params![NS_PATH_TREE, reserved_key, budget],
@@ -2359,7 +2371,18 @@ fn path_tree_put(
         "path_tree cache not saved: payload {payload_bytes} bytes exceeds cache.path_tree_max_bytes={max_bytes}; existing cache retained"
     );
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let malformed_target: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blob_store WHERE namespace=?1 AND cache_key=?2
+         AND (typeof(cache_key)!='text' OR typeof(updated_at)!='integer' OR typeof(payload)!='blob'))",
+        params![NS_PATH_TREE, cache_key],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !malformed_target,
+        "path_tree cache target is malformed; database retained"
+    );
     let now = clock()?;
+    anyhow::ensure!(now >= 0, "cache pruning clock is before UNIX epoch");
     let expired = expire_path_trees(&tx, policy, now)?;
     upsert_blob(
         &tx,
@@ -2998,6 +3021,64 @@ mod tests {
             0
         );
         snapshot.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_rejects_malformed_rows_without_deleting_other_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut conn = Connection::open(directory.path().join(STORE_FILE_NAME))?;
+        init_schema(&mut conn)?;
+        upsert_blob(&conn, NS_PATH_TREE, "malformed", 3, None, b"keep", 1)?;
+        upsert_blob(&conn, NS_PATH_TREE, "expired", 3, None, b"expired", 1)?;
+        upsert_blob(&conn, NS_CHECKPOINT, "protected", 2, None, b"protected", 1)?;
+        assert!(prune_path_tree_at(&mut conn, CachePolicy::default(), || Ok(-1)).is_err());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM blob_store", [], |row| row
+                .get::<_, i64>(0))?,
+            3
+        );
+        conn.execute(
+            "UPDATE blob_store SET updated_at='not an integer' WHERE namespace=?1 AND cache_key='malformed'",
+            [NS_PATH_TREE],
+        )?;
+        assert!(prune_path_tree_at(&mut conn, CachePolicy::default(), || Ok(100)).is_err());
+        assert!(
+            path_tree_put(
+                &mut conn,
+                "malformed",
+                3,
+                None,
+                b"replacement",
+                CachePolicy::default(),
+                || Ok(100)
+            )
+            .is_err()
+        );
+        path_tree_put(
+            &mut conn,
+            "new",
+            3,
+            None,
+            b"new",
+            CachePolicy::default(),
+            || Ok(100),
+        )?;
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT namespace, cache_key FROM blob_store ORDER BY namespace, cache_key")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.contains(&(NS_CHECKPOINT.to_owned(), "protected".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "expired".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "malformed".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "new".to_owned())));
+        let original: (String, Vec<u8>) = conn.query_row(
+            "SELECT updated_at, payload FROM blob_store WHERE namespace=?1 AND cache_key='malformed'",
+            [NS_PATH_TREE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(original, ("not an integer".to_owned(), b"keep".to_vec()));
         Ok(())
     }
 

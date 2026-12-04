@@ -25,8 +25,8 @@ mod photos_original_lookup;
 use crate::infra::runtime_config::AvifMetadataPolicy;
 use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
 use crate::pipeline::verification::{
-    Blake3Entry, FailedSourceLog, LibraryAssetRecord, LibraryHandle, SkippedSourceEntry,
-    WorkingCopyMarker, write_marker_atomic,
+    Blake3Entry, FailedSourceLog, FinalVerificationInputs, LibraryAssetRecord, LibraryHandle,
+    SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
 };
 use crate::unified_error::{BatchErrorMode, ImgQualityError, Result};
 use serde::Deserialize;
@@ -764,11 +764,12 @@ pub fn safe_delete_jpeg_source_recorded(
 }
 
 /// Prove the live AAE of a primary source still has the admitted bytes and a verified copy.
-fn verify_primary_aae_before_source_cleanup(
+fn verify_primary_companions_before_source_cleanup(
     source: &Path,
     output: &Path,
     admitted: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
-) -> Result<()> {
+    final_inputs: Option<&FinalVerificationInputs>,
+) -> Result<Option<PathBuf>> {
     use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
     use crate::metadata::{aae_sidecar_destination, find_aae_sidecar};
     use crate::pipeline::verification::{FinalInputObservation, fast_img_relative_key};
@@ -779,9 +780,23 @@ fn verify_primary_aae_before_source_cleanup(
             source.display(),
         ))
     };
-    let selected = find_aae_sidecar(source)?;
+    let companions = match final_inputs {
+        Some(inputs) => inputs
+            .verified_companions(source)
+            .map_err(ImgQualityError::CleanupInputChanged)?,
+        None => crate::metadata::find_xmp_and_aae(source)?,
+    };
+    let selected = companions.aae;
     if let Some((root, expected)) = admitted {
-        let copied = find_aae_sidecar(output)?;
+        let copied = match final_inputs {
+            Some(inputs) => {
+                inputs
+                    .verified_companions(output)
+                    .map_err(ImgQualityError::CleanupInputChanged)?
+                    .aae
+            }
+            None => find_aae_sidecar(output)?,
+        };
         match (expected, selected.as_ref(), copied.as_ref()) {
             (Absent, None, None) => {}
             (
@@ -810,16 +825,23 @@ fn verify_primary_aae_before_source_cleanup(
             }
             (Absent | Present { .. } | Unresolved, _, _) => return Err(failure()),
         }
-    } else if let Some(sidecar) = selected {
-        let destination = aae_sidecar_destination(&sidecar, output)?;
-        crate::metadata::verify_aae_sidecar_copy(&sidecar, &destination).map_err(|error| {
-            ImgQualityError::AnalysisError(format!(
-                "delete-gate AAE companion custody failed for {}; source retained: {error}",
-                source.display()
-            ))
-        })?;
+    } else {
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verified_xmp(output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
+        if let Some(sidecar) = selected {
+            let destination = aae_sidecar_destination(&sidecar, output)?;
+            crate::metadata::verify_aae_sidecar_copy(&sidecar, &destination).map_err(|error| {
+                ImgQualityError::AnalysisError(format!(
+                    "delete-gate AAE companion custody failed for {}; source retained: {error}",
+                    source.display()
+                ))
+            })?;
+        }
     }
-    Ok(())
+    Ok(companions.xmp)
 }
 
 /// Verify a source and its companion, emit intents, then report each successful unlink.
@@ -832,6 +854,29 @@ pub fn safe_delete_jpeg_source_observed(
     integrity: &IntegrityResult,
     removed_files: &mut Vec<PathBuf>,
     admitted_aae: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
+    observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
+) -> Result<()> {
+    unlink_verified_media(
+        source,
+        output,
+        integrity,
+        removed_files,
+        admitted_aae,
+        None,
+        observer,
+    )
+}
+
+/// Recheck the final gate's exact pair and elected companions after the durable intent.
+/// # Errors
+/// Returns an error if the current files or their companions differ from the delivery evidence.
+pub fn unlink_verified_media(
+    source: &Path,
+    output: &Path,
+    integrity: &IntegrityResult,
+    removed_files: &mut Vec<PathBuf>,
+    admitted_aae: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
+    final_inputs: Option<&FinalVerificationInputs>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<()> {
     use crate::pipeline::verification::FinalInputObservation;
@@ -923,6 +968,14 @@ pub fn safe_delete_jpeg_source_observed(
 
     let source_observation = FinalInputObservation::capture(source)?;
     let output_observation = FinalInputObservation::capture(output)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_observation(&source_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+        inputs
+            .verify_observation(&output_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    }
     let current_source_hash = source_observation.blake3();
     let current_output_hash = output_observation.blake3();
     if current_source_hash != claimed_source_hash || current_output_hash != claimed_output_hash {
@@ -941,8 +994,17 @@ pub fn safe_delete_jpeg_source_observed(
         ));
     }
 
-    let matching_xmp_sidecar = xmp_sidecar_for_verified_output_cleanup(source, output)?;
-    if let Some(sidecar) = &matching_xmp_sidecar {
+    let matching_xmp_sidecar = current_cleanup_xmp(source, final_inputs)?
+        .map(|path| verify_xmp_sidecar_for_output(path, output))
+        .transpose()?;
+    let shared_xmp = matching_xmp_sidecar
+        .as_ref()
+        .map(|sidecar| sidecar.is_shared_companion(source, output))
+        .transpose()?
+        .unwrap_or(false);
+    if let Some(sidecar) = &matching_xmp_sidecar
+        && !shared_xmp
+    {
         observer(
             SourceUnlinkEvent::Intent,
             SourceUnlinkKind::Xmp,
@@ -962,10 +1024,20 @@ pub fn safe_delete_jpeg_source_observed(
         source,
         current_source_hash,
     )?;
-    verify_primary_aae_before_source_cleanup(source, output, admitted_aae)?;
-    source_observation.verify_unchanged()?;
-    output_observation.verify_unchanged()?;
-    let current_sidecar = crate::metadata::find_xmp_sidecar(source)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_pair_files(source, output)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    } else {
+        source_observation.verify_unchanged()?;
+        output_observation.verify_unchanged()?;
+    }
+    let current_sidecar = verify_primary_companions_before_source_cleanup(
+        source,
+        output,
+        admitted_aae,
+        final_inputs,
+    )?;
     if current_sidecar.as_ref() != matching_xmp_sidecar.as_ref().map(|sidecar| &sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "delete-gate XMP identity changed before source unlink".into(),
@@ -973,6 +1045,11 @@ pub fn safe_delete_jpeg_source_observed(
     }
     if let Some(sidecar) = &matching_xmp_sidecar {
         sidecar.verify_unchanged()?;
+        if sidecar.is_shared_companion(source, output)? != shared_xmp {
+            return Err(ImgQualityError::AnalysisError(
+                "output XMP selection changed before source unlink".into(),
+            ));
+        }
     }
     // Gate 3: audit log after all custody checks pass.
     tracing::info!(
@@ -999,8 +1076,15 @@ pub fn safe_delete_jpeg_source_observed(
         current_source_hash,
     )?;
 
-    if let Some(sidecar) = &matching_xmp_sidecar {
+    if let Some(sidecar) = &matching_xmp_sidecar
+        && !shared_xmp
+    {
         output_observation.verify_unchanged()?;
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verified_xmp(output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
         delete_matching_xmp_sidecar_path(source, output, sidecar, removed_files)?;
         observer(
             SourceUnlinkEvent::Removed,
@@ -1048,16 +1132,53 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
     removed_files: &mut Vec<PathBuf>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<bool> {
-    let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)? else {
+    unlink_remaining_xmp(
+        source,
+        output,
+        expected_output_blake3,
+        removed_files,
+        None,
+        observer,
+    )
+}
+
+/// Resume a companion-only unlink against the same final gate evidence as a media unlink.
+/// # Errors
+/// Refuses a changed delivery pair or companion.
+pub fn unlink_remaining_xmp(
+    source: &Path,
+    output: &Path,
+    expected_output_blake3: Option<&str>,
+    removed_files: &mut Vec<PathBuf>,
+    final_inputs: Option<&FinalVerificationInputs>,
+    observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
+) -> Result<bool> {
+    let selected = current_cleanup_xmp(source, final_inputs)?;
+    let Some(sidecar) = selected else {
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verify_pair_after_source_xmp(source, output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
         return Ok(false);
     };
     let output_observation = crate::pipeline::verification::FinalInputObservation::capture(output)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_observation(&output_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    }
     if expected_output_blake3.is_some_and(|expected| output_observation.blake3() != expected) {
         return Err(ImgQualityError::AnalysisError(
             "delete-gate output differs from the saved companion delivery proof".into(),
         ));
     }
     let sidecar = verify_xmp_sidecar_for_output(sidecar, output)?;
+    if sidecar.is_shared_companion(source, output)? {
+        return Err(ImgQualityError::AnalysisError(
+            "remaining XMP is shared with another file; companion retained".into(),
+        ));
+    }
     let hash = sidecar.observation.blake3();
     observer(
         SourceUnlinkEvent::Intent,
@@ -1071,7 +1192,13 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
         &sidecar.path,
         hash,
     )?;
-    output_observation.verify_unchanged()?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_pair_after_source_xmp(source, output)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    } else {
+        output_observation.verify_unchanged()?;
+    }
     delete_matching_xmp_sidecar_path(source, output, &sidecar, removed_files)?;
     observer(
         SourceUnlinkEvent::Removed,
@@ -1082,13 +1209,16 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
     Ok(true)
 }
 
-fn xmp_sidecar_for_verified_output_cleanup(
+fn current_cleanup_xmp(
     source: &Path,
-    output: &Path,
-) -> Result<Option<VerifiedXmpCleanup>> {
-    crate::metadata::find_xmp_sidecar(source)?
-        .map(|sidecar| verify_xmp_sidecar_for_output(sidecar, output))
-        .transpose()
+    final_inputs: Option<&FinalVerificationInputs>,
+) -> Result<Option<PathBuf>> {
+    match final_inputs {
+        Some(inputs) => inputs
+            .verified_xmp(source)
+            .map_err(ImgQualityError::CleanupInputChanged),
+        None => Ok(crate::metadata::find_xmp_sidecar(source)?),
+    }
 }
 
 fn verify_xmp_sidecar_for_output(path: PathBuf, output: &Path) -> Result<VerifiedXmpCleanup> {
@@ -1112,6 +1242,19 @@ struct VerifiedXmpCleanup {
 }
 
 impl VerifiedXmpCleanup {
+    fn is_shared_companion(&self, source: &Path, output: &Path) -> Result<bool> {
+        Ok(self.is_output_companion(output)?
+            || crate::metadata::xmp_has_other_source(source, &self.path)?)
+    }
+
+    fn is_output_companion(&self, output: &Path) -> Result<bool> {
+        match crate::metadata::find_xmp_sidecar(output)? {
+            Some(selected) => Ok(crate::checkpoint::files_alias_same_inode(
+                &self.path, &selected,
+            )?),
+            None => Ok(false),
+        }
+    }
     fn capture(path: PathBuf) -> Result<Self> {
         let observation = crate::pipeline::verification::FinalInputObservation::capture(&path)
             .map_err(|error| {
@@ -1137,34 +1280,15 @@ fn delete_matching_xmp_sidecar_path(
     verified: &VerifiedXmpCleanup,
     removed_files: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    verified.verify_unchanged()?;
     let xmp_sidecar = &verified.path;
-    let metadata = std::fs::metadata(xmp_sidecar).map_err(|err| {
-        ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: cannot stat matching XMP sidecar {} for {}: {err}",
-            xmp_sidecar.display(),
-            source.display()
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: matching XMP sidecar is not a file: {}",
-            xmp_sidecar.display()
-        )));
+    if source != output && verified.is_output_companion(output)? {
+        return Err(ImgQualityError::AnalysisError(
+            "XMP also belongs to the output; companion retained".into(),
+        ));
     }
-    match std::fs::symlink_metadata(source) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(ImgQualityError::AnalysisError(
-                "delete-gate primary source reappeared before companion unlink".into(),
-            ));
-        }
-    }
-    std::fs::remove_file(xmp_sidecar).map_err(|err| {
+    crate::metadata::unlink_selected_xmp(source, &verified.observation).map_err(|err| {
         ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: failed to delete matching XMP sidecar {} for {} (output \
-             preserved at {}): {err}",
+            "delete-gate sidecar FAIL: {} for {} (output preserved at {}): {err}",
             xmp_sidecar.display(),
             source.display(),
             output.display()
@@ -1185,9 +1309,14 @@ fn verified_tier2_sidecar_for_cleanup(
     source: &Path,
     expected_hash: Option<&str>,
 ) -> Result<Option<VerifiedXmpCleanup>> {
-    let matching = crate::metadata::find_xmp_sidecar(source)?;
+    let matching = crate::metadata::standalone_delivery_xmp(source)?;
     match (expected_hash, matching) {
         (Some(expected), Some(sidecar)) => {
+            if crate::metadata::xmp_has_other_source(source, &sidecar)? {
+                return Err(ImgQualityError::AnalysisError(
+                    "Tier-2 XMP is associated with multiple sources; originals retained".into(),
+                ));
+            }
             let metadata = std::fs::symlink_metadata(&sidecar).map_err(|error| {
                 ImgQualityError::AnalysisError(format!(
                     "delete-gate 4 FAIL: cannot inspect XMP sidecar {}: {error}",
@@ -1344,12 +1473,6 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         ));
     }
 
-    if crate::live_photo::is_live(source) {
-        return Err(ImgQualityError::AnalysisError(format!(
-            "delete-gate FAIL: Live Photo companion is not covered by the standalone Tier-2 import proof; retaining {}",
-            source.display()
-        )));
-    }
     let matching_xmp_sidecar =
         verified_tier2_sidecar_for_cleanup(source, import_proof.xmp_sidecar_blake3.as_deref())?;
     if let Some(sidecar) = &matching_xmp_sidecar {
@@ -1377,7 +1500,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         source,
         current_source_hash,
     )?;
-    let current_sidecar = crate::metadata::find_xmp_sidecar(source)?;
+    let current_sidecar = crate::metadata::standalone_delivery_xmp(source)?;
     if current_sidecar.as_ref() != matching_xmp_sidecar.as_ref().map(|sidecar| &sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 XMP identity changed before source unlink; originals retained".into(),
@@ -1387,7 +1510,6 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         sidecar.verify_unchanged()?;
     }
     verify_tier2_source_quarantine(source, import_proof)?;
-    require_standalone_tier2_source(source)?;
     source_observation.verify_unchanged()?;
 
     tracing::info!(
@@ -1715,7 +1837,7 @@ pub(crate) fn check_absent_tier2_source_xmp(source: &Path) -> Result<()> {
     let parent = crate::media_conversion_gate::path_parent_or_dot(source);
     match std::fs::symlink_metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {
-            if let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)? {
+            if let Some(sidecar) = crate::metadata::standalone_delivery_xmp(source)? {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "Tier-2 source is absent and no durable XMP cleanup intent identifies {}; sidecar retained",
                     sidecar.display()
@@ -2343,7 +2465,7 @@ fn delete_tier2_remaining_companion(
     for event in [SourceUnlinkEvent::Intent, SourceUnlinkEvent::Ready] {
         observer.observe(asset, event, SourceUnlinkKind::Xmp, &sidecar.path, hash)?;
     }
-    if crate::metadata::find_xmp_sidecar(source)?.as_ref() != Some(&sidecar.path) {
+    if crate::metadata::standalone_delivery_xmp(source)?.as_ref() != Some(&sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 XMP identity changed before recovered companion unlink; sidecar retained"
                 .into(),
@@ -2640,7 +2762,11 @@ fn active_photos_library_command() -> std::process::Command {
 }
 
 fn active_photos_library_databases() -> Result<BTreeSet<PathBuf>> {
-    Ok(probe_photos_library_databases()?.unwrap_or_default())
+    probe_photos_library_databases()?.ok_or_else(|| {
+        ImgQualityError::AnalysisError(
+            "Photos is not open; the active library could not be verified".into(),
+        )
+    })
 }
 
 // None means lsof found no Photos process. Some(empty) means Photos is running
@@ -5500,12 +5626,18 @@ where
         run_import_batch,
         &mut progress,
     );
-    profile.report(
-        held == 0
-            && pending_result
-                .as_ref()
-                .is_ok_and(|report| report.uncertain_count == 0),
-    );
+    if held == 0
+        && matches!(&pending_result, Err(ImgQualityError::Other(error)) if error.is::<crate::unified_error::PhotosDeliveryDeferred>())
+    {
+        profile.deferred();
+    } else {
+        profile.report(
+            held == 0
+                && pending_result
+                    .as_ref()
+                    .is_ok_and(|report| report.uncertain_count == 0),
+        );
+    }
     let mut pending_report = pending_result?;
     let uncertain_count = held + pending_report.uncertain_count;
     if uncertain_count > 0 {
@@ -10248,7 +10380,7 @@ mod photos_import_bench;
 mod finish_checkpoint;
 pub use finish_checkpoint::{
     VerifiedFailedRetryFinish, VerifiedOutputPhotosCustody, inspect_saved_photos_originals,
-    verify_failed_retry_finish, verify_output_photos_custody,
+    inspect_saved_photos_overlap, verify_failed_retry_finish, verify_output_photos_custody,
 };
 
 #[path = "photos_submission.rs"]
@@ -16400,34 +16532,147 @@ end mfbResolveAlbumComponent
         );
         let output_paths = fast_img_marker_output_paths(&marker)?;
         let mut imported_uuid = None;
-        if std::env::var("MFB_LIVE_PHOTOS_SMOKE_NATIVE_FAILURE").as_deref() == Ok("1") {
+        let mut timeout_uuid = None;
+        let failure = std::env::var("MFB_LIVE_PHOTOS_SMOKE_NATIVE_FAILURE").ok();
+        if matches!(
+            failure.as_deref(),
+            Some("1" | "prefetch" | "between-batches" | "timeout")
+        ) {
             anyhow::ensure!(
                 std::env::var("MFB_PHOTOS_IMPORT_BACKEND").as_deref() == Ok("photokit"),
                 "native failure injection requires explicit photokit backend"
             );
             let mut config = crate::runtime_config::load(None, true)?.config;
             config.photos.native_batch_size = 1;
-            config.photos.verification_batch_size = 1;
+            config.photos.verification_batch_size = if failure.as_deref() == Some("between-batches")
+            {
+                2
+            } else {
+                1
+            };
             config.photos.adaptive_batching = false;
             crate::runtime_config::install(config)?;
+            let timed_out = failure.as_deref() == Some("timeout");
+            crate::image::photos_native::SHORTEN_NEXT_IMPORT_DEADLINE.set(timed_out);
+            let reject_next = matches!(failure.as_deref(), Some("prefetch" | "between-batches"));
+            let saved = if reject_next {
+                let bytes = std::fs::read(&second_input)?;
+                std::fs::write(&second_input, b"changed synthetic working copy")?;
+                Some(bytes)
+            } else {
+                None
+            };
             let failed = import_marker_outputs_with_photos_checkpoint_in_library(
                 &mut marker,
                 &output_paths,
                 false,
-                |_| {
-                    Err(ImgQualityError::AnalysisError(
-                        "injected post-commit verification interruption".into(),
-                    ))
+                |uuids| {
+                    if reject_next || timed_out {
+                        query_osxphotos_asset_probes_from_library(uuids, &library)
+                    } else {
+                        Err(ImgQualityError::AnalysisError(
+                            "injected post-commit verification interruption".into(),
+                        ))
+                    }
                 },
                 path_has_quarantine_xattr,
                 Some(&library),
             );
-            assert!(failed.is_err());
+            let error = failed.expect_err("synthetic fault must stop native import");
             assert!(jpeg.is_file() && second_jpeg.is_file());
-            assert_eq!(count_assets()?, before + 2);
-            eprintln!(
-                "debug Photos post-commit interruption: sources retained; resuming durable identifiers"
-            );
+            if timed_out {
+                assert!(
+                    error.to_string().contains("PhotoKit reply timed out"),
+                    "{error}"
+                );
+                marker = crate::pipeline::verification::read_marker(&marker.working_copy)?;
+                assert_eq!(marker.photos_imported_assets.len(), 0);
+                let intents = &marker.photos_submission_history().unwrap().intents;
+                let [intent] = intents.as_slice() else {
+                    anyhow::bail!("expected one timed-out import intent")
+                };
+                let crate::verification::PhotosSubmissionBackend::Native { journal_path, .. } =
+                    &intent.backend
+                else {
+                    anyhow::bail!("expected a native journal");
+                };
+                let journal_path = journal_path.clone();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Ok(bytes) = std::fs::read(&journal_path) {
+                        let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        if record["state"] == "committed" {
+                            let pairs = retry_checkpoint::native_committed_pairs(
+                                &record["request"],
+                                &record,
+                            )?;
+                            let [(rel, id)] = pairs.as_slice() else {
+                                anyhow::bail!("expected one committed asset")
+                            };
+                            assert_eq!(rel, &intent.output_rel);
+                            timeout_uuid =
+                                Some(osxphotos_uuid_from_photos_import_identifier(id)?.to_owned());
+                            break;
+                        }
+                    }
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "PhotoKit did not finish the timed-out test request"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Losing the reply and then losing its evidence must not authorize another import.
+                let backup = scratch.path().join("saved-native-journal.json");
+                std::fs::rename(&journal_path, &backup)?;
+                let mut changed: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&backup)?)?;
+                changed["request"]["witnessIdentifiers"] = serde_json::json!([]);
+                for missing in [true, false] {
+                    if !missing {
+                        std::fs::write(&journal_path, serde_json::to_vec(&changed)?)?;
+                    }
+                    let error = import_marker_outputs_with_photos_checkpoint_in_library(
+                        &mut marker,
+                        &output_paths,
+                        true,
+                        |uuids| query_osxphotos_asset_probes_from_library(uuids, &library),
+                        path_has_quarantine_xattr,
+                        Some(&library),
+                    )
+                    .expect_err("a missing or altered journal must prevent submission");
+                    let expected = if missing {
+                        "Prior Photos submission remains unresolved"
+                    } else {
+                        "native journal differs"
+                    };
+                    assert!(error.to_string().contains(expected), "{error}");
+                    assert_eq!(count_assets()?, before + 1);
+                    assert_eq!(marker.photos_imported_assets.len(), 0);
+                }
+                std::fs::rename(backup, &journal_path)?;
+                assert_eq!(count_assets()?, before + 1);
+                for (rel, entry) in &marker.blake3_log {
+                    assert_eq!(
+                        crate::common_utils::calculate_blake3_hash(&marker.src_dir.join(rel))?,
+                        entry.src
+                    );
+                }
+            } else if let Some(bytes) = saved {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("original changed before native import"),
+                    "{error}"
+                );
+                assert_eq!(count_assets()?, before + 1);
+                marker = crate::pipeline::verification::read_marker(&marker.working_copy)?;
+                assert_eq!(marker.photos_imported_assets.len(), 1);
+                assert!(marker.blake3_log["source.jpg"].library_asset.is_some());
+                assert!(marker.blake3_log["second.jpg"].library_asset.is_none());
+                std::fs::write(&second_input, bytes)?;
+            } else {
+                assert_eq!(count_assets()?, before + 2);
+            }
         }
         for operation in ["import", "resume-uncheckpointed", "resume-checkpointed"] {
             assert_debug_library_active()?;
@@ -16457,6 +16702,12 @@ end mfbResolveAlbumComponent
                 2,
                 "separate inputs must retain separate UUID custody"
             );
+            if let Some(id) = &timeout_uuid {
+                assert!(
+                    uuid.contains(id),
+                    "resume must recover the timed-out commit"
+                );
+            }
             if let Some(expected) = &imported_uuid {
                 assert_eq!(
                     &uuid, expected,
@@ -16478,6 +16729,12 @@ end mfbResolveAlbumComponent
         verify_jxl_roundtrip_integrity(&jpeg, &input)?;
 
         drop(primary_lock);
+        if matches!(
+            failure.as_deref(),
+            Some("prefetch" | "between-batches" | "timeout")
+        ) {
+            return Ok(());
+        }
         // Exercise Tier 2 with a genuinely lossy JXL carrying metadata, not the
         // reversible JPEG output above. Original custody includes every box.
         let tier2_root = scratch.path().join("tier2");
@@ -16529,10 +16786,12 @@ end mfbResolveAlbumComponent
                 asset.library_blake3, None,
                 "original custody must not rely on pixel equivalence"
             );
-            let probes = query_osxphotos_asset_probes_from_library(
-                &[asset.photos_uuid.clone().unwrap()],
-                &library,
-            )?;
+            let uuid = asset
+                .photos_uuid
+                .as_ref()
+                .expect("Tier-2 receipt requires a UUID");
+            let probes =
+                query_osxphotos_asset_probes_from_library(std::slice::from_ref(uuid), &library)?;
             assert_eq!(probes.len(), 1);
             assert_eq!(
                 crate::common_utils::calculate_blake3_hash(&probes[0].path)?,
@@ -16543,9 +16802,9 @@ end mfbResolveAlbumComponent
                 candidates[0].blake3
             );
             if let Some(expected) = &tier2_uuid {
-                assert_eq!(&asset.photos_uuid, expected);
+                assert_eq!(uuid, expected);
             } else {
-                tier2_uuid = Some(asset.photos_uuid.clone());
+                tier2_uuid = Some(uuid.clone());
             }
             assert_eq!(
                 count_assets()?,
@@ -16555,6 +16814,39 @@ end mfbResolveAlbumComponent
             reverify_modern_lossy_static_photos_custody(&handle)?;
             eprintln!("debug Photos Tier-2 {operation}: complete original including XMP verified");
         }
+        assert_debug_library_active()?;
+        let export_dir = scratch.path().join("photos-export");
+        std::fs::create_dir(&export_dir)?;
+        let export = run_fast_img_command_with_timeout(
+            std::process::Command::new(resolve_osascript_command())
+                .args([
+                    "-e",
+                    r#"on run argv
+                    set assetID to item 1 of argv
+                    set destination to POSIX file (item 2 of argv) as alias
+                    tell application "Photos"
+                        export {media item id assetID} to destination with using originals
+                    end tell
+                end run"#,
+                ])
+                .arg(tier2_uuid.as_deref().expect("verified Tier-2 UUID"))
+                .arg(&export_dir),
+            Duration::from_secs(60),
+            "export synthetic unmodified original from debug Photos",
+        )?;
+        anyhow::ensure!(
+            export.status.success(),
+            "Photos original export failed: {}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        assert_debug_library_active()?;
+        let files = std::fs::read_dir(export_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1, "expected the one synthetic original");
+        assert!(files[0].file_type()?.is_file());
+        crate::pipeline::verification::verify_regular_file_blake3(
+            &files[0].path(),
+            &candidates[0].blake3,
+        )?;
         Ok(())
     }
 
@@ -17546,6 +17838,13 @@ end mfbResolveAlbumComponent
         assert_eq!(std::fs::read(&sidecar)?, changed_xmp);
 
         std::fs::write(&sidecar, delivered_xmp)?;
+        let adjustments = source.with_extension("AaE");
+        std::fs::write(&adjustments, b"adjustments added before cleanup")?;
+        let err = crate::conversion::safe_delete_original(&source, &output, 1)
+            .expect_err("the ordinary cleanup entry must also prove AAE delivery");
+        assert!(err.to_string().contains("AAE"), "{err}");
+        assert!(source.is_file() && sidecar.is_file() && adjustments.is_file());
+        std::fs::remove_file(adjustments)?;
         safe_delete_jpeg_source(&source, &output, &proof)?;
         assert!(!source.exists());
         assert!(!sidecar.exists());
@@ -17557,6 +17856,27 @@ end mfbResolveAlbumComponent
         std::fs::write(&sidecar, delivered_xmp)?;
         assert!(safe_delete_matching_xmp_sidecar(&source, &output)?);
         assert!(!sidecar.exists());
+
+        let shared_source = scratch.path().join("shared.jpg");
+        let shared_output = scratch.path().join("shared.jxl");
+        let shared_xmp = scratch.path().join("shared.XMP");
+        std::fs::write(&shared_source, &source_bytes)?;
+        std::fs::write(&shared_output, &output_bytes)?;
+        std::fs::write(&shared_xmp, delivered_xmp)?;
+        crate::conversion::safe_delete_original(&shared_source, &shared_output, 1)?;
+        assert!(!shared_source.exists());
+        assert_eq!(std::fs::read(&shared_output)?, output_bytes);
+        assert_eq!(std::fs::read(&shared_xmp)?, delivered_xmp);
+
+        let source = scratch.path().join("unselected-neighbour.jpg");
+        let sidecar = source.with_extension("xmp");
+        let neighbour = source.with_extension("webp");
+        std::fs::write(&source, &source_bytes)?;
+        std::fs::write(&neighbour, b"unselected source")?;
+        std::fs::write(&sidecar, delivered_xmp)?;
+        crate::conversion::safe_delete_original(&source, &output, 1)?;
+        assert!(!source.exists() && neighbour.is_file());
+        assert_eq!(std::fs::read(&sidecar)?, delivered_xmp);
         Ok(())
     }
 
@@ -18088,6 +18408,25 @@ end mfbResolveAlbumComponent
             std::fs::read(&companion)?,
             b"synthetic Live Photo companion"
         );
+        std::fs::remove_file(&companion)?;
+        let targets = tier2_cleanup_targets(std::slice::from_ref(&source))?;
+        let mut removed = Vec::new();
+        let mut late = |event, kind, _: &Path, _: &str| {
+            if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
+                std::fs::write(&companion, b"late paired resource")?;
+            }
+            Ok(())
+        };
+        let error = safe_delete_modern_lossy_static_source_after_reverify_observed(
+            &source,
+            &proof,
+            &mut removed,
+            &targets,
+            &mut late,
+        )
+        .expect_err("a new pairing after the journal intent must stop unlink");
+        assert!(error.to_string().contains("Live Photo"));
+        assert!(removed.is_empty() && source.is_file() && companion.is_file());
         Ok(())
     }
 

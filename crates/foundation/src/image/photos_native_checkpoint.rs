@@ -115,6 +115,7 @@ enum PhotosImportCheckpointUpdate<'a> {
 }
 
 fn begin_checkpointed_request<C, S>(
+    library: Option<&Path>,
     entries: &[PhotosImportPendingEntry],
     request: &serde_json::Value,
     checkpoint: &mut C,
@@ -124,6 +125,7 @@ where
     C: for<'a> FnMut(&[PhotosImportPendingEntry], PhotosImportCheckpointUpdate<'a>) -> Result<()>,
     S: FnMut(&serde_json::Value) -> anyhow::Result<()>,
 {
+    super::submission_checkpoint::require_library_space(library, entries)?;
     // A successful socket write may outlive this process. Bind the request to
     // the task before IPC; the native journal still owns the commit outcome.
     checkpoint(
@@ -326,11 +328,52 @@ fn discover_open_databases_with(
 
 struct ImportTask {
     identity: String,
+    pending_journals: BTreeMap<PathBuf, String>,
     expected: usize,
     relocated_originals: bool,
 }
 
-fn import_task(marker: &WorkingCopyMarker, library: Option<&Path>) -> anyhow::Result<ImportTask> {
+fn import_task(
+    marker: &WorkingCopyMarker,
+    library: Option<&Path>,
+    kind: PhotosSubmissionKind,
+    plan: &PhotosImportCheckpointPlan,
+) -> anyhow::Result<ImportTask> {
+    use crate::pipeline::verification::PhotosSubmissionBackend;
+    let pending = plan
+        .pending_entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut pending_journals = BTreeMap::new();
+    if let Some(history) = marker.photos_submission_history() {
+        for (index, intent) in history.intents.iter().enumerate() {
+            if intent.kind != kind
+                || history.confirmed_unsent.contains(&index)
+                || !pending.contains(intent.output_rel.as_str())
+            {
+                continue;
+            }
+            if let PhotosSubmissionBackend::Native {
+                journal_path,
+                request_blake3,
+            } = &intent.backend
+            {
+                anyhow::ensure!(
+                    intent.photos_library_path.as_deref() == library,
+                    "saved native intent belongs to another Photos library"
+                );
+                if let Some(old) =
+                    pending_journals.insert(journal_path.clone(), request_blake3.clone())
+                {
+                    anyhow::ensure!(
+                        &old == request_blake3,
+                        "conflicting native request hashes for one journal"
+                    );
+                }
+            }
+        }
+    }
     Ok(ImportTask {
         identity: blake3::hash(&serde_json::to_vec(&(
             &marker.src_dir,
@@ -339,6 +382,7 @@ fn import_task(marker: &WorkingCopyMarker, library: Option<&Path>) -> anyhow::Re
         ))?)
         .to_hex()
         .to_string(),
+        pending_journals,
         expected: marker.expected_output_count(),
         relocated_originals: false,
     })
@@ -368,7 +412,7 @@ pub(super) fn try_import_originals(
         if let Some(proof) = super::library_handle_from_marker_tier2_proof(marker) {
             super::reverify_modern_lossy_static_photos_custody(&proof)?;
         }
-        let mut task = import_task(marker, library)?;
+        let mut task = import_task(marker, library, PhotosSubmissionKind::Original, &plan)?;
         task.identity.push_str("-originals");
         task.expected = plan.proven_assets.len() + plan.pending_entries.len();
         task.relocated_originals = true;
@@ -527,7 +571,12 @@ fn resource_matches(
 ) -> anyhow::Result<bool> {
     let mut expected = serde_json::json!([resource(entry)?]);
     let mut recorded = recorded.clone();
-    if allow_relocation {
+    let same_location = recorded
+        .as_array()
+        .and_then(|resources| resources.first())
+        .and_then(|resource| resource["path"].as_str())
+        .is_some_and(|path| crate::path_safety::same_output_location(Path::new(path), &entry.path));
+    if allow_relocation || same_location {
         // XMP staging directories are ephemeral. Content, filename and resource
         // kind remain bound to the durable intent when only the staging path moves.
         for value in [&mut expected, &mut recorded] {
@@ -619,35 +668,36 @@ where
     P: FnMut(&Path) -> Result<bool>,
 {
     let profile = photos_import_metrics::Profile::start("native");
-    let result = import_task(marker, library).and_then(|mut task| {
-        // The caller can hold an uncertain AppleScript submission while
-        // independently checkpointing the remaining native media.
-        task.expected = task.expected.checked_sub(held).ok_or_else(|| {
-            anyhow::anyhow!("held Photos submissions exceed expected media count")
-        })?;
-        try_import_inner(
-            &task,
-            plan,
-            query,
-            quarantined,
-            library,
-            &mut |entries, update| match update {
-                PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
-                    super::prepare_generated_photos_import_entries(marker, entries)?;
-                    super::submission_checkpoint::record_native(
-                        marker,
-                        entries,
-                        request,
-                        PhotosSubmissionKind::Encoded,
-                        None,
-                    )
-                }
-                PhotosImportCheckpointUpdate::Verified(assets) => {
-                    checkpoint_photos_import_window(marker, entries, assets)
-                }
-            },
-        )
-    });
+    let result =
+        import_task(marker, library, PhotosSubmissionKind::Encoded, plan).and_then(|mut task| {
+            // The caller can hold an uncertain AppleScript submission while
+            // independently checkpointing the remaining native media.
+            task.expected = task.expected.checked_sub(held).ok_or_else(|| {
+                anyhow::anyhow!("held Photos submissions exceed expected media count")
+            })?;
+            try_import_inner(
+                &task,
+                plan,
+                query,
+                quarantined,
+                library,
+                &mut |entries, update| match update {
+                    PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
+                        super::prepare_generated_photos_import_entries(marker, entries)?;
+                        super::submission_checkpoint::record_native(
+                            marker,
+                            entries,
+                            request,
+                            PhotosSubmissionKind::Encoded,
+                            None,
+                        )
+                    }
+                    PhotosImportCheckpointUpdate::Verified(assets) => {
+                        checkpoint_photos_import_window(marker, entries, assets)
+                    }
+                },
+            )
+        });
     if result
         .as_ref()
         .err()
@@ -735,11 +785,12 @@ where
     let mut journal_files = match std::fs::read_dir(&journals) {
         Ok(entries) => entries
             .map(|entry| entry.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            .collect::<std::io::Result<BTreeSet<_>>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         Err(error) => return Err(error.into()),
     };
-    journal_files.sort();
+    // The store normalizes working paths on reload. Older requests may live under the original spelling.
+    journal_files.extend(task.pending_journals.keys().cloned());
     if backend == "applescript" {
         anyhow::ensure!(
             journal_files.is_empty() || plan.pending_entries.is_empty(),
@@ -812,15 +863,17 @@ where
     // Reconcile ALL old intents before submitting anything new, including when
     // the batch size changed between runs. Filename/content dedup is never used.
     for file in &journal_files {
-        let metadata = std::fs::symlink_metadata(file)?;
-        anyhow::ensure!(
-            metadata.is_file()
-                && !metadata.file_type().is_symlink()
-                && metadata.len() <= 8 * 1024 * 1024,
-            "invalid native journal file"
-        );
-        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        let record = super::retry_checkpoint::read_journal(file)?;
         let request = &record["request"];
+        if let Some(expected) = task.pending_journals.get(file) {
+            anyhow::ensure!(
+                blake3::hash(&serde_json::to_vec(request)?)
+                    .to_hex()
+                    .as_str()
+                    == expected,
+                "native journal differs from its saved submission intent"
+            );
+        }
         anyhow::ensure!(
             request["journalPath"] == serde_json::json!(file),
             "journal location binding changed"
@@ -866,6 +919,7 @@ where
             photos_library_path: library.map(Path::to_path_buf),
         }));
     }
+    super::submission_checkpoint::require_library_space(library, &pending[..1])?;
     progress.phase(PhotosImportPhase::TargetPreparation)?;
     let albums = pending
         .iter()
@@ -902,7 +956,20 @@ where
     photos_import_metrics::batch_sizes(policy.native_batch_size, policy.verification_batch_size);
     let mut identifiers: BTreeMap<String, String> = BTreeMap::new();
     let mut batch_index = journal_files.len();
+    let mut start_import =
+        |entries: &[PhotosImportPendingEntry], client: &mut Client, checkpoint: &mut C| {
+            while journal_files.contains(&journals.join(format!("batch-{batch_index}.json"))) {
+                batch_index += 1;
+            }
+            let request = import_request(entries, batch_index, &albums, &witnesses, &journals)?;
+            begin_checkpointed_request(library, entries, &request, checkpoint, |request| {
+                client.begin_request(request)
+            })?;
+            batch_index += 1;
+            anyhow::Ok(request)
+        };
     let mut window_started = std::time::Instant::now();
+    let mut stopped_import = None;
     let mut step = schedule.next();
     while let Some(current) = step {
         let _transaction = crate::batch_control::begin_transaction()?;
@@ -915,18 +982,7 @@ where
                 let next = schedule.next();
                 let prefetch = if let Some(Step::Import(import_range)) = &next {
                     let import_entries = &pending[import_range.clone()];
-                    let request = import_request(
-                        import_entries,
-                        batch_index,
-                        &albums,
-                        &witnesses,
-                        &journals,
-                    )?;
-                    begin_checkpointed_request(import_entries, &request, checkpoint, |request| {
-                        client.begin_request(request)
-                    })?;
-                    batch_index += 1;
-                    Some(request)
+                    Some(start_import(import_entries, &mut client, checkpoint))
                 } else {
                     None
                 };
@@ -975,38 +1031,55 @@ where
                     }
                     Ok(())
                 })();
-                // Drain the submitted request even when verification fails. The helper's
-                // durable journal is the recovery authority; never replay this batch here.
+                // A failure to start the next write must not strand the committed window.
+                // Drain a started request even if this window's verification failed.
+                let has_prefetch = prefetch.is_some();
                 let imported_next = prefetch
-                    .as_ref()
-                    .map(|request| finish_import(&mut client, request, &mut identifiers, library))
+                    .map(|started| {
+                        started.and_then(|request| {
+                            finish_import(&mut client, &request, &mut identifiers, library)
+                        })
+                    })
                     .transpose();
                 match (verification, imported_next) {
                     (Err(verify), Err(import)) => anyhow::bail!(
                         "verification failed: {verify:#}; prefetched import also failed: {import:#}"
                     ),
-                    (Err(verify), _) => return Err(verify),
-                    (_, Err(import)) => return Err(import),
+                    (Err(verify), _) => {
+                        if let Some(import) = stopped_import {
+                            anyhow::bail!(
+                                "import stopped: {import:#}; verification of previously committed assets failed: {verify:#}"
+                            );
+                        }
+                        return Err(verify);
+                    }
+                    (_, Err(import)) => {
+                        let Some(Step::Import(range)) = &next else {
+                            return Err(import);
+                        };
+                        schedule.stop_importing_before(range.start);
+                        stopped_import = Some(import);
+                    }
                     (Ok(()), Ok(_)) => {}
                 }
-                step = if prefetch.is_some() {
-                    schedule.next()
-                } else {
-                    next
-                };
+                step = if has_prefetch { schedule.next() } else { next };
             }
             Step::Import(range) => {
                 progress.phase(PhotosImportPhase::Importing)?;
-                let entries = &pending[range];
-                let request = import_request(entries, batch_index, &albums, &witnesses, &journals)?;
-                begin_checkpointed_request(entries, &request, checkpoint, |request| {
-                    client.begin_request(request)
-                })?;
-                batch_index += 1;
-                finish_import(&mut client, &request, &mut identifiers, library)?;
+                let entries = &pending[range.clone()];
+                let result = start_import(entries, &mut client, checkpoint).and_then(|request| {
+                    finish_import(&mut client, &request, &mut identifiers, library)
+                });
+                if let Err(error) = result {
+                    schedule.stop_importing_before(range.start);
+                    stopped_import = Some(error);
+                }
                 step = schedule.next();
             }
         }
+    }
+    if let Some(error) = stopped_import {
+        return Err(error);
     }
     anyhow::ensure!(
         identifiers.is_empty(),
@@ -1044,6 +1117,7 @@ mod tests {
         let request = serde_json::json!({"version":1,"batchID":"synthetic-request"});
         let sends = Cell::new(0);
         let error = begin_checkpointed_request(
+            None,
             &entries,
             &request,
             &mut |_, update| {
@@ -1066,6 +1140,7 @@ mod tests {
 
         let persisted = Cell::new(false);
         begin_checkpointed_request(
+            None,
             &entries,
             &request,
             &mut |recorded_entries, update| {
@@ -1645,6 +1720,7 @@ mod tests {
         let result = try_import_inner(
             &ImportTask {
                 identity: "cancelled-test".into(),
+                pending_journals: BTreeMap::new(),
                 expected: 1,
                 relocated_originals: false,
             },

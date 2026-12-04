@@ -4,7 +4,7 @@
 //! A matching `<file>.ack` is written only after every guarded transaction has
 //! completed. Ordinary CLI runs have no control file and remain unchanged.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -67,24 +67,36 @@ pub(crate) fn control_path() -> io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn read_request(path: &Path) -> io::Result<Request> {
+fn read_control_text(path: &Path) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 256 {
+    if !metadata.is_file() || metadata.len() > 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "batch control must be a small regular file, not a symlink",
         ));
     }
     let mut text = String::new();
-    File::open(path)?.take(257).read_to_string(&mut text)?;
+    crate::io_utils::open_regular_input_leaf(path)?
+        .take(257)
+        .read_to_string(&mut text)?;
+    if text.len() > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "batch control record exceeds 256 bytes",
+        ));
+    }
+    Ok(text)
+}
+
+fn read_request(path: &Path) -> io::Result<Request> {
+    let text = read_control_text(path)?;
     let (state, token) = text.split_once('\n').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "malformed batch control request",
         )
     })?;
-    if text.len() > 256
-        || token.is_empty()
+    if token.is_empty()
         || token.len() > 128
         || !token
             .bytes()
@@ -117,18 +129,9 @@ fn write_pause_ack(path: &Path, token: &str) -> io::Result<()> {
     ack_name.push(".ack");
     let ack = PathBuf::from(ack_name);
     let expected = format!("paused\n{token}");
-    match fs::symlink_metadata(&ack) {
-        Ok(metadata) => {
-            if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 256 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid batch pause acknowledgment file",
-                ));
-            }
-            if fs::read_to_string(&ack)? == expected {
-                return Ok(());
-            }
-        }
+    match read_control_text(&ack) {
+        Ok(text) if text == expected => return Ok(()),
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -375,6 +378,13 @@ mod tests {
             read_request(&control).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        let ack = dir.path().join("control.ack");
+        fs::write(&ack, [b'x'; 257]).unwrap();
+        assert_eq!(
+            write_pause_ack(&control, "token").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&ack).unwrap().len(), 257);
         #[cfg(unix)]
         {
             let link = dir.path().join("link");

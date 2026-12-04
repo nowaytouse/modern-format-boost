@@ -353,51 +353,20 @@ impl SourceCodec {
 
         let mut codec = Self::identify_by_header(header_slice);
 
-        // Deep WebP animation verification
-        // Some WebP files (notably Safari exports) may not place `VP8X` within the
-        // first 64 bytes even when the file is animated, causing false
-        // `WebpStatic` classification. We scan a bounded prefix for
-        // `ANIM`/`ANMF` markers as a fast, reliable fallback.
-        if codec == Some(Self::WebpStatic)
-            && header.starts_with(b"RIFF")
-            && n >= 12
-            && header.get(8..12) == Some(b"WEBP")
-        {
-            const SCAN_LIMIT: usize = crate::constants::QUALITY_MATCHER_SCAN_LIMIT;
-            let mut buf = Vec::with_capacity(SCAN_LIMIT);
-            buf.extend_from_slice(header_slice);
-
-            let remaining = SCAN_LIMIT.saturating_sub(n);
-            if remaining > 0 {
-                let mut extra = vec![0u8; remaining];
-                let read_n = file.read(&mut extra).map_err(|e| {
-                    crate::media_conversion_gate::probe_quality_layer_audit(
-                        "quality_matcher_webp_scan_read_failed",
-                        path,
-                        format!("failed to read extra WEBP scan buffer: {e}"),
-                    );
-                    e
-                })?;
-                let Some(extra_slice) = extra.get(..read_n) else {
-                    crate::media_conversion_gate::probe_quality_layer_audit(
-                        "quality_matcher_webp_scan_slice_failed",
-                        path,
-                        format!("failed to slice extra WEBP scan buffer (read_n={read_n})"),
-                    );
-                    return Ok(codec);
-                };
-                buf.extend_from_slice(extra_slice);
-            }
-
-            if buf.windows(4).any(|w| w == b"ANIM") || buf.windows(4).any(|w| w == b"ANMF") {
-                codec = Some(Self::WebpAnimated);
-            }
+        if matches!(codec, Some(Self::WebpStatic | Self::WebpAnimated)) {
+            codec = Some(
+                if crate::image_formats::webp::declares_animation(&mut file)? {
+                    Self::WebpAnimated
+                } else {
+                    Self::WebpStatic
+                },
+            );
         }
 
         if codec == Some(Self::Png)
-            && crate::image::png_validation::is_apng_file(path).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?
+            && crate::image::png_validation::is_apng_on_open_file(path, &mut file).map_err(
+                |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()),
+            )?
         {
             codec = Some(Self::Apng);
         }

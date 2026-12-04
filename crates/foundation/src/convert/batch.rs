@@ -215,14 +215,16 @@ impl DiscoveredSource {
     }
 }
 
-/// File identity captured during discovery, before image routing or delivery.
+/// File identity captured during discovery, before media routing or delivery.
 #[derive(Debug, Clone)]
-pub struct AdmittedImageFile {
+pub struct AdmittedMediaFile {
     path: PathBuf,
     identity: CachedFileIdentity,
 }
 
-impl AdmittedImageFile {
+pub use AdmittedMediaFile as AdmittedImageFile;
+
+impl AdmittedMediaFile {
     /// Capture the identity from an existing observation before probing content.
     ///
     /// # Errors
@@ -264,10 +266,16 @@ impl AdmittedImageFile {
         &self.path
     }
 
+    /// File length observed when this input was admitted.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.identity.size
+    }
+
     pub fn verify_unchanged(&self) -> crate::unified_error::Result<()> {
         ensure_cache_file_unchanged(&self.path, &self.identity).map_err(|error| {
             crate::unified_error::UnifiedError::analysis_error(format!(
-                "Image source changed or became unreadable after discovery: {} ({error}); task refused and source retained",
+                "Media source changed or became unreadable after discovery: {} ({error}); task refused and source retained",
                 self.path.display()
             ))
         })
@@ -582,6 +590,17 @@ pub fn collect_video_files_for_perceived_speed(
     extensions: &[&str],
     recursive: bool,
 ) -> crate::unified_error::Result<Vec<PathBuf>> {
+    Ok(collect_admitted_video_files(dir, extensions, recursive)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+pub(crate) fn collect_admitted_video_files(
+    dir: &Path,
+    extensions: &[&str],
+    recursive: bool,
+) -> crate::unified_error::Result<Vec<AdmittedMediaFile>> {
     let cached = load_cached_video_tree(dir, extensions, recursive);
     let snapshot = if let Some(snapshot) = cached {
         snapshot
@@ -600,7 +619,14 @@ pub fn collect_video_files_for_perceived_speed(
         snapshot
     };
 
-    Ok(snapshot.files.into_iter().map(|entry| entry.path).collect())
+    Ok(snapshot
+        .files
+        .into_iter()
+        .map(|entry| AdmittedMediaFile {
+            path: entry.path,
+            identity: entry.identity,
+        })
+        .collect())
 }
 
 pub fn calculate_directory_size_by_extensions(

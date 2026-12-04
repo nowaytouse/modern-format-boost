@@ -337,14 +337,43 @@ Color space: RGB, D65, sRGB primaries, sRGB transfer function, rendering intent:
 }
 
 #[test]
-fn parse_jxlinfo_animation_hint_treats_zero_length_decoder_errors_as_static() {
+fn jxl_decoded_frame_count_requires_at_least_one_frame() {
+    assert!(classify_jxl_decoded_frame_count(0).is_err());
+    assert!(!classify_jxl_decoded_frame_count(1).unwrap());
+    assert!(classify_jxl_decoded_frame_count(2).unwrap());
+}
+
+#[test]
+fn parse_jxlinfo_animation_hint_rejects_decoder_errors_even_with_static_hints() {
     let output = "\
 Decoder error
 Animation length: 0.000 seconds
 Error reading file: /tmp/broken.jxl
 ";
 
-    assert_eq!(parse_jxlinfo_animation_hint(output), Some(false));
+    assert_eq!(parse_jxlinfo_animation_hint(output), None);
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL image, 2x2, lossy\nDecoder error\n"),
+        None
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL image, 2x2, lossy\nfilename: decoder error.jxl\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("have_animation: 1\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL animation, 2x2, 8-bit RGB\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint(
+            "JPEG XL animation, 2x2, 8-bit RGB\nAnimation length: 0.000 seconds\n"
+        ),
+        Some(true)
+    );
 }
 
 #[test]

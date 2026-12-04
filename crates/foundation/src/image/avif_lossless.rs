@@ -15,19 +15,12 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
     if resolve_tool_path(crate::constants::TOOL_AVIFDEC).is_none() {
         return Ok(CompressionType::Unknown);
     }
-    let Some((item_ids, lossless_color)) = simple_plane_ids(data)? else {
+    let Some((item_ids, lossless_layout)) = simple_plane_ids(data)? else {
         return Ok(CompressionType::Unknown);
     };
     // Select by HEIF item ID. Older demuxers which cannot expose an alpha
     // item individually cannot establish the required evidence.
-    let mut scratch = tempfile::Builder::new();
-    scratch.prefix("mfb-av1-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        scratch.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let scratch = scratch.tempdir()?;
+    let scratch = crate::media_conversion_gate::private_media_tempdir("mfb-av1-")?;
     let mut extract = Command::new(&ffmpeg);
     extract
         .args([
@@ -101,7 +94,7 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
     }
     if any_lossy {
         Ok(CompressionType::Lossy)
-    } else if all_lossless && lossless_color {
+    } else if all_lossless && lossless_layout {
         Ok(CompressionType::Lossless)
     } else {
         Ok(CompressionType::Unknown)
@@ -109,13 +102,9 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
 }
 
 fn simple_plane_ids(data: &[u8]) -> Result<Option<(Vec<u32>, bool)>> {
-    // Flattening geometric transforms, layers or a gain map into an RGB image
-    // would make a different object, even when its primary frame was lossless.
-    if [
-        *b"clap", *b"imir", *b"irot", *b"a1lx", *b"lsel", *b"tmap", *b"moov",
-    ]
-    .iter()
-    .any(|kind| find_any_box_recursive(data, *kind))
+    if [*b"clap", *b"a1lx", *b"lsel", *b"tmap", *b"moov"]
+        .iter()
+        .any(|kind| find_any_box_recursive(data, *kind))
     {
         return Ok(None);
     }
@@ -132,14 +121,20 @@ fn simple_plane_ids(data: &[u8]) -> Result<Option<(Vec<u32>, bool)>> {
     }
     // The container's nclx profile may override what the AV1 sequence says.
     // A limited range or non-identity RGB conversion is insufficient proof.
-    let lossless_color = !primary.color_profile_nclx().is_some_and(|profile| {
-        profile.full_range_flag() == 0
-            || (profile.matrix_coefficients() != libheif_rs::MatrixCoefficients::RGB_GBR
-                && !matches!(
-                    primary.preferred_decoding_colorspace(),
-                    Ok(libheif_rs::ColorSpace::Monochrome)
-                ))
-    });
+    // Rotation and mirroring leave frame quantization observable for original-format
+    // delivery. A flattened lossless conversion still needs the display transform.
+    let transformed = [*b"irot", *b"imir"]
+        .iter()
+        .any(|kind| find_any_box_recursive(data, *kind));
+    let lossless_layout = !transformed
+        && !primary.color_profile_nclx().is_some_and(|profile| {
+            profile.full_range_flag() == 0
+                || (profile.matrix_coefficients() != libheif_rs::MatrixCoefficients::RGB_GBR
+                    && !matches!(
+                        primary.preferred_decoding_colorspace(),
+                        Ok(libheif_rs::ColorSpace::Monochrome)
+                    ))
+        });
     let mut item_ids = vec![primary.item_id()];
     let aux = primary.auxiliary_images(None);
     if aux.len() != usize::from(primary.has_alpha_channel()) {
@@ -157,7 +152,7 @@ fn simple_plane_ids(data: &[u8]) -> Result<Option<(Vec<u32>, bool)>> {
     if !super::image_formats::heif_items::only_coded_planes(data, &item_ids) {
         return Ok(None);
     }
-    Ok(Some((item_ids, lossless_color)))
+    Ok(Some((item_ids, lossless_layout)))
 }
 
 // Conflicting repeated fields are not evidence.
@@ -242,6 +237,51 @@ fn frame_trace_lossless(frames: usize, fields: &BTreeMap<&str, Option<&str>>, al
 #[cfg(test)]
 mod tests {
     use super::{frame_trace_lossy, trace_fields};
+    use crate::ToolBuilder;
+
+    #[test]
+    fn oriented_avif_accepts_lossy_frame_proof_without_admitting_a_flattened_lossless_copy()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let png = root.path().join("source.png");
+        image::RgbImage::from_fn(48, 32, |x, y| {
+            image::Rgb([
+                x.to_le_bytes()[0],
+                y.to_le_bytes()[0],
+                (x ^ y).to_le_bytes()[0],
+            ])
+        })
+        .save(&png)?;
+        for (transform, quality, expected) in [
+            ("--irot", 70, super::CompressionType::Lossy),
+            ("--imir", 100, super::CompressionType::Unknown),
+        ] {
+            let avif = root.path().join(format!("oriented-{quality}.avif"));
+            let mut encoder = crate::AvifencBuilder::new();
+            let run = encoder
+                .jobs("1")
+                .speed(8)
+                .quality(quality)
+                .yuv("444")
+                .cicp("1/13/0")
+                .arg(transform)
+                .arg("1")
+                .input(&png)
+                .output(&avif)
+                .build()
+                .output()?;
+            anyhow::ensure!(
+                run.status.success(),
+                "synthetic AVIF encode failed: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                super::proven_static_compression(&avif, &std::fs::read(&avif)?)?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     fn is_lossy(trace: &str) -> bool {
         let (frames, fields) = trace_fields(trace);

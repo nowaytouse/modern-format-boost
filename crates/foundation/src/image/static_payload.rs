@@ -478,6 +478,27 @@ mod tests {
         data.extend([0; 5]);
         std::fs::write(file.path(), &data)?;
         assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, pure);
+        // Derive a metadata-free JPEG from this fixture's single leading JFIF segment.
+        assert_eq!(&jpeg[2..4], &[0xff, 0xe0]);
+        let jfif_end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        let raster = [&jpeg[..2], &jpeg[jfif_end..]].concat();
+        let mut clean_tags = tags;
+        clean_tags[8].1 = u32::try_from(raster.len())?;
+        std::fs::write(file.path(), synthetic_tiff(&clean_tags, 0, &raster))?;
+        let digest = crate::image_formats::tiff_family::primary_jpeg_strip_digest;
+        let length = u64::try_from(raster.len())?;
+        assert_eq!(
+            digest(file.path(), 122, length)?,
+            Some(blake3::hash(&raster))
+        );
+        assert_eq!(digest(file.path(), 123, length)?, None);
+        let comment = [&raster[..2], b"\xff\xfe\x00\x06note", &raster[2..]].concat();
+        clean_tags[8].1 = u32::try_from(comment.len())?;
+        std::fs::write(file.path(), synthetic_tiff(&clean_tags, 0, &comment))?;
+        assert_eq!(
+            digest(file.path(), 122, u64::try_from(comment.len())?)?,
+            None
+        );
         for (i, value) in [(5, 121), (5, u32::MAX), (7, 1), (8, 0)] {
             let mut modified = tags;
             modified[i].1 = value;

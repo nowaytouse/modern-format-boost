@@ -295,6 +295,11 @@ pub struct RestoreJpegManifestWriter {
 }
 
 impl RestoreJpegManifestWriter {
+    /// Durable claims to consult before publishing into a previously used output directory.
+    pub fn records(&self) -> impl Iterator<Item = &RestoreJpegManifestRecord> {
+        self.records.values()
+    }
+
     /// Open and lock existing evidence without replacing it.
     ///
     /// # Errors
